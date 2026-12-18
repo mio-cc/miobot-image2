@@ -27,6 +27,10 @@ export interface ToolJobRuntimeOptions {
   maxRecords?: number;
   clock?: () => Date;
   onComplete?: (job: ToolJobRecord) => void;
+  /** Called only after the underlying handler has actually settled, even when
+   * the job was already cancelled or timed out. This lets session queues keep
+   * their execution slot until abort has propagated through the handler. */
+  onExecutionSettled?: (job: ToolJobRecord) => void;
   onError?: (error: unknown) => void;
 }
 
@@ -69,6 +73,10 @@ export class ToolJobRuntime {
     return record ? structuredClone(record) : undefined;
   }
 
+  isExecuting(jobId: string): boolean {
+    return this.active.has(String(jobId));
+  }
+
   markDelivered(jobId: string): ToolJobRecord | undefined {
     const record = this.records.get(String(jobId));
     if (!record) return undefined;
@@ -98,10 +106,16 @@ export class ToolJobRuntime {
   run(jobId: string, task: Promise<ToolResult> | ((signal: AbortSignal) => Promise<ToolResult>), timeoutMs = 15 * 60 * 1000): Promise<void> {
     const key = String(jobId);
     if (this.active.has(key)) return this.active.get(key)!;
+    const record = this.records.get(key);
+    if (!record || (record.status !== 'queued' && record.status !== 'running')) {
+      // A cancelled queue entry must never invoke a fresh handler. A caller
+      // supplying an already-started promise still needs a rejection handler.
+      if (typeof task !== 'function') void task.catch(() => undefined);
+      return Promise.resolve();
+    }
     const controller = new AbortController();
     this.controllers.set(key, controller);
     // timeoutMs=0 表示不设本地任务总超时，等待远端/工作流真实完成或失败。
-    const record = this.records.get(key);
     if (record?.status === 'queued') {
       record.status = 'running';
       record.updatedAt = this.now();
@@ -112,9 +126,17 @@ export class ToolJobRuntime {
     const timeout = noTimeout ? 0 : Math.max(1000, Number.isFinite(requestedTimeout) ? Math.trunc(requestedTimeout) : 15 * 60 * 1000);
     let timedOut = false;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    const taskPromise = typeof task === 'function' ? Promise.resolve().then(() => task(controller.signal)) : task;
-    const guarded = noTimeout ? taskPromise : Promise.race([
-      taskPromise,
+    const taskPromise = typeof task === 'function' ? Promise.resolve().then(() => {
+      if (controller.signal.aborted) throw new Error('tool_job_cancelled');
+      return task(controller.signal);
+    }) : task;
+    let taskSettled = false;
+    const observedTask = taskPromise.then(
+      (result) => { taskSettled = true; return result; },
+      (error) => { taskSettled = true; throw error; },
+    );
+    const guarded = noTimeout ? observedTask : Promise.race([
+      observedTask,
       new Promise<ToolResult>((_, reject) => {
         timeoutTimer = setTimeout(() => {
           timedOut = true;
@@ -131,10 +153,16 @@ export class ToolJobRuntime {
         if (current?.status === 'cancelled' || current?.status === 'expired') return;
         this.fail(key, timedOut ? 'tool_job_timeout' : controller.signal.aborted ? 'tool_job_cancelled' : 'tool_job_failed', error instanceof Error ? error.message : String(error));
       })
-      .finally(() => {
+      .finally(async () => {
         if (timeoutTimer) clearTimeout(timeoutTimer);
+        // Promise.race ends at the deadline, but an abort-insensitive handler
+        // may still be using a provider or GPU queue. Keep this job active (and
+        // its caller's session slot occupied) until the real work settles.
+        if (!taskSettled) await observedTask.then(() => undefined, () => undefined);
         this.active.delete(key);
         this.controllers.delete(key);
+        const current = this.records.get(key);
+        if (current) this.notifyExecutionSettled(current);
       });
     this.active.set(key, running);
     return running;
@@ -153,7 +181,7 @@ export class ToolJobRuntime {
 
   fail(jobId: string, code: string, message: string): ToolJobRecord | undefined {
     const record = this.records.get(String(jobId));
-    if (!record || record.status !== 'running') return record ? structuredClone(record) : undefined;
+    if (!record || (record.status !== 'running' && record.status !== 'queued')) return record ? structuredClone(record) : undefined;
     record.status = 'failed';
     record.error = { code, message };
     record.updatedAt = this.now();
@@ -189,6 +217,7 @@ export class ToolJobRuntime {
 
   cancel(jobId: string, message = 'cancelled'): ToolJobRecord | undefined {
     const record = this.records.get(String(jobId));
+    const wasExecuting = this.active.has(String(jobId));
     this.controllers.get(String(jobId))?.abort();
     if (!record || (record.status !== 'running' && record.status !== 'queued')) return record ? structuredClone(record) : undefined;
     record.status = 'cancelled';
@@ -196,6 +225,9 @@ export class ToolJobRuntime {
     record.updatedAt = this.now();
     this.flush();
     this.notify(record);
+    // A queued job has no underlying handler to wait for. Running jobs release
+    // their queue slot from run() after the handler observes the abort.
+    if (!wasExecuting) this.notifyExecutionSettled(record);
     return structuredClone(record);
   }
 
@@ -252,6 +284,10 @@ export class ToolJobRuntime {
 
   private notify(record: ToolJobRecord): void {
     try { this.options.onComplete?.(structuredClone(record)); } catch (error) { this.options.onError?.(error); }
+  }
+
+  private notifyExecutionSettled(record: ToolJobRecord): void {
+    try { this.options.onExecutionSettled?.(structuredClone(record)); } catch (error) { this.options.onError?.(error); }
   }
 
   private prune(): void {

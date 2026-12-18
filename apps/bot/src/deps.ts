@@ -119,8 +119,9 @@ function isSafeImageFailoverError(error: unknown, signal?: AbortSignal): boolean
   if (imageErrorIsCancelledOrUncertain(record, signal)) return false;
   if (isExplicitImagePromptRejection(error, signal)) return true;
   if (isSafeImageRetryError(error, signal)) return true;
-  // A definite model-not-found response can be routed to a compatible backup.
-  return Number(record.status || 0) === 404;
+  // These statuses mean the provider rejected this request before generation;
+  // routing to the configured backup cannot duplicate a billable image task.
+  return [401, 403, 404, 405, 415, 422].includes(Number(record.status || 0));
 }
 
 function imageRetrySettings(config: AppConfig | undefined): { count: number; delayMs: number } {

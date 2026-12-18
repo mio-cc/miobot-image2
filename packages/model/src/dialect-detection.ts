@@ -197,6 +197,7 @@ function detectModelSignal(value: string | undefined): DetectedDialect | undefin
   if (/(?:^|[/,:])responses(?:[-/:]|$)/i.test(model)) return 'responses';
   if (/(?:^|[^a-z0-9])claude(?:[-/:]|$)/i.test(model)) return 'anthropic';
   if (/(?:^|[/,:])gemini(?:[-/:]|$)/i.test(model) || /(?:^|[^a-z0-9])gemini[- ]?[0-9]/i.test(model)) return 'gemini';
+  if (/(?:^|[/,:])imagen(?:[-/:]|$)/i.test(model) || /(?:^|[^a-z0-9])imagen[- ]?[0-9]/i.test(model)) return 'gemini';
   if (/(?:^|[^a-z0-9])(?:gpt|chatgpt|dall-e|o[134])[-/:0-9]/i.test(model)) return 'openai';
   return undefined;
 }

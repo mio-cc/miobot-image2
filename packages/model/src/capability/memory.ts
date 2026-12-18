@@ -15,6 +15,7 @@
  */
 
 import type { ModelOperation } from '../ports.js';
+import { extractParamRejection } from './contract-extract-error.js';
 
 export const ALL_OPERATIONS: ModelOperation[] = ['chat', 'vision', 'interrogate', 'image.generate', 'image.edit', 'video.generate'];
 
@@ -99,6 +100,11 @@ export function diagnoseCapabilityRejection(status: number, payload: unknown): {
   if (![400, 404, 405, 415, 422, 501].includes(code)) return undefined;
   const text = extractText(payload);
   if (!text) return undefined;
+  // 参数拒绝属于请求体契约，不代表模型不具备当前操作。client 会先尝试参数自愈；
+  // 自愈仍失败时也不能把原始 400/422 写成 image.generate 等操作的负向能力记忆。
+  const paramRejection = extractParamRejection(code, payload);
+  const modelLookupFailure = paramRejection?.param.toLowerCase() === 'model' && looksLikeModelLookupFailure(text);
+  if ((paramRejection && !modelLookupFailure) || (!paramRejection && looksLikeParameterRejection(text))) return undefined;
   // 有明确的能力/端点措辞才算。
   // 「Invalid URL」是中转网关对「这条路由不存在」的标准回话（2026-11-16 实测
   // api.howtofix.id：/videos/generations → 404 Invalid URL (POST /v1/videos/generations)）。
@@ -109,6 +115,32 @@ export function diagnoseCapabilityRejection(status: number, payload: unknown): {
     return undefined;
   }
   return { rejected: true, evidence: text.slice(0, 300) };
+}
+
+function looksLikeParameterRejection(text: string): boolean {
+  const patterns = [
+    /\b(?:unsupported|unknown|unrecognized|invalid|not supported|not permitted|not allowed)\s+(?:value|setting|option)\s+(?:for|of)\s+(?:the\s+)?(?:request\s+)?(?:parameter|argument|field|property)\b/i,
+    /\b(?:unsupported|unknown|unrecognized|invalid|not supported|not permitted|not allowed|unexpected|extra)\s+(?:request\s+)?(?:parameter|argument|field|property)\b/i,
+    /\b(?:request\s+)?(?:parameter|argument|field|property)\s*(?:[:=]\s*)?(?:['"`][^'"`]{1,60}['"`])?\s*(?:is\s+)?(?:unsupported|unknown|unrecognized|invalid|not supported|not permitted|not allowed|unexpected|extra)\b/i,
+    /\b(?:does not support|doesn't support|cannot accept|can't accept)\b[^.!?\r\n]{0,80}\b(?:['"`][^'"`]{1,60}['"`]\s*)?(?:request\s+)?(?:parameter|argument|field|property)\b/i,
+    /\b(?:invalid|unsupported|unknown|unrecognized)\s+(?:value|argument)\b[^.!?\r\n]{0,80}\b(?:for\s+)?(?:the\s+)?(?:request\s+)?(?:parameter|argument|field|property)\b/i,
+    /\b(?:request\s+)?(?:parameter|argument|field|property)\b[^.!?\r\n]{0,80}\b(?:invalid|unsupported|unknown|unrecognized)\s+(?:value|argument)\b/i,
+    /\b(?:unsupported|unknown|unrecognized|invalid)[_-](?:request[_-])?(?:parameter|argument|field|property)\b/i,
+    /(?:不支持|未知|无法识别|不合法|无效|非法|不合格|错误|超出范围|不允许|多余|缺失)的?(?:请求)?参数\s*[：:]?\s*['"「]?[A-Za-z0-9_.]+/i,
+    /参数\s*['"「]?[A-Za-z0-9_.]+['"」]?\s*(?:不支持|未知|无法识别|不合法|无效|非法|不合格|错误|超出范围|不允许|多余|缺失)/i,
+    /[A-Za-z0-9_.]+\s*参数\s*(?:不支持|未知|无法识别|不合法|无效|非法|不合格|错误|超出范围|不允许|多余|缺失)/i,
+    /(?:尺寸|画幅|分辨率|宽高|质量|画质|张数|数量|提示词|描述词|格式|编码|背景|参考图|图片|图像)\s*参数?\s*(?:不合格|不合法|无效|非法|错误|不支持|超出范围)/i,
+  ];
+  return patterns.some((pattern) => pattern.test(text));
+}
+
+function looksLikeModelLookupFailure(text: string): boolean {
+  const patterns = [
+    /\b(?:model_not_found|invalid_model|unknown_model)\b/i,
+    /\b(?:invalid|unknown|no such)\s+model(?:\s+['"`][^'"`]+['"`])?(?=$|[\s.,:;])/i,
+    /\bmodel(?:\s+['"`][^'"`]+['"`])?\s+(?:(?:was|is)\s+)?(?:not found|does not exist|unavailable|not available)\b/i,
+  ];
+  return patterns.some((pattern) => pattern.test(text));
 }
 
 function extractText(payload: unknown): string {

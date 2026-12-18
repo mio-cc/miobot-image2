@@ -205,17 +205,28 @@ function safeJson(value: unknown): string {
   }
 }
 
-/** 从 OpenAI 风格 images 响应取图片（data[].b64_json/url）。 */
+/** 从 OpenAI 风格 images 响应取图片，只沿明确的图片字段信封解析。 */
 export function parseOpenAiImages(data: unknown): ImageResult {
   assertNoTopLevelError(data);
   const root = asRecord(data);
-  const items = Array.isArray(root.data) ? root.data : [];
-  if (!items.length) throw new ModelError('Image response missing data[]', { category: 'validation', retryable: false });
-  const images = items.map((item: unknown, index: number) => parseImageItem(item, index));
+  const images: ImageArtifact[] = [];
+  if (Array.isArray(root.data)) {
+    root.data.forEach((item: unknown) => images.push(parseImageItem(item, images.length)));
+  }
+  if (!images.length) {
+    let nextIndex = images.length;
+    for (const field of ['images', 'image', 'output'] as const) {
+      if (root[field] === undefined || root[field] === null) continue;
+      images.push(...parseImageEnvelope(root[field], field, () => nextIndex++));
+      if (images.length) break;
+    }
+  }
+  if (!images.length) throw new ModelError('Image response missing a supported image field', { category: 'validation', retryable: false });
   return { images, raw: data };
 }
 
 export function parseImageItem(item: unknown, index: number): ImageArtifact {
+  if (typeof item === 'string') return parseImageString(item, index);
   const record = asRecord(item);
   if (record.error !== undefined) {
     const err = asRecord(record.error);
@@ -225,8 +236,91 @@ export function parseImageItem(item: unknown, index: number): ImageArtifact {
   const revisedPrompt = typeof record.revised_prompt === 'string' ? record.revised_prompt : undefined;
   if (typeof record.b64_json === 'string' && record.b64_json) return { kind: 'base64', data: record.b64_json, mimeType, revisedPrompt, index };
   if (typeof record.base64 === 'string' && record.base64) return { kind: 'base64', data: record.base64, mimeType, revisedPrompt, index };
-  if (typeof record.url === 'string' && record.url) return { kind: 'url', data: record.url, mimeType, revisedPrompt, index };
-  throw new ModelError(`Image response data[${index}] missing b64_json/base64/url`, { category: 'validation', retryable: false });
+  if (typeof record.url === 'string' && isHttpUrl(record.url)) return { kind: 'url', data: record.url, mimeType, revisedPrompt, index };
+  if (typeof record.image_url === 'string') return parseImageString(record.image_url, index, mimeType, revisedPrompt);
+  if (record.image_url && typeof record.image_url === 'object') {
+    const imageUrl = asRecord(record.image_url).url;
+    if (typeof imageUrl === 'string') return parseImageString(imageUrl, index, mimeType, revisedPrompt);
+  }
+  throw new ModelError(`Image response data[${index}] missing a supported image payload`, { category: 'validation', retryable: false });
+}
+
+type ImageEnvelope = 'image' | 'images' | 'output';
+
+/** Only recurse through named image envelopes; plain text and generic root.url are never images. */
+function parseImageEnvelope(value: unknown, envelope: ImageEnvelope, nextIndex: () => number): ImageArtifact[] {
+  if (Array.isArray(value)) {
+    const images: ImageArtifact[] = [];
+    for (const item of value) {
+      try {
+        images.push(...parseImageEnvelope(item, envelope, nextIndex));
+      } catch (error) {
+        if (envelope !== 'output') throw error;
+      }
+    }
+    return images;
+  }
+  if (typeof value === 'string') {
+    try { return [parseImageString(value, nextIndex())]; } catch (error) {
+      if (envelope === 'output') return [];
+      throw error;
+    }
+  }
+
+  const record = asRecord(value);
+  if (!Object.keys(record).length) {
+    if (envelope === 'output') return [];
+    throw new ModelError('Image envelope contains no supported image payload', { category: 'validation', retryable: false });
+  }
+  const type = typeof record.type === 'string' ? record.type.toLowerCase() : '';
+  const mimeType = typeof record.mime_type === 'string' ? record.mime_type : typeof record.mimeType === 'string' ? record.mimeType : undefined;
+  const revisedPrompt = typeof record.revised_prompt === 'string' ? record.revised_prompt : undefined;
+
+  if (typeof record.b64_json === 'string' && record.b64_json) return [{ kind: 'base64', data: record.b64_json, mimeType, revisedPrompt, index: nextIndex() }];
+  if (typeof record.base64 === 'string' && record.base64) return [{ kind: 'base64', data: record.base64, mimeType, revisedPrompt, index: nextIndex() }];
+  if (type === 'image_generation_call' && typeof record.result === 'string' && record.result) {
+    return [{ kind: 'base64', data: record.result, mimeType: mimeType || 'image/png', revisedPrompt, index: nextIndex() }];
+  }
+  if (typeof record.image_url === 'string') return [parseImageString(record.image_url, nextIndex(), mimeType, revisedPrompt)];
+  if (record.image_url && typeof record.image_url === 'object') {
+    const imageUrl = asRecord(record.image_url).url;
+    if (typeof imageUrl === 'string') return [parseImageString(imageUrl, nextIndex(), mimeType, revisedPrompt)];
+  }
+  if (typeof record.url === 'string' && isHttpUrl(record.url)
+    && (envelope !== 'output' || /image/.test(type) || mimeType?.toLowerCase().startsWith('image/'))) {
+    return [{ kind: 'url', data: record.url, mimeType, revisedPrompt, index: nextIndex() }];
+  }
+
+  const images: ImageArtifact[] = [];
+  for (const field of ['images', 'image', 'output'] as const) {
+    if (record[field] !== undefined && record[field] !== null) {
+      images.push(...parseImageEnvelope(record[field], field, nextIndex));
+    }
+  }
+  // Responses API output may mix output_text and image_generation_call items.
+  if (envelope === 'output' && Array.isArray(record.content)) {
+    images.push(...parseImageEnvelope(record.content, 'output', nextIndex));
+  }
+  if (!images.length && envelope !== 'output') {
+    throw new ModelError('Image envelope contains no supported image payload', { category: 'validation', retryable: false });
+  }
+  return images;
+}
+
+function parseImageString(value: string, index: number, mimeType?: string, revisedPrompt?: string): ImageArtifact {
+  const dataUrl = value.match(/^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/i);
+  if (dataUrl) return { kind: 'base64', data: dataUrl[2], mimeType: dataUrl[1], revisedPrompt, index };
+  if (isHttpUrl(value)) return { kind: 'url', data: value, mimeType, revisedPrompt, index };
+  throw new ModelError('Image value must be an HTTP(S) URL or a base64 image data URL', { category: 'validation', retryable: false });
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && Boolean(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /**

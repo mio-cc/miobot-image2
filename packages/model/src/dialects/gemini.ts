@@ -19,6 +19,14 @@ function isVertexEndpoint(baseUrl: string): boolean {
   }
 }
 
+function isRegionalVertexEndpoint(baseUrl: string): boolean {
+  try {
+    return /^[a-z0-9-]+-aiplatform\.googleapis\.com$/i.test(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function hasAuthHeader(headers: Record<string, string>): boolean {
   return Object.keys(headers).some((key) => {
     const normalized = key.toLowerCase();
@@ -26,13 +34,13 @@ function hasAuthHeader(headers: Record<string, string>): boolean {
   });
 }
 
-function headers(node: ModelNode, baseUrl = inferenceBase(node)): Record<string, string> {
+function headers(node: ModelNode, baseUrl = inferenceBase(node), vertexEndpoint = isVertexEndpoint(baseUrl)): Record<string, string> {
   const out: Record<string, string> = { 'Content-Type': 'application/json', ...(node.headers || {}) };
   // Keep user-supplied auth headers, including differently-cased names.
   // Vertex uses OAuth bearer auth; this only formats an already supplied
   // node.apiKey and does not introduce service-account/token discovery.
   if (node.apiKey && !hasAuthHeader(out)) {
-    if (isVertexEndpoint(baseUrl)) out.Authorization = `Bearer ${node.apiKey}`;
+    if (vertexEndpoint) out.Authorization = `Bearer ${node.apiKey}`;
     else out['x-goog-api-key'] = node.apiKey;
   }
   return out;
@@ -124,6 +132,43 @@ function generateContentUrl(node: ModelNode, model: string): string {
   return joinUrl(baseUrl, `/v1beta/models/${modelPath}:generateContent`);
 }
 
+function isImagenModel(model: string): boolean {
+  return /(?:^|\/)imagen(?:[-_.\/]|$)/i.test(String(model || '').trim());
+}
+
+/** Vertex Imagen uses the predict route; keep Gemini models on generateContent. */
+function imagenPredictUrl(node: ModelNode, model: string): string {
+  const baseUrl = inferenceBase(node);
+  const basePath = pathOf(baseUrl);
+  if (/:predict$/i.test(basePath)) return baseUrl;
+  if (/:generatecontent$/i.test(basePath)) {
+    return baseUrl.replace(/:generatecontent(?=[?#]|$)/i, ':predict');
+  }
+
+  const modelPath = normalizeModelPath(model);
+  if (!modelPath) throw new ModelError('Gemini: model id is empty', { category: 'validation', retryable: false, code: 'missing_model' });
+  const publisherModelMatch = modelPath.match(/^publishers\/[^/]+\/models\/(.+)$/i);
+  const modelId = publisherModelMatch?.[1] || modelPath.replace(/^google\//i, '');
+
+  const vertex = isVertexEndpoint(baseUrl) || isRegionalVertexEndpoint(baseUrl);
+  const path = basePath.toLowerCase();
+  if (vertex) {
+    if (/\/publishers\/[^/]+\/models$/i.test(path)) {
+      return joinUrl(baseUrl, `/${modelId}:predict`);
+    }
+    if (/\/publishers\/[^/]+\/models\/[^/]+$/i.test(path)) {
+      return appendPathSuffix(baseUrl, ':predict');
+    }
+    const publisherModel = publisherModelMatch ? modelPath : `publishers/google/models/${modelId}`;
+    return joinUrl(baseUrl, `/${publisherModel}:predict`);
+  }
+
+  if (/\/models\/[^/]+$/i.test(path)) return appendPathSuffix(baseUrl, ':predict');
+  if (/\/models$/i.test(path)) return joinUrl(baseUrl, `/${modelId}:predict`);
+  if (/\/v1beta$/i.test(path) || /\/v1$/i.test(path)) return joinUrl(baseUrl, `/models/${modelId}:predict`);
+  return joinUrl(baseUrl, `/v1beta/models/${modelId}:predict`);
+}
+
 /**
  * Gateways may expose Gemini 2.5 chat models with a provider prefix and
  * dated/preview suffixes. Reduce those aliases to the canonical family the
@@ -175,6 +220,15 @@ export const geminiDialect: Dialect = {
   },
   // Gemini 原生生图：generateContent + responseModalities，输出在 candidates[].content.parts[].inlineData。
   buildImageGeneration(node: ModelNode, req: ImageGenerationRequest): RequestPlan {
+    if (isImagenModel(req.model)) {
+      const url = imagenPredictUrl(node, req.model);
+      return {
+        method: 'POST',
+        url,
+        headers: headers(node, url, isVertexEndpoint(url) || isRegionalVertexEndpoint(url)),
+        body: { instances: [{ prompt: req.prompt }] },
+      };
+    }
     const body: Record<string, unknown> = {
       contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
       generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
@@ -195,7 +249,24 @@ export const geminiDialect: Dialect = {
   parseImage(data: unknown): ImageResult {
     const root = asRecord(data);
     if (root.error !== undefined) { const e = asRecord(root.error); throw new ModelError(String(e.message || root.error), { category: 'upstream', retryable: false, status: typeof e.code === 'number' ? e.code : undefined }); }
+    if (Array.isArray(root.predictions)) {
+      const images: ImageArtifact[] = [];
+      for (const prediction of root.predictions) {
+        const item = asRecord(prediction);
+        if (typeof item.bytesBase64Encoded === 'string' && item.bytesBase64Encoded) {
+          images.push({
+            kind: 'base64',
+            data: item.bytesBase64Encoded,
+            mimeType: typeof item.mimeType === 'string' ? item.mimeType : 'image/png',
+            index: images.length,
+          });
+        }
+      }
+      if (!images.length) throw new ModelError('Imagen response missing predictions[].bytesBase64Encoded', { category: 'validation', retryable: false });
+      return { images, raw: data };
+    }
     const candidates = Array.isArray(root.candidates) ? root.candidates : [];
+    throwGeminiContentFiltered(root, candidates);
     const images: ImageArtifact[] = [];
     let index = 0;
     for (const c of candidates) {
@@ -218,7 +289,9 @@ function parseGeminiChat(data: unknown, context: ChatParseContext = {}): TextRes
     const error = asRecord(root.error);
     throw new ModelError(String(error.message || root.error), { category: 'upstream', retryable: false, status: typeof error.code === 'number' ? error.code : undefined });
   }
-  const candidate = Array.isArray(root.candidates) ? asRecord(root.candidates[0]) : {};
+  const candidates = Array.isArray(root.candidates) ? root.candidates : [];
+  throwGeminiContentFiltered(root, candidates);
+  const candidate = asRecord(candidates[0]);
   const finishReason = String(candidate.finishReason ?? candidate.finish_reason ?? '').trim() || undefined;
   const native = geminiToolAdapter.parseToolResponse(data, {
     ...context,
@@ -237,4 +310,23 @@ function parseGeminiChat(data: unknown, context: ChatParseContext = {}): TextRes
     throw new ModelError('Gemini response missing candidates[].content.parts[].text', { category: 'validation', retryable: false });
   }
   return nativeResult(base, native);
+}
+
+function throwGeminiContentFiltered(root: Record<string, any>, candidates: unknown[]): void {
+  const feedback = asRecord(root.promptFeedback ?? root.prompt_feedback);
+  const blockReason = String(feedback.blockReason ?? feedback.block_reason ?? '').trim();
+  const finishReason = candidates
+    .map((candidate) => String(asRecord(candidate).finishReason ?? asRecord(candidate).finish_reason ?? '').trim())
+    .find((reason) => /^(safety|recitation|blocklist|prohibited_content|spii|image_safety)$/i.test(reason));
+  const blockedReason = blockReason && !/^(block_reason_unspecified|unspecified|none)$/i.test(blockReason)
+    ? blockReason
+    : finishReason;
+  const emptyCandidates = Array.isArray(root.candidates) && candidates.length === 0;
+  if (!blockedReason && !emptyCandidates) return;
+  const detail = blockedReason ? `（${blockedReason}）` : '';
+  throw new ModelError(`Gemini 拒绝生成内容，未返回可用 candidates${detail}`, {
+    category: 'upstream',
+    retryable: false,
+    code: 'content_filtered',
+  });
 }

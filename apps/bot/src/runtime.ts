@@ -1006,9 +1006,6 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       await Promise.allSettled([...activeMessageEvents]);
     }
   };
-  /** metrics 模型维度反查缓存（kind → 模型名；60s 过期，见 handleMessageEvent 内 metricsModel）。 */
-  const metricsModelCache = new Map<string, string>();
-  let metricsModelCacheAt = 0;
   async function handleMessageEvent(event: NapcatMessageEvent): Promise<BotRuntimeResult> {
     if (!acceptingMessages) return { handled: false, reason: 'runtime_closing' };
     const task = processMessageEvent(event);
@@ -1034,21 +1031,16 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     const userId = event.user_id ?? event.sender?.user_id;
     const sessionId = chatType === 'group' ? `group:${event.group_id}:${userId}` : `private:${userId}`;
     // 总览面板维度（metrics dims）：会话 key 用群号/私聊 QQ（比 sessionId 粗一级），
-    // 模型名按结果 kind 从能力绑定反查；60s TTL 缓存防每次 record 查表 + 兼容热重载换模型。
+    // 模型名按结果 kind 从当前消息配置读取，避免热重载后指标沿用旧模型名。
     const metricsSession = chatType === 'group' ? `group:${event.group_id ?? ''}` : `private:${userId ?? ''}`;
     const metricsDims = (model?: string) => (model ? { session: metricsSession, model } : { session: metricsSession });
     const metricsModel = (kind: string): string | undefined => {
-      const now = Date.now();
-      if (!metricsModelCacheAt || now - metricsModelCacheAt > 60_000) { metricsModelCache.clear(); metricsModelCacheAt = now; }
-      const cached = metricsModelCache.get(kind);
-      if (cached !== undefined) return cached || undefined;
       const c = cfg as any;
       let model = '';
       if (kind === 'chat') model = c.agent?.mainModel || c.llm?.chatModel || '';
       else if (kind === 'image.generate' || kind === 'image.edit') model = c.llm?.imageModel || '';
       else if (kind === 'video.generate') model = c.llm?.videoModel || '';
       else if (kind === 'audio.music.generate') model = c.orchestration?.suno?.model || '';
-      metricsModelCache.set(kind, model);
       return model || undefined;
     };
     // 全流程阶段计时：入口即起表（此前 startedAt 在编排之后才起算，chat 均值不含前置阶段）。
@@ -1102,8 +1094,18 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       includeImages: gcConfig.includeImages,
       maxChars: gcConfig.maxChars,
     };
+    let groupHistoryFetchFailed = false;
+    let groupHistoryFetchError: unknown;
     const rawContext = await fetchGroupContext({
-      fetchHistory: options.fetchGroupHistory,
+      fetchHistory: async (groupId, anchorMessageId, count) => {
+        try {
+          return await options.fetchGroupHistory!(groupId, anchorMessageId, count);
+        } catch (error) {
+          groupHistoryFetchFailed = true;
+          groupHistoryFetchError = error;
+          throw error;
+        }
+      },
       groupId: event.group_id,
       anchorMessageId: event.message_id,
       selfId: options.selfId?.() ?? cfg.bot.botQqId,
@@ -1116,11 +1118,18 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         placeholder: CONTENT_REJECTION_PLACEHOLDER,
       } : {}),
     });
+    if (groupHistoryFetchFailed) {
+      log?.warn('群历史上下文拉取失败', {
+        groupId: event.group_id,
+        messageCount: gcConfig.messageCount,
+        skipForward: gcConfig.skipForward,
+        maxChars: gcConfig.maxChars,
+        error: String((groupHistoryFetchError as Error)?.message || groupHistoryFetchError),
+      });
+      return undefined;
+    }
     if (!rawContext.context) {
-      // 拉取为空不再静默：可能是 get_group_msg_history 失败、skipForward/图片占位过滤光、或群里本来就没人说话。
-      if (chatType === 'group' && gcConfig.enabled && event.message_id && event.group_id) {
-        log?.warn('群历史上下文为空', { groupId: event.group_id, messageCount: gcConfig.messageCount, skipForward: gcConfig.skipForward, maxChars: gcConfig.maxChars });
-      }
+      // 成功但过滤后为空是正常结果，不与上游拉取失败混为一谈。
       return undefined;
     }
       // 跨通道互斥：群上下文已渲染的消息 id 暂存，供记忆检索输入侧排除（P0 注入去重）。
@@ -2155,7 +2164,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         hasReferencedVideo,
         includeQuoted,
       });
-    } else if (replyId && !referenced) {
+    } else if (includeQuoted && replyId && !referenced && !options.fetchReferencedMessage) {
       log?.warn('引用消息未能拉取', { replyId, includeQuoted, hasFetch: Boolean(options.fetchReferencedMessage) });
     }
 

@@ -35,6 +35,8 @@ export class QueueGateTimeoutError extends Error {
 export interface AcquireOptions {
   /** 0/缺省 = 无限等。 */
   timeoutMs?: number;
+  /** 排队取消时立即离队；已开始的工作仍由调用方把 signal 传给实际 I/O。 */
+  signal?: AbortSignal;
   /** 真正进入排队时回调（用于把 job 标记成 queued、打日志）。 */
   onQueued?: () => void;
   /** 拿到名额时回调（排队结束）。 */
@@ -49,6 +51,8 @@ interface Waiter {
   grant: (release: ReleaseSlot) => void;
   fail: (error: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
+  signal?: AbortSignal;
+  cleanup?: () => void;
   cancellable?: () => boolean;
 }
 
@@ -64,6 +68,9 @@ export class KeyedConcurrencyGate {
   constructor(private readonly label = 'gate') {}
 
   async acquire(key: string, limit: number, options: AcquireOptions = {}): Promise<ReleaseSlot> {
+    if (options.signal?.aborted || options.isCancelled?.()) {
+      return Promise.reject(cancellationError(options.signal));
+    }
     const cap = normalizeLimit(limit);
     const state = this.stateOf(key, cap);
     state.limit = cap;
@@ -76,24 +83,61 @@ export class KeyedConcurrencyGate {
 
     options.onQueued?.();
     return await new Promise<ReleaseSlot>((resolve, reject) => {
+      let settled = false;
+      let abortListener: (() => void) | undefined;
       const waiter: Waiter = {
-        grant: resolve,
-        fail: reject,
+        grant: (release) => {
+          if (settled) { release(); return; }
+          settled = true;
+          waiter.cleanup?.();
+          resolve(release);
+        },
+        fail: (error) => {
+          if (settled) return;
+          settled = true;
+          waiter.cleanup?.();
+          reject(error);
+        },
+        ...(options.signal ? { signal: options.signal } : {}),
         ...(options.isCancelled ? { cancellable: options.isCancelled } : {}),
+      };
+      const removeFromPending = (): boolean => {
+        const index = state.pending.indexOf(waiter);
+        if (index < 0) return false;
+        state.pending.splice(index, 1);
+        return true;
+      };
+      waiter.cleanup = () => {
+        if (waiter.timer) { clearTimeout(waiter.timer); waiter.timer = undefined; }
+        if (options.signal && abortListener) options.signal.removeEventListener('abort', abortListener);
+        abortListener = undefined;
       };
       const timeoutMs = Math.max(0, Math.trunc(Number(options.timeoutMs) || 0));
       if (timeoutMs > 0) {
         waiter.timer = setTimeout(() => {
-          const index = state.pending.indexOf(waiter);
           // 已经不在队列里说明名额刚好转交给我了（或用别的方式结束了），不要再 reject。
-          if (index < 0) return;
-          state.pending.splice(index, 1);
-          reject(new QueueGateTimeoutError(key, timeoutMs));
-          this.collect(key, state);
+          if (!removeFromPending()) return;
+          waiter.fail(new QueueGateTimeoutError(key, timeoutMs));
+          this.dispatch(key, state);
         }, timeoutMs);
         waiter.timer.unref?.();
       }
       state.pending.push(waiter);
+      if (options.signal) {
+        abortListener = () => {
+          if (!removeFromPending()) return;
+          waiter.fail(cancellationError(options.signal));
+          this.dispatch(key, state);
+        };
+        options.signal.addEventListener('abort', abortListener, { once: true });
+      }
+      // Recheck after enqueue/listener registration to close the abort race.
+      if (options.signal?.aborted || options.isCancelled?.()) {
+        if (removeFromPending()) {
+          waiter.fail(cancellationError(options.signal));
+          this.dispatch(key, state);
+        }
+      }
     });
   }
 
@@ -115,7 +159,7 @@ export class KeyedConcurrencyGate {
   reset(): void {
     for (const [key, state] of this.states) {
       for (const waiter of state.pending) {
-        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.cleanup?.();
       }
       this.states.delete(key);
     }
@@ -152,10 +196,10 @@ export class KeyedConcurrencyGate {
       if (cap > 0 && state.running >= cap) break;
       const waiter = state.pending.shift();
       if (!waiter) break;
-      if (waiter.timer) clearTimeout(waiter.timer);
+      waiter.cleanup?.();
       // 排队期间调用方取消了：跳过它，名额继续给下一个。
-      if (waiter.cancellable?.()) {
-        waiter.fail(new Error('排队期间请求已取消。'));
+      if (waiter.signal?.aborted || waiter.cancellable?.()) {
+        waiter.fail(cancellationError(waiter.signal));
         continue;
       }
       state.running += 1;
@@ -168,6 +212,18 @@ export class KeyedConcurrencyGate {
   private collect(key: string, state: GateState): void {
     if (state.running <= 0 && state.pending.length === 0) this.states.delete(key);
   }
+}
+
+function cancellationError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  const error = new Error(reason instanceof Error && reason.message
+    ? reason.message
+    : typeof reason === 'string' && reason
+      ? reason
+      : '排队期间请求已取消。');
+  error.name = 'AbortError';
+  (error as Error & { code?: string }).code = 'cancelled';
+  return error;
 }
 
 function normalizeLimit(value: number): number {

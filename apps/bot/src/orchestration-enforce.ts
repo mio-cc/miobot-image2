@@ -432,6 +432,10 @@ export class OrchestrationEnforcer {
 
   /** 面板/诊断用：当前全部能力（含插件）。 */
   listCapabilities(): CapabilityDescriptor[] {
+    // Agent enforce 会在每轮构造模型 ToolSpec 时通过这里读取能力列表，
+    // 它不经过下面的旧编排 handle() 路径。先刷新配置，确保 capabilityOverrides
+    //（包括 presentationHint）和运行时 gates 能在面板保存后立即反映到工具契约。
+    this.refreshConfig(this.options.getConfig());
     return this.registry.list();
   }
 

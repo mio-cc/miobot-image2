@@ -468,6 +468,7 @@ export async function generateComfyUiImages(options: ComfyUiGenerateOptions, req
       maxConcurrent: comfyConfig.maxConcurrent ?? 1,
       maxQueue: comfyConfig.maxQueue ?? 10,
       queueTimeoutMs: comfyConfig.queueTimeoutMs ?? 900000,
+      signal: req.signal,
       label: node.name,
       logger: options.logger,
     }, async () => {

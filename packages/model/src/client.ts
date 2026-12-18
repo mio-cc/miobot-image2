@@ -751,6 +751,11 @@ export class ModelClient {
       throw new ModelError(`方言 ${dialect.id} 不支持操作 ${op}`, { category: 'validation', retryable: false, code: 'dialect_unsupported' });
     }
     const plan = build(dialect, node);
+    if (op === 'image.generate' || op === 'image.edit') {
+      this.logger?.info?.('model image request route', {
+        op, nodeIndex, model, dialect: dialect.id, method: plan.method, route: safeRequestRoute(plan.url),
+      });
+    }
     const resolvedTimeout = Math.max(1, Math.trunc(timeoutMs ?? this.timeoutMs));
     const healKey = healingKey(node, model);
 
@@ -1031,6 +1036,16 @@ function errorFromResponse(response: HttpResponse): ModelError {
     status: response.status,
     code: classification.code || classification.kind,
   });
+}
+
+/** Log the resolved request target without credentials or query parameters. */
+function safeRequestRoute(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return String(value || '').split(/[?#]/, 1)[0].slice(0, 500);
+  }
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {

@@ -1,5 +1,5 @@
 import { NapcatAdapter } from '../../../packages/napcat/src/index.js';
-import { createCapabilityRegistry, createModelClient, createReloadableRegistry } from '../../../packages/model/src/index.js';
+import { createCapabilityRegistry, createModelClient, createReloadableRegistry, dialectFor } from '../../../packages/model/src/index.js';
 import { FileModelCapabilityStore } from './model-capability-store.js';
 import { FileModelContractStore } from './model-contract-store.js';
 import { capabilityKey } from '../../../packages/model/src/capability/memory.js';
@@ -369,6 +369,8 @@ export function startBot(options: StartBotOptions = {}): RunningBot {
       };
     };
     const imageCapability = resolveCapability(cfg.llm.imageModel, 'image.generate', imageNodeIndex);
+    const imageModelNode = toModelNodes(cfg)[imageNodeIndex];
+    const imageDialect = imageModelNode ? dialectFor(imageModelNode, cfg.llm.imageModel).id : undefined;
     const editCapability = resolveCapability(cfg.llm.editModel, 'image.edit', editNodeIndex);
     const videoModel = String(cfg.llm.videoModel || '').trim() || cfg.llm.chatModel;
     const videoCapability = resolveCapability(videoModel, 'video.generate', videoNodeIndex);
@@ -397,6 +399,7 @@ export function startBot(options: StartBotOptions = {}): RunningBot {
         nodeName: imageNode?.name || '',
         model: cfg.llm.imageModel,
         provider: imageNode?.kind === 'comfyui' || imageNode?.comfyui ? 'comfyui' : 'model',
+        dialect: imageDialect,
         ...imageCapability,
       },
       imageEdit: { nodeIndex: cfg.llm.editNodeIndex, model: cfg.llm.editModel, ...editCapability },
@@ -1962,12 +1965,17 @@ const memoryService = memoryBackend === 'qdrant'
   };
   type AgentToolQueueState = { activeJobId?: string; pending: AgentToolQueueEntry[] };
   const agentToolQueues = new Map<string, AgentToolQueueState>();
+  const agentToolJobLifecycle = new Map<string, { key: string; executionSettled: boolean; deliverySettled: boolean }>();
   const agentToolQueueKey = (sessionKey: string, toolName: string) => sessionKey + '\u0000' + toolName;
   let toolJobRuntime!: ToolJobRuntime;
   const startQueuedAgentToolJob = (key: string): void => {
     const state = agentToolQueues.get(key);
     if (!state || state.activeJobId) return;
-    const next = state.pending.shift();
+    let next: AgentToolQueueEntry | undefined;
+    while (state.pending.length && !next) {
+      const candidate = state.pending.shift();
+      if (candidate && toolJobRuntime.get(candidate.job.jobId)?.status === 'queued') next = candidate;
+    }
     if (!next) {
       agentToolQueues.delete(key);
       return;
@@ -1975,6 +1983,14 @@ const memoryService = memoryBackend === 'qdrant'
     state.activeJobId = next.job.jobId;
     logger.info('异步工具任务出队', { toolName: next.job.toolName, jobId: next.job.jobId, queued: state.pending.length });
     void toolJobRuntime.run(next.job.jobId, next.run, next.timeoutMs);
+  };
+  const advanceAgentToolQueueIfSettled = (jobId: string): void => {
+    const lifecycle = agentToolJobLifecycle.get(jobId);
+    if (!lifecycle || !lifecycle.executionSettled || !lifecycle.deliverySettled) return;
+    agentToolJobLifecycle.delete(jobId);
+    const state = agentToolQueues.get(lifecycle.key);
+    if (state?.activeJobId === jobId) state.activeJobId = undefined;
+    startQueuedAgentToolJob(lifecycle.key);
   };
   const agentJobDeadLetterFile = process.env.MIOBOT_AGENT_JOB_DEAD_LETTER_FILE || path.join(dataDir, 'agent-tool-job-dead-letters.json');
   const recordAgentJobDeadLetter = (job: ToolJobRecord, reason: string): void => {
@@ -2013,8 +2029,28 @@ const memoryService = memoryBackend === 'qdrant'
       if (job.status === 'queued') return;
       const queueKey = agentToolQueueKey(job.sessionKey, job.toolName);
       const state = agentToolQueues.get(queueKey);
-      if (state?.activeJobId === job.jobId) state.activeJobId = undefined;
-      queueAgentJobResume(job, () => startQueuedAgentToolJob(queueKey));
+      // A cancelled queued entry never owned the session slot; remove it so it
+      // cannot start later. Active work keeps the slot until its real handler
+      // settles, even if the user has already received a timeout/cancel result.
+      if (state && state.activeJobId !== job.jobId) {
+        const index = state.pending.findIndex((entry) => entry.job.jobId === job.jobId);
+        if (index >= 0) state.pending.splice(index, 1);
+      }
+      agentToolJobLifecycle.set(job.jobId, {
+        key: queueKey,
+        executionSettled: state?.activeJobId !== job.jobId || !toolJobRuntime.isExecuting(job.jobId),
+        deliverySettled: false,
+      });
+      queueAgentJobResume(job, () => {
+        const lifecycle = agentToolJobLifecycle.get(job.jobId);
+        if (lifecycle) lifecycle.deliverySettled = true;
+        advanceAgentToolQueueIfSettled(job.jobId);
+      });
+    },
+    onExecutionSettled: (job) => {
+      const lifecycle = agentToolJobLifecycle.get(job.jobId);
+      if (lifecycle) lifecycle.executionSettled = true;
+      advanceAgentToolQueueIfSettled(job.jobId);
     },
     onError: (error) => logger.warn('tool job persistence failed', { error: String((error as Error)?.message || error) }),
   });
@@ -2101,6 +2137,7 @@ const memoryService = memoryBackend === 'qdrant'
             if (queueLimit <= 0) return () => undefined;
             // 等类级别名额期间把 job 标成 queued——否则日志/面板会显示 running 却什么都没跑。
             const release = await runtimeQueues.toolQueues.acquire('tool:' + queueClass, queueLimit, {
+              signal,
               onQueued: () => {
                 toolJobRuntime.markQueued(job.jobId, '排队等待 ' + queueClass + ' 队列名额');
                 logger.info('异步工具任务等待队列类别名额', { toolName: call.name, jobId: job.jobId, queueClass, queueLimit });
