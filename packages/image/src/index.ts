@@ -1,5 +1,5 @@
 ﻿import { normalizeError } from '../../core/src/index.js';
-import type { ImageArtifact, ImageResult, LlmProviderError, TextCompletionResult } from '../../llm/src/index.js';
+import { LlmProviderError, type ImageArtifact, type ImageResult, type TextCompletionResult } from '../../llm/src/index.js';
 import type { ReplyContext, ReplyDispatchResult, ReplyStrategyEngine } from '../../reply/src/index.js';
 import type { PackageDescriptor, SerializableError } from '@miobot-v2/shared';
 
@@ -146,9 +146,9 @@ export class ImageModule {
         size: params.size,
         count: params.count,
         quality: params.quality,
-        timeoutMs: input.timeoutMs || this.options.imageTimeoutMs,
+        timeoutMs: positiveInt(input.timeoutMs, this.options.imageTimeoutMs),
       });
-      const images = artifactsToSendableImages(result.images);
+      const images = artifactsToSendableImages(result?.images);
       const reply = input.context && this.options.reply ? await this.options.reply.replyImages(input.context, images) : undefined;
       return { prompt, params: { ...params, prompt }, images, artifacts: result.images, reply };
     } catch (error) {
@@ -170,12 +170,12 @@ export class ImageModule {
       mask: input.mask,
       size: params.size,
       quality: params.quality,
-      timeoutMs: input.timeoutMs || this.options.editTimeoutMs,
+      timeoutMs: positiveInt(input.timeoutMs, this.options.editTimeoutMs),
       requestMode: this.options.imageEditRequestMode,
     };
     try {
       const result = await this.editWithReferenceFallback(request);
-      const images = artifactsToSendableImages(result.images);
+      const images = artifactsToSendableImages(result?.images);
       const reply = input.context && this.options.reply ? await this.options.reply.replyImages(input.context, images) : undefined;
       return { prompt, params: { ...params, prompt }, images, artifacts: result.images, reply };
     } catch (error) {
@@ -319,6 +319,11 @@ export function applyTemplateById(rawPrompt: string, templateId: string | undefi
 }
 
 export function artifactsToSendableImages(artifacts: ImageArtifact[]): string[] {
+  if (!Array.isArray(artifacts) || !artifacts.length || artifacts.some((artifact) =>
+    !artifact || (artifact.kind !== 'base64' && artifact.kind !== 'url') || typeof artifact.data !== 'string' || !artifact.data.trim(),
+  )) {
+    throw new LlmProviderError('图片服务未返回有效图片', { category: 'upstream', code: 'invalid_image_response', retryable: false });
+  }
   return artifacts.map((artifact) => artifact.kind === 'base64' ? `base64://${artifact.data}` : artifact.data);
 }
 
@@ -384,6 +389,6 @@ function clampCount(value: number, maxCount: number): number {
 }
 
 function positiveInt(value: unknown, fallback: number): number {
-  const parsed = Number(value);
+  const parsed = Math.trunc(Number(value));
   return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback;
 }

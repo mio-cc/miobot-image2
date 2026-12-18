@@ -143,7 +143,7 @@ async function ensureReferenceAssetIds(input: EditImageProviderInput): Promise<s
   return savedReferenceAssets.map((asset) => asset.id);
 }
 
-async function saveReferenceImageInput(input: ReferenceImageInput): Promise<GeneratedAsset> {
+export async function saveReferenceImageInput(input: ReferenceImageInput): Promise<GeneratedAsset> {
   const parsed = referenceDataUrlToBytes(input);
   const imageSize = await readImageSize(parsed.bytes);
   if (!imageSize) {

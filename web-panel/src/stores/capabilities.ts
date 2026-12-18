@@ -2,6 +2,10 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import client, { errorMessage } from '../api/client';
 
+function hasOwn(record: object | null | undefined, key: string): boolean {
+    return record != null && Object.prototype.hasOwnProperty.call(record, key);
+}
+
 /**
  * 能力体检结果。
  * 后端按「用户覆盖 → 按模型 ID 推断」解析出每项能力实际可不可用，
@@ -45,12 +49,28 @@ export const useCapabilityStore = defineStore('capabilities', () => {
     /** 上次响应的内容指纹（ETag）。TTL 过期后带着它协商，未变化则 304 空体、复用内存缓存。 */
     const registryEtag = ref('');
 
+    /**
+     * 异步请求的生命周期保护。
+     *
+     * generation 用来切断 reset/登出前的整批请求；各操作自己的 sequence
+     * 用来保证同一类请求中，后发请求的响应不会被先发响应覆盖。解析结果
+     * 按模型分别编号，这样不同模型仍然可以并行写入各自的缓存。
+     */
+    let generation = 0;
+    let refreshSequence = 0;
+    let registrySequence = 0;
+    const resolveSequences = new Map<string, number>();
+
+    function isCurrent(requestGeneration: number, requestSequence: number, currentSequence: number): boolean {
+        return requestGeneration === generation && requestSequence === currentSequence;
+    }
+
     const brokenCount = computed(() => bindings.value.filter(item => item.enabled && !item.ok).length);
     const okCount = computed(() => bindings.value.filter(item => item.ok).length);
 
     /** 模型 ID → 能力。体检结果与按需解析结果合并；没查过就是空。 */
     const modelCapabilityMap = computed(() => {
-        const map: Record<string, string[]> = {};
+        const map: Record<string, string[]> = Object.create(null);
         for (const item of bindings.value) {
             if (item.model) map[item.model] = item.operations || [];
         }
@@ -63,18 +83,25 @@ export const useCapabilityStore = defineStore('capabilities', () => {
 
     async function refresh(force = false) {
         if (!force && bindings.value.length && Date.now() - bindingsFetchedAt.value < FRESH_MS) return;
+        const requestGeneration = generation;
+        const requestSequence = ++refreshSequence;
         loading.value = true;
         error.value = '';
         try {
             const res = await client.get('/capabilities');
+            if (!isCurrent(requestGeneration, requestSequence, refreshSequence)) return;
             bindings.value = res.data.bindings || [];
             labels.value = res.data.labels || {};
             bindingsFetchedAt.value = Date.now();
             lastCheckedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         } catch (e: any) {
-            error.value = errorMessage(e, '能力体检失败');
+            if (isCurrent(requestGeneration, requestSequence, refreshSequence)) {
+                error.value = errorMessage(e, '能力体检失败');
+            }
         } finally {
-            loading.value = false;
+            if (isCurrent(requestGeneration, requestSequence, refreshSequence)) {
+                loading.value = false;
+            }
         }
     }
 
@@ -83,6 +110,8 @@ export const useCapabilityStore = defineStore('capabilities', () => {
      *  TTL 负责"不发请求"，ETag 负责"发了请求也只回空体"）。 */
     async function refreshRegistry(force = false) {
         if (!force && registry.value.length && Date.now() - registryFetchedAt.value < FRESH_MS) return;
+        const requestGeneration = generation;
+        const requestSequence = ++registrySequence;
         registryLoading.value = true;
         registryError.value = '';
         try {
@@ -91,6 +120,7 @@ export const useCapabilityStore = defineStore('capabilities', () => {
                 headers: registryEtag.value ? { 'If-None-Match': registryEtag.value } : undefined,
                 validateStatus: (status: number) => (status >= 200 && status < 300) || status === 304,
             });
+            if (!isCurrent(requestGeneration, requestSequence, registrySequence)) return;
             if (res.status === 304) {
                 // 内容未变：保留现有数据，TTL 重新计时。
                 registryFetchedAt.value = Date.now();
@@ -105,9 +135,13 @@ export const useCapabilityStore = defineStore('capabilities', () => {
                 });
             registryFetchedAt.value = Date.now();
         } catch (e: any) {
-            registryError.value = e?.response?.data?.error || e?.message || '读取能力注册表失败';
+            if (isCurrent(requestGeneration, requestSequence, registrySequence)) {
+                registryError.value = e?.response?.data?.error || e?.message || '读取能力注册表失败';
+            }
         } finally {
-            registryLoading.value = false;
+            if (isCurrent(requestGeneration, requestSequence, registrySequence)) {
+                registryLoading.value = false;
+            }
         }
     }
 
@@ -117,10 +151,15 @@ export const useCapabilityStore = defineStore('capabilities', () => {
      */
     async function resolve(nodeIndex: number, model: string) {
         const key = String(model || '').trim();
-        if (!key || resolved.value[key]) return resolved.value[key];
+        if (!key) return undefined;
+        if (hasOwn(resolved.value, key)) return resolved.value[key];
+        const requestGeneration = generation;
+        const requestSequence = (resolveSequences.get(key) || 0) + 1;
+        resolveSequences.set(key, requestSequence);
         try {
             const res = await client.post('/capabilities/resolve', { nodeIndex, model: key });
             const ops = res.data?.resolved?.operations || [];
+            if (!isCurrent(requestGeneration, requestSequence, resolveSequences.get(key) || 0)) return undefined;
             resolved.value = { ...resolved.value, [key]: ops };
             return ops;
         } catch {
@@ -129,12 +168,19 @@ export const useCapabilityStore = defineStore('capabilities', () => {
     }
 
     function reset() {
+        ++generation;
+        ++refreshSequence;
+        ++registrySequence;
+        resolveSequences.clear();
         bindings.value = [];
+        labels.value = {};
         resolved.value = {};
+        loading.value = false;
         error.value = '';
         lastCheckedAt.value = '';
         bindingsFetchedAt.value = 0;
         registry.value = [];
+        registryLoading.value = false;
         registryError.value = '';
         registryFetchedAt.value = 0;
         registryEtag.value = '';

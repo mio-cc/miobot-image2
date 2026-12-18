@@ -28,6 +28,7 @@ const memoryUserId = ref('');
 const memoryQuery = ref('');
 const memoryDryRun = ref(true);
 const memoryActionResult = ref<any>(null);const memoryBackendStatus = ref<any>(null);const memoryBackendDraft = ref({ backend: 'orama', qdrantUrl: '', collection: 'miobot_memory', apiKey: '' });
+const memoryActionRunning = ref(false);
 const memoryBackendSaving = ref(false);
 const memoryBackendMessage = ref('');
 const memoryBackendOptions = [
@@ -93,6 +94,8 @@ const memoryChatTypeOptions = [
 ];
 
 async function runMemoryAction() {
+    if (memoryActionRunning.value) return;
+    memoryActionRunning.value = true;
     try {
         memoryActionResult.value = { status: 'queued' };
         const res = await client.post('/orchestration/memory/actions', {
@@ -116,6 +119,8 @@ async function runMemoryAction() {
         memoryActionResult.value = { status: 'timeout' };
     } catch (error: any) {
         memoryActionResult.value = { status: 'error', error: error?.response?.data?.error || String(error?.message || error) };
+    } finally {
+        memoryActionRunning.value = false;
     }
 }
 </script>
@@ -229,7 +234,7 @@ async function runMemoryAction() {
         <FormField v-if="memoryActionType === 'search' || memoryActionType === 'clear_group' || memoryActionType === 'list'" label="群号"><input v-model="memoryGroupId" class="input-field font-mono" /></FormField>
         <FormField v-if="memoryActionType === 'search' || memoryActionType === 'clear_user'" label="用户 QQ"><input v-model="memoryUserId" class="input-field font-mono" /></FormField>
         <FormField v-if="memoryActionType === 'search'" label="检索语义"><input v-model="memoryQuery" class="input-field" placeholder="例如：和泉纱雾海报" /></FormField>
-        <div class="flex items-end"><button class="btn-primary" type="button" @click="runMemoryAction">执行</button></div>
+        <div class="flex items-end"><button class="btn-primary" type="button" :disabled="memoryActionRunning" @click="runMemoryAction">{{ memoryActionRunning ? '执行中…' : '执行' }}</button></div>
       </div>
       <pre v-if="memoryActionResult" class="mt-3 text-xs bg-black/20 p-3 rounded max-h-[260px] overflow-auto">{{ JSON.stringify(memoryActionResult, null, 2) }}</pre>
     </SectionCard>

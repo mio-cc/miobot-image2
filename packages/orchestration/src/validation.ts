@@ -146,6 +146,9 @@ export function normalizeCapabilityArgs(schema: unknown, args: unknown, basePath
     }
 
     if (typeof value === 'string') {
+      if (typeof currentSchema.maxLength === 'number' && value.length > currentSchema.maxLength) {
+        issues.push(issue(path, 'maxLength', '长度不能大于 ' + currentSchema.maxLength));
+      }
       if (typeof currentSchema.minLength === 'number' && value.length < currentSchema.minLength) {
         issues.push(issue(path, 'minLength', `长度不能小于 ${currentSchema.minLength}`));
       }
@@ -194,5 +197,15 @@ export function normalizeCapabilityArgs(schema: unknown, args: unknown, basePath
   };
 
   const normalized = normalize(schema, args, basePath);
+  // Revalidate the values that will actually execute, including constraints
+  // such as anyOf/const that normalization does not transform. Keep range
+  // clamping and array truncation, and avoid duplicate diagnostics.
+  const reported = new Set(issues.map((item) => item.path + '|' + item.code));
+  for (const item of validateCapabilityArgs(schema, normalized, basePath).issues) {
+    const key = item.path + '|' + item.code;
+    if (reported.has(key)) continue;
+    reported.add(key);
+    issues.push(item);
+  }
   return { ok: issues.length === 0, args: normalized, issues, warnings };
 }

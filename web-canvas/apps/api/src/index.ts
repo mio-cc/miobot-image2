@@ -1,5 +1,6 @@
 import { relative } from "node:path";
 import { pathToFileURL } from "node:url";
+import { timingSafeEqual } from "node:crypto";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
@@ -61,9 +62,16 @@ import {
 import { getProviderConfig, isProviderSourceOrder, saveProviderConfig } from "./provider-config.js";
 import { runtimePaths, serverConfig } from "./runtime.js";
 import { getStorageConfig, saveStorageConfig, testStorageConfig } from "./storage-config.js";
+import { CanvasJobRuntime } from "./image-jobs.js";
+import { runImageInterrogation, type InterrogationInput } from "./interrogation.js";
 
 const MAX_PROJECT_SNAPSHOT_BYTES = 100 * 1024 * 1024;
+// Three 50 MiB reference images are base64 encoded in JSON (about 200 MiB);
+// leave room for data URL prefixes and the remaining request fields.
+const MAX_JSON_BODY_BYTES = 210 * 1024 * 1024;
+const MAX_REFERENCE_IMAGE_BYTES = 50 * 1024 * 1024;
 const MAX_PROJECT_NAME_LENGTH = 120;
+const PUBLIC_CANVAS_API_PATHS = new Set(["/api/health", "/api/config", "/api/auth/status"]);
 
 interface ProjectPayload {
   name?: string;
@@ -71,6 +79,7 @@ interface ProjectPayload {
 }
 
 export const app = new Hono();
+const canvasJobs = new CanvasJobRuntime();
 
 app.onError((error, c) => {
   console.error(error);
@@ -83,6 +92,42 @@ app.onError((error, c) => {
     },
     500
   );
+});
+
+// Keep the standalone canvas app compatible with the integrated Miobot
+// launcher. The integrated service exposes canvas routes under /canvas-api,
+// while the Hono API itself owns the /api namespace. Supporting the alias here
+// lets the same built frontend work in Vite dev, Docker, and the integrated
+// launcher without changing asset URLs at runtime.
+app.use("/canvas-api/*", async (c) => {
+  const original = c.req.raw;
+  const target = new URL(c.req.url);
+  target.pathname = target.pathname.replace(/^\/canvas-api(?=\/|$)/u, "/api");
+  const init: RequestInit & { duplex?: "half" } = {
+    method: original.method,
+    headers: original.headers,
+    redirect: original.redirect
+  };
+  if (original.method !== "GET" && original.method !== "HEAD") {
+    init.body = original.body;
+    init.duplex = "half";
+  }
+  return app.fetch(new Request(target, init));
+});
+
+app.use("/api/*", async (c, next) => {
+  if (isPublicCanvasApiProbe(c.req.method, c.req.path) || !hasConfiguredCanvasApiToken()) {
+    await next();
+    return;
+  }
+
+  if (hasValidCanvasApiToken(c.req.raw)) {
+    await next();
+    return;
+  }
+
+  c.header("WWW-Authenticate", "Bearer");
+  return c.json(errorResponse("unauthorized", "Unauthorized"), 401);
 });
 
 app.get("/api/health", (c) =>
@@ -121,7 +166,7 @@ app.get("/api/provider-config", (c) => c.json(getProviderConfig()));
 app.put("/api/provider-config", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const parsed = parseProviderConfigPayload(payload.value);
@@ -151,7 +196,7 @@ app.post("/api/auth/codex/device/start", async (c) => {
 app.post("/api/auth/codex/device/poll", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const parsed = parseCodexPollPayload(payload.value);
@@ -179,7 +224,7 @@ app.get("/api/gallery", (c) => c.json(getGalleryImages(parseCollectionQuery(c)))
 app.patch("/api/gallery/:outputId/favorite", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const favorite = parseFavoritePayload(payload.value);
@@ -208,10 +253,20 @@ app.delete("/api/gallery/:outputId", (c) => {
 
 app.get("/api/interrogations", (c) => c.json(getInterrogations(parseCollectionQuery(c))));
 
+app.get("/api/images/jobs/:jobId", (c) => {
+  const job = canvasJobs.getImageJob(c.req.param("jobId"));
+  return job ? c.json({ job }) : c.json(errorResponse("not_found", "Image job not found."), 404);
+});
+
+app.get("/api/interrogate/jobs/:jobId", (c) => {
+  const job = canvasJobs.getInterrogationJob(c.req.param("jobId"));
+  return job ? c.json({ job }) : c.json(errorResponse("not_found", "Interrogation job not found."), 404);
+});
+
 app.patch("/api/interrogations/:id/favorite", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const favorite = parseFavoritePayload(payload.value);
@@ -232,7 +287,7 @@ app.get("/api/storage/config", (c) => c.json(getStorageConfig()));
 app.put("/api/storage/config", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const parsed = parseStorageConfigPayload(payload.value);
@@ -250,7 +305,7 @@ app.put("/api/storage/config", async (c) => {
 app.post("/api/storage/config/test", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const parsed = parseStorageConfigPayload(payload.value);
@@ -327,7 +382,7 @@ app.put("/api/project", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
     logProjectSaveRejected(payload.error, c.req.raw);
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const parsed = parseProjectPayload(payload.value);
@@ -342,12 +397,22 @@ app.put("/api/project", async (c) => {
 app.post("/api/images/generate", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const parsed = parseGeneratePayload(payload.value);
   if (!parsed.ok) {
     return c.json(parsed.error, 400);
+  }
+
+  if (isAsyncRequested(c.req.url)) {
+    const job = canvasJobs.createImageJob("generate", async (signal) => {
+      const provider = await createConfiguredImageProvider(signal);
+      const result = await runTextToImageGeneration(parsed.value, provider, signal);
+      return result.record;
+    });
+    if (!job) return jobQueueFull(c);
+    return c.json({ job }, 202);
   }
 
   try {
@@ -365,12 +430,22 @@ app.post("/api/images/generate", async (c) => {
 app.post("/api/images/edit", async (c) => {
   const payload = await readJson(c.req.raw);
   if (!payload.ok) {
-    return c.json(payload.error, 400);
+    return c.json(payload.error, payload.status ?? 400);
   }
 
   const parsed = parseEditPayload(payload.value);
   if (!parsed.ok) {
-    return c.json(parsed.error, 400);
+    return c.json(parsed.error, parsed.status ?? 400);
+  }
+
+  if (isAsyncRequested(c.req.url)) {
+    const job = canvasJobs.createImageJob("edit", async (signal) => {
+      const provider = await createConfiguredImageProvider(signal);
+      const result = await runReferenceImageGeneration(parsed.value, provider, signal);
+      return result.record;
+    });
+    if (!job) return jobQueueFull(c);
+    return c.json({ job }, 202);
   }
 
   try {
@@ -382,6 +457,31 @@ app.post("/api/images/edit", async (c) => {
     }
 
     throw error;
+  }
+});
+
+app.post("/api/interrogate", async (c) => {
+  const payload = await readJson(c.req.raw);
+  if (!payload.ok) return c.json(payload.error, payload.status ?? 400);
+  const parsed = parseInterrogationPayload(payload.value);
+  if (!parsed.ok) return c.json(parsed.error, parsed.status ?? 400);
+
+  if (isAsyncRequested(c.req.url)) {
+    const job = canvasJobs.createInterrogationJob(async (signal) => {
+      const provider = await createConfiguredImageProvider(signal);
+      return runImageInterrogation(parsed.value, provider, signal);
+    });
+    if (!job) return jobQueueFull(c);
+    return c.json({ job }, 202);
+  }
+
+  try {
+    const provider = await createConfiguredImageProvider(c.req.raw.signal);
+    const item = await runImageInterrogation(parsed.value, provider, c.req.raw.signal);
+    return c.json({ item });
+  } catch (error) {
+    if (error instanceof ProviderError) return providerErrorJson(c, error);
+    return c.json(errorResponse("interrogate_failed", errorToMessage(error)), 502);
   }
 });
 
@@ -410,6 +510,39 @@ function errorResponse(code: string, message: string): ErrorResponseBody {
   };
 }
 
+function isPublicCanvasApiProbe(method: string, path: string): boolean {
+  return (method === "GET" || method === "HEAD") && PUBLIC_CANVAS_API_PATHS.has(path);
+}
+
+function hasConfiguredCanvasApiToken(): boolean {
+  return configuredCanvasApiTokens().length > 0;
+}
+
+function hasValidCanvasApiToken(request: Request): boolean {
+  const provided = parseBearerToken(request.headers.get("authorization"));
+  if (!provided) {
+    return false;
+  }
+
+  const providedBytes = Buffer.from(provided, "utf8");
+  return configuredCanvasApiTokens().some((expected) => {
+    const expectedBytes = Buffer.from(expected, "utf8");
+    return providedBytes.length === expectedBytes.length && timingSafeEqual(providedBytes, expectedBytes);
+  });
+}
+
+function configuredCanvasApiTokens(): string[] {
+  return [process.env.CANVAS_API_TOKEN, process.env.MIOBOT_CANVAS_API_TOKEN]
+    .map((value) => value?.trim() ?? "")
+    .filter((value, index, values) => value.length > 0 && values.indexOf(value) === index);
+}
+
+function parseBearerToken(value: string | null): string | undefined {
+  const match = /^Bearer[ \t]+(.+)$/iu.exec(value?.trim() ?? "");
+  const token = match?.[1]?.trim();
+  return token || undefined;
+}
+
 function downloadFileName(fileName: string): string {
   return fileName.replace(/[^a-zA-Z0-9._-]/gu, "_");
 }
@@ -429,6 +562,7 @@ type ParseResult<T> =
   | {
       ok: false;
       error: ErrorResponseBody;
+      status?: 400 | 413;
     };
 
 function logProjectSaveRejected(error: ErrorResponseBody, request: Request): void {
@@ -467,6 +601,39 @@ function providerErrorJson(_c: Context, error: ProviderError) {
 
 function providerHttpStatus(status: number): number {
   return Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
+}
+
+function isAsyncRequested(rawUrl: string): boolean {
+  const value = new URL(rawUrl).searchParams.get("async");
+  return value === "1" || value === "true";
+}
+
+function jobQueueFull(c: Context) {
+  c.header("Retry-After", "10");
+  return c.json(errorResponse("queue_full", "任务队列已满，请稍后重试。"), 503);
+}
+
+function parseInterrogationPayload(input: unknown): ParseResult<InterrogationInput> {
+  if (!isRecord(input)) {
+    return { ok: false, error: errorResponse("invalid_request", "请求内容必须是 JSON 对象。") };
+  }
+  const rawImage = input.image;
+  const rawDataUrl = typeof rawImage === "string"
+    ? rawImage
+    : isRecord(rawImage)
+      ? rawImage.dataUrl
+      : undefined;
+  if (rawDataUrl === undefined) {
+    return { ok: false, error: errorResponse("invalid_request", "缺少上传图片数据。") };
+  }
+
+  const image = parseImageDataUrl(rawDataUrl, "invalid_request");
+  if (!image.ok) {
+    return image;
+  }
+
+  const fileName = isRecord(rawImage) ? parseOptionalString(rawImage.fileName) : undefined;
+  return { ok: true, value: { image: image.value, fileName } };
 }
 
 function parseGeneratePayload(input: unknown): ParseResult<ImageProviderInput> {
@@ -582,17 +749,14 @@ function parseReferenceImages(input: Record<string, unknown>): ParseResult<Refer
       };
     }
 
-    const dataUrl = rawReferenceImage.dataUrl;
-    if (typeof dataUrl !== "string" || dataUrl.trim().length === 0) {
-      return {
-        ok: false,
-        error: errorResponse("unsupported_provider_behavior", "参考图像格式不受支持。")
-      };
+    const dataUrl = parseImageDataUrl(rawReferenceImage.dataUrl, "unsupported_provider_behavior");
+    if (!dataUrl.ok) {
+      return dataUrl;
     }
 
     const fileName = rawReferenceImage.fileName;
     referenceImages.push({
-      dataUrl,
+      dataUrl: dataUrl.value,
       fileName: typeof fileName === "string" && fileName.trim() ? fileName.trim() : undefined
     });
   }
@@ -638,6 +802,52 @@ function parseReferenceAssetIds(input: Record<string, unknown>, referenceImageCo
     ok: true,
     value: referenceAssetIds
   };
+}
+
+function parseImageDataUrl(value: unknown, invalidCode: "invalid_request" | "unsupported_provider_behavior"): ParseResult<string> {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return {
+      ok: false,
+      error: errorResponse(invalidCode, "图片必须是 PNG、JPEG 或 WebP 的 base64 data URL。")
+    };
+  }
+
+  const dataUrl = value.trim();
+  const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/]+={0,2})$/iu.exec(dataUrl);
+  if (!match) {
+    return {
+      ok: false,
+      error: errorResponse(invalidCode, "图片必须是 PNG、JPEG 或 WebP 的 base64 data URL。")
+    };
+  }
+
+  const encoded = match[2];
+  const unpaddedLength = encoded.replace(/=+$/u, "").length;
+  const padding = encoded.length - unpaddedLength;
+  if ((padding > 0 && encoded.length % 4 !== 0) || unpaddedLength % 4 === 1) {
+    return {
+      ok: false,
+      error: errorResponse(invalidCode, "图片的 base64 数据格式不受支持。")
+    };
+  }
+
+  const decodedBytes = Math.floor(unpaddedLength * 3 / 4);
+  if (decodedBytes <= 0) {
+    return {
+      ok: false,
+      error: errorResponse(invalidCode, "图片的 base64 数据不能为空。")
+    };
+  }
+
+  if (decodedBytes > MAX_REFERENCE_IMAGE_BYTES) {
+    return {
+      ok: false,
+      error: errorResponse("payload_too_large", "单张参考图不能超过 50MB。"),
+      status: 413
+    };
+  }
+
+  return { ok: true, value: dataUrl };
 }
 
 function parseStorageConfigPayload(input: unknown): ParseResult<SaveStorageConfigRequest> {
@@ -983,11 +1193,11 @@ function parsePositiveIntegerValue(value: unknown): number | undefined {
   const parsed =
     typeof value === "number"
       ? value
-      : typeof value === "string"
-        ? Number.parseInt(value.trim(), 10)
+      : typeof value === "string" && /^\d+$/u.test(value.trim())
+        ? Number(value.trim())
         : Number.NaN;
 
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function parseCollectionQuery(c: Context): {
@@ -1064,9 +1274,45 @@ async function readJson(request: Request): Promise<ParseResult<unknown>> {
     };
   }
 
+  const contentLength = request.headers.get("content-length");
+  if (contentLength && /^\d+$/u.test(contentLength) && Number(contentLength) > MAX_JSON_BODY_BYTES) {
+    return {
+      ok: false,
+      error: errorResponse("payload_too_large", "Request body exceeds the supported size limit."),
+      status: 413
+    };
+  }
+
   let bodyText: string;
   try {
-    bodyText = await request.text();
+    const reader = request.body?.getReader();
+    const textChunks: string[] = [];
+    const decoder = new TextDecoder();
+    let bodyBytes = 0;
+
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          textChunks.push(decoder.decode());
+          break;
+        }
+
+        bodyBytes += value.byteLength;
+        if (bodyBytes > MAX_JSON_BODY_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            error: errorResponse("payload_too_large", "Request body exceeds the supported size limit."),
+            status: 413
+          };
+        }
+
+        textChunks.push(decoder.decode(value, { stream: true }));
+      }
+    }
+
+    bodyText = textChunks.join("");
   } catch {
     return {
       ok: false,

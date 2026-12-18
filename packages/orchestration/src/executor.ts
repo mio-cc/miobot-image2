@@ -113,6 +113,11 @@ function estimatedModelRounds(step: IntentStep, capability?: CapabilityDescripto
   return capability?.provider === 'model' ? 1 : 0;
 }
 
+function capabilityCanRetry(capability?: CapabilityDescriptor): boolean {
+  if (!capability || capability.sideEffects?.length) return false;
+  return capability.effect === 'answer' || capability.effect === 'retrieve';
+}
+
 function completedCost(result: ExecutionResult, estimate: number): number {
   const actual = finiteNumber(result.cost);
   if (actual !== undefined && actual >= 0) return actual;
@@ -247,7 +252,9 @@ async function dispatchStepWithPolicy(
   const dispatcher = options.dispatcher;
   const capability = dispatcher.getCapability(step.capability);
   const configuredTimeout = finiteNumber(step.timeoutMs) ?? finiteNumber(capability?.timeoutMs) ?? finiteNumber(options.stepTimeoutMs);
-  const maxRetries = Math.max(0, Math.trunc(finiteNumber(step.maxRetries) ?? finiteNumber(capability?.maxRetries) ?? 0));
+  const configuredRetries = Math.max(0, Math.trunc(finiteNumber(step.maxRetries) ?? finiteNumber(capability?.maxRetries) ?? 0));
+  const retrySafe = capabilityCanRetry(capability);
+  const maxRetries = retrySafe ? configuredRetries : 0;
   const seenErrors = new Set<string>();
   let lastResult: ExecutionResult | null = null;
 
@@ -287,7 +294,22 @@ async function dispatchStepWithPolicy(
       diagnostics: { ...(dispatched.result.diagnostics || {}), attempts: attempt },
     };
     lastResult = result;
-    if (result.status !== 'failed' || !result.retryable || attempt > maxRetries) return result;
+    if (result.status !== 'failed' || !result.retryable) return result;
+    // The rate gate and the handler await can outlive this authorization
+    // snapshot. A capability may become side-effecting while queued; never
+    // replay a failure under the old read-only retry policy.
+    const currentCapability = dispatcher.getCapability(step.capability);
+    const currentRetrySafe = retrySafe && capabilityCanRetry(currentCapability);
+    if (!currentRetrySafe) {
+      return {
+        ...result,
+        diagnostics: {
+          ...(result.diagnostics || {}),
+          ...(configuredRetries > 0 ? { retrySuppressed: 'capability_may_have_side_effects' } : {}),
+        },
+      };
+    }
+    if (attempt > maxRetries) return result;
     const fingerprint = String(result.error || 'unknown_failure');
     if (options.loopDetection !== false && seenErrors.has(fingerprint)) {
       return {
@@ -395,6 +417,7 @@ export async function executeIntentPlan(
       }
       const authorization = options.dispatcher.authorize(request, plan, step, {
         approvalGranted: options.approvedStepIds?.has(id),
+        dependencyResults: Object.fromEntries((step.dependsOn || []).map((dep) => [dep, results[dep]])),
       });
       if (!authorization.result) continue;
       results[id] = authorization.result;

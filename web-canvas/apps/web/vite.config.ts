@@ -14,7 +14,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       "/canvas-api": {
-        target: "http://localhost:3018",
+        target: process.env.VITE_API_PROXY_TARGET ?? "http://localhost:8787",
         changeOrigin: true
       }
     }

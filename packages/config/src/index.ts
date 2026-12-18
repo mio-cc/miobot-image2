@@ -967,15 +967,23 @@ function normComfyLora(v: unknown): ComfyUiLoraConfig | undefined {
   const nodeId = str(raw.nodeId, '', false).trim();
   const catalog = (Array.isArray(raw.catalog) ? raw.catalog : [])
     .filter(isObj)
-    .map((item: R) => ({
-      id: str(item.id, '', false).trim(),
-      file: str(item.file, '', false).trim(),
-      description: str(item.description, '', false).trim() || undefined,
-      triggers: list(item.triggers),
-      defaultStrength: clamp(item.defaultStrength, 0.6, 0, 2),
-      minStrength: clamp(item.minStrength, 0, 0, 2),
-      maxStrength: clamp(item.maxStrength, 2, 0, 2),
-    }))
+    .map((item: R) => {
+      // 运行时按 min/max 夹 LoRA 强度；先把用户输入排序，再把默认值收进这个区间。
+      // 否则 min > max 时 Math.max(min, Math.min(max, value)) 会永远产出区间外的 min。
+      const rawMin = clamp(item.minStrength, 0, 0, 2);
+      const rawMax = clamp(item.maxStrength, 2, 0, 2);
+      const minStrength = Math.min(rawMin, rawMax);
+      const maxStrength = Math.max(rawMin, rawMax);
+      return {
+        id: str(item.id, '', false).trim(),
+        file: str(item.file, '', false).trim(),
+        description: str(item.description, '', false).trim() || undefined,
+        triggers: list(item.triggers),
+        defaultStrength: Math.max(minStrength, Math.min(maxStrength, clamp(item.defaultStrength, 0.6, 0, 2))),
+        minStrength,
+        maxStrength,
+      };
+    })
     .filter((item) => item.id && item.file);
   if (!nodeId || !catalog.length) return undefined;
   const base = Array.isArray(raw.baseModel) && raw.baseModel.length >= 2

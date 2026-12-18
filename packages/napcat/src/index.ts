@@ -155,6 +155,9 @@ export class NapcatActionError extends Error {
   }
 }
 
+/** An action was submitted, but its response was lost. Replaying a send may duplicate delivery. */
+class NapcatTransportError extends Error {}
+
 export class NapcatAdapter {
   private readonly options: Required<Omit<NapcatAdapterOptions, 'socketFactory' | 'logger' | 'requestIdFactory' | 'token' | 'forwardUserId' | 'resolveLocalFile'>> & Pick<NapcatAdapterOptions, 'token' | 'forwardUserId' | 'resolveLocalFile'>;
   private readonly socketFactory: NapcatSocketFactory;
@@ -259,7 +262,7 @@ export class NapcatAdapter {
   connect(): void {
     this.manualClose = false;
     this.clearReconnectTimer();
-    this.logger?.info('napcat connect start', { wsUrl: this.options.wsUrl, hasToken: Boolean(this.options.token) });
+    this.logger?.info('napcat connect start', { wsUrl: redactConnectionUrl(this.options.wsUrl), hasToken: Boolean(this.options.token) });
     const headers = this.options.token ? { Authorization: `Bearer ${this.options.token}` } : undefined;
     const socket = this.socketFactory(this.options.wsUrl, { headers });
     this.socket = socket;
@@ -302,7 +305,7 @@ export class NapcatAdapter {
   getConnectionSnapshot(): NapcatConnectionSnapshot {
     const readyState = this.socket?.readyState ?? NAPCAT_READY_STATE.CLOSED;
     return {
-      wsUrl: this.options.wsUrl,
+      wsUrl: redactConnectionUrl(this.options.wsUrl),
       connected: readyState === NAPCAT_READY_STATE.OPEN,
       readyState,
       readyStateText: formatReadyState(readyState),
@@ -335,6 +338,7 @@ export class NapcatAdapter {
       const cleanup = () => {
         if (settled) return false;
         settled = true;
+        clearTimeout(timeout);
         this.pendingStreams.delete(echo);
         return true;
       };
@@ -348,12 +352,12 @@ export class NapcatAdapter {
         resolve: (packet) => { if (cleanup()) resolve(packet); },
         reject: (error) => { if (cleanup()) reject(error); },
       });
-      socket.send(payload, (error?: Error) => {
+      const onWrite = (error?: Error) => {
         if (!error) return;
-        const pending = this.pendingStreams.get(echo);
-        if (pending) { clearTimeout(pending.timeout); this.pendingStreams.delete(echo); }
-        reject(error);
-      });
+        this.pendingStreams.get(echo)?.reject(error);
+      };
+      try { socket.send(payload, onWrite); }
+      catch (error) { onWrite(error instanceof Error ? error : new Error(String(error))); }
     });
   }
 
@@ -391,15 +395,14 @@ export class NapcatAdapter {
       const cleanup = () => {
         if (settled) return false;
         settled = true;
-        const pending = this.pendingActions.get(echo);
-        if (pending) clearTimeout(pending.timeout);
+        clearTimeout(timeout);
         this.pendingActions.delete(echo);
         return true;
       };
 
       const timeout = setTimeout(() => {
         if (!cleanup()) return;
-        const error = new Error(`Napcat action 超时: ${action} (${resolvedTimeoutMs}ms)`);
+        const error = new NapcatTransportError(`Napcat action 超时: ${action} (${resolvedTimeoutMs}ms)`);
         this.logger?.error('napcat action timeout', { action, echo, durationMs: Date.now() - startedAt, timeoutMs: resolvedTimeoutMs });
         reject(error);
       }, resolvedTimeoutMs);
@@ -409,15 +412,17 @@ export class NapcatAdapter {
         startedAt,
         timeout,
         resolve: (data) => { if (cleanup()) resolve(data as NapcatActionResponse<T>); },
-        reject: (error) => { if (cleanup()) reject(error); },
+        reject: (error) => { if (cleanup()) reject(new NapcatTransportError(error.message, { cause: error })); },
       });
 
-      socket.send(payload, (error?: Error) => {
+      const onWrite = (error?: Error) => {
         if (!error) return;
         const pending = this.pendingActions.get(echo);
         this.logger?.error('napcat action write failed', { action, echo, error: normalizeError(error) });
         pending?.reject(error);
-      });
+      };
+      try { socket.send(payload, onWrite); }
+      catch (error) { onWrite(error instanceof Error ? error : new Error(String(error))); }
     });
   }
 
@@ -754,7 +759,7 @@ export class NapcatAdapter {
       // uncertain（防双发不重试），语音/图片被整条吞掉。
       // 修正①：打开输入失败 = 确定性未送达，不算 uncertain。
       const deterministicInputFailure = /Failed to open input|No such file or directory|ENOENT/i.test(message);
-      const uncertain = !deterministicInputFailure && (retcode === 1200 || /NodeIKernelMsgService\/sendMsg|onMsgInfoListUpdate|EventRet/i.test(message));
+      const uncertain = !deterministicInputFailure && (error instanceof NapcatTransportError || retcode === 1200 || /NodeIKernelMsgService\/sendMsg|onMsgInfoListUpdate|EventRet/i.test(message));
       const timedOut = /超时|timeout|timed out/i.test(message);
       // 修正②：确定性文件打开失败时，把 file:// 引用读回（宿主侧）转 base64 重发一次——
       // 共享目录映射不符（NapCat 容器路径变化/裸机部署）时自动回退到内联发送，消息不丢。
@@ -781,7 +786,7 @@ export class NapcatAdapter {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       last = await this.sendAndReportResult(action, params, timeoutMs);
       attempts.push({ attempt, success: last.success, error: last.error, timedOut: last.timedOut });
-      // retcode 1200 是 Napcat 发送回调超时，消息可能已经送达；再发会重复。
+      // A remote callback timeout or lost transport response may follow a successful delivery.
       if (last.success || last.uncertain) return { ...last, attempts };
       if (attempt < maxAttempts) await sleep(this.options.fileSendRetryDelayMs);
     }
@@ -903,24 +908,18 @@ export class NapcatAdapter {
     const stream = this.pendingStreams.get(echo);
     if (stream) {
       const packet = (data?.data && typeof data.data === 'object') ? data.data as Record<string, any> : data as Record<string, any>;
-      if (packet?.type === 'stream') {
-        try { stream.onPacket(packet, data); } catch (error) { stream.reject(error instanceof Error ? error : new Error(String(error))); }
+      // Check the error envelope before interpreting a terminal packet as success.
+      if (packet?.type === 'error' || data.status === 'failed' || (typeof data.retcode === 'number' && data.retcode !== 0)) {
+        stream.reject(new NapcatActionError(stream.action, formatActionError(stream.action, data), data));
         return;
       }
       if (packet?.type === 'response') {
-        clearTimeout(stream.timeout);
-        this.pendingStreams.delete(echo);
         this.logger?.info('napcat stream response', { action: stream.action, echo, durationMs: Date.now() - stream.startedAt, status: data.status, retcode: data.retcode });
         stream.resolve(packet);
         return;
       }
-      if (packet?.type === 'error' || (typeof data.retcode === 'number' && data.retcode !== 0)) {
-        clearTimeout(stream.timeout);
-        this.pendingStreams.delete(echo);
-        stream.reject(new NapcatActionError(stream.action, formatActionError(stream.action, data), data));
-        return;
-      }
-      stream.onPacket(packet, data);
+      try { stream.onPacket(packet, data); }
+      catch (error) { stream.reject(error instanceof Error ? error : new Error(String(error))); }
       return;
     }
     const pending = this.pendingActions.get(echo);
@@ -1232,6 +1231,23 @@ function reasonToString(reason: unknown): string {
   if (typeof reason === 'string') return reason;
   if (Buffer.isBuffer(reason)) return reason.toString('utf8');
   return reason === undefined || reason === null ? '' : String(reason);
+}
+
+function redactConnectionUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    let changed = Boolean(url.username || url.password);
+    url.username = '';
+    url.password = '';
+    for (const key of [...url.searchParams.keys()]) {
+      if (!/^(?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|authorization|auth|password|secret|token|key)$/i.test(key)) continue;
+      url.searchParams.set(key, '[REDACTED]');
+      changed = true;
+    }
+    return changed ? url.toString() : value;
+  } catch {
+    return '<invalid WebSocket URL>';
+  }
 }
 
 function sleep(ms: number): Promise<void> {

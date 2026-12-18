@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type {
   AuthStatusResponse,
   CodexDevicePollResponse,
@@ -25,6 +25,7 @@ const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000;
 const TOKEN_REFRESH_INTERVAL_MS = 8 * 24 * 60 * 60 * 1000;
 
 type CodexTokenRow = typeof codexOAuthTokens.$inferSelect;
+let codexRefreshInFlight: Promise<CodexTokenRow | undefined> | undefined;
 
 export interface CodexAccessSession {
   accessToken: string;
@@ -156,7 +157,9 @@ export async function getValidCodexSession(signal?: AbortSignal): Promise<CodexA
     return undefined;
   }
 
-  const sessionRow = shouldRefreshCodexToken(row) ? await refreshCodexToken(row, signal) : row;
+  const sessionRow = shouldRefreshCodexToken(row)
+    ? await waitForCodexRefresh(getOrStartCodexRefresh(row), signal)
+    : row;
   if (!hasUsableTokenMaterial(sessionRow)) {
     return undefined;
   }
@@ -166,6 +169,53 @@ export async function getValidCodexSession(signal?: AbortSignal): Promise<CodexA
     accountId: sessionRow.accountId ?? undefined,
     expiresAt: sessionRow.expiresAt ?? undefined
   };
+}
+
+function getOrStartCodexRefresh(row: CodexTokenRow): Promise<CodexTokenRow | undefined> {
+  if (codexRefreshInFlight) {
+    return codexRefreshInFlight;
+  }
+
+  const refresh = refreshCodexToken(row);
+  codexRefreshInFlight = refresh;
+  void refresh.then(
+    () => {
+      if (codexRefreshInFlight === refresh) codexRefreshInFlight = undefined;
+    },
+    () => {
+      if (codexRefreshInFlight === refresh) codexRefreshInFlight = undefined;
+    }
+  );
+  return refresh;
+}
+
+function waitForCodexRefresh<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => signal.removeEventListener("abort", onAbort);
+    const onAbort = (): void => {
+      cleanup();
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      }
+    );
+  });
 }
 
 function getCodexTokenRow(): CodexTokenRow | undefined {
@@ -230,13 +280,13 @@ function storeCodexTokens(payload: unknown, fallback?: CodexTokenRow): CodexToke
   return row;
 }
 
-async function refreshCodexToken(row: CodexTokenRow, signal?: AbortSignal): Promise<CodexTokenRow | undefined> {
+async function refreshCodexToken(row: CodexTokenRow): Promise<CodexTokenRow | undefined> {
   if (!row.refreshToken) {
     markCodexSessionUnavailable("missing_refresh_token");
     return undefined;
   }
 
-  const timeout = timeoutSignal(signal, authTimeoutMs());
+  const timeout = timeoutSignal(undefined, authTimeoutMs());
   const response = await fetch(getCodexRefreshTokenURL(), {
     method: "POST",
     headers: {
@@ -257,14 +307,23 @@ async function refreshCodexToken(row: CodexTokenRow, signal?: AbortSignal): Prom
   if (!response.ok) {
     const body = await response.text().catch(() => "");
     if (classifyCodexRefreshFailure(response.status, body) === "permanent") {
-      markCodexSessionUnavailable("refresh_rejected");
-      return undefined;
+      if (markCodexSessionUnavailable("refresh_rejected", row.refreshToken)) {
+        return undefined;
+      }
+
+      const current = getCodexTokenRow();
+      return hasUsableTokenMaterial(current) ? current : undefined;
     }
 
     throw new ProviderError("upstream_failure", "Codex 登录刷新失败，请稍后重试。", providerHttpStatus(response.status));
   }
 
   const payload = await response.json().catch(() => undefined);
+  const current = getCodexTokenRow();
+  if (current?.refreshToken !== row.refreshToken) {
+    return hasUsableTokenMaterial(current) ? current : undefined;
+  }
+
   return storeCodexTokens(payload, row);
 }
 
@@ -336,9 +395,9 @@ async function readResponseBody(response: Response): Promise<unknown> {
   return response.text().catch(() => "");
 }
 
-function markCodexSessionUnavailable(reason: string): void {
+function markCodexSessionUnavailable(reason: string, expectedRefreshToken?: string): boolean {
   const now = new Date().toISOString();
-  db.update(codexOAuthTokens)
+  const result = db.update(codexOAuthTokens)
     .set({
       accessToken: null,
       refreshToken: null,
@@ -347,8 +406,13 @@ function markCodexSessionUnavailable(reason: string): void {
       unavailableReason: reason,
       updatedAt: now
     })
-    .where(eq(codexOAuthTokens.id, CODEX_TOKEN_ROW_ID))
+    .where(
+      expectedRefreshToken === undefined
+        ? eq(codexOAuthTokens.id, CODEX_TOKEN_ROW_ID)
+        : and(eq(codexOAuthTokens.id, CODEX_TOKEN_ROW_ID), eq(codexOAuthTokens.refreshToken, expectedRefreshToken))
+    )
     .run();
+  return result.changes > 0;
 }
 
 function codexSessionView(row: CodexTokenRow | undefined): AuthStatusResponse["codex"] {

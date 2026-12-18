@@ -40,6 +40,7 @@ export interface RuntimeInput {
    */
   systemNotices?: string[];
   chatType: 'group' | 'private';
+  groupId?: string | number;
   sessionId: string;
   context?: string;
   referenceText?: string;

@@ -129,6 +129,35 @@ function isExplicitVoiceOutput(output: ReplyPlanOutputLike): boolean {
 
 }
 
+function exactPlanText(value: unknown): string {
+  return String(value ?? '').trim();
+}
+
+function replyPlanOutputLabel(output: ReplyPlanOutputLike): string {
+  const text = exactPlanText(output.text);
+  if (text) return text;
+  return output.kind === 'link' || output.kind === 'card'
+    ? exactPlanText(output.meta?.title)
+    : '';
+}
+
+function replyPlanOutputFingerprint(output: ReplyPlanOutputLike): string {
+  const label = replyPlanOutputLabel(output);
+  const url = exactPlanText(output.url);
+  if (!label && !url) return '';
+  // Text/link/card outputs are user-visible content. Keep case, punctuation,
+  // spacing, and the link target so distinct facts cannot collapse together.
+  return label + '\u0000' + url;
+}
+
+function canSuppressTextForExplicitVoice(output: ReplyPlanOutputLike): boolean {
+  if (output.kind === 'text') return true;
+  // A link/card with a target carries information beyond the spoken label;
+  // dropping it would hide the URL. Untargeted link/card labels remain
+  // eligible for the existing voice/text overlap suppression.
+  return (output.kind === 'link' || output.kind === 'card') && !exactPlanText(output.url);
+}
+
 function dedupeReplyPlanGroups(groups: ReplyPlanGroupLike[]): ReplyPlanGroupLike[] {
   const all = groups.flatMap((group, groupIndex) => (group.outputs || []).map((output, outputIndex) => ({ group, groupIndex, output, outputIndex })));
   const keep = new Set<string>();
@@ -144,8 +173,9 @@ function dedupeReplyPlanGroups(groups: ReplyPlanGroupLike[]): ReplyPlanGroupLike
     const { output, groupIndex, outputIndex } = item;
     const key = groupIndex + ':' + outputIndex;
     if (['text', 'link', 'card'].includes(String(output.kind))) {
-      const fp = normalizePlanFingerprint(output.text);
-      if (fp && explicitVoiceFingerprints.has(fp)) continue;
+      const voiceFp = normalizePlanFingerprint(replyPlanOutputLabel(output));
+      if (canSuppressTextForExplicitVoice(output) && voiceFp && explicitVoiceFingerprints.has(voiceFp)) continue;
+      const fp = replyPlanOutputFingerprint(output);
       if (fp && textSeen.has(fp)) continue;
       if (fp) textSeen.add(fp);
       keep.add(key);
@@ -339,14 +369,29 @@ export class ReplyStrategyEngine {
     assertTarget(context);
     const file = String(fileUrl || '').trim();
     if (!file) return this.finish('video', resolved, [{ kind: 'video', strategy: resolved, method: 'validate-video', success: false, error: 'no video to send' }], { success: false, error: 'no video to send', sentVideos: [] });
+    let videoResult: ReplyDispatchResult;
     if (context.chatType === 'private') {
       const userId = required(context.userId, 'userId');
       if (!this.client.sendPrivateVideo) return this.finish('video', resolved, [{ kind: 'video', strategy: resolved, method: 'sendPrivateVideo', success: false, error: 'private video send not supported' }], { success: false, error: 'private video send not supported' });
-      return this.wrap('video', resolved, 'sendPrivateVideo', () => this.client.sendPrivateVideo!(userId, file), undefined, [file]);
+      videoResult = await this.wrap('video', resolved, 'sendPrivateVideo', () => this.client.sendPrivateVideo!(userId, file), undefined, [file]);
+    } else {
+      const groupId = required(context.groupId, 'groupId');
+      if (!this.client.sendGroupVideo) return this.finish('video', resolved, [{ kind: 'video', strategy: resolved, method: 'sendGroupVideo', success: false, error: 'group video send not supported' }], { success: false, error: 'group video send not supported' });
+      videoResult = await this.wrap('video', resolved, 'sendGroupVideo', () => this.client.sendGroupVideo!(groupId, file), undefined, [file]);
     }
-    const groupId = required(context.groupId, 'groupId');
-    if (!this.client.sendGroupVideo) return this.finish('video', resolved, [{ kind: 'video', strategy: resolved, method: 'sendGroupVideo', success: false, error: 'group video send not supported' }], { success: false, error: 'group video send not supported' });
-    return this.wrap('video', resolved, 'sendGroupVideo', () => this.client.sendGroupVideo!(groupId, file), undefined, [file]);
+
+    // Napcat's video guard can reject a payload before it is sent and explicitly
+    // mark it as eligible for the file endpoint. Reuse replyFiles so the file
+    // payload shape, target selection, and file-send errors stay consistent.
+    // An uncertain result must never be retried because the video may already
+    // have reached QQ; this branch is deliberately limited to one fallback.
+    if (videoResult.success || videoResult.uncertain || videoResult.suggestFileSend !== true) return videoResult;
+    const fileResult = await this.replyFiles(context, [{ file }], this.config.file);
+    const { attempts: _fileAttempts, kind: _fileKind, strategy: _fileStrategy, ...filePayload } = fileResult;
+    return this.finish('video', resolved, [...videoResult.attempts, ...fileResult.attempts], {
+      ...filePayload,
+      sentVideos: [file],
+    });
   }
 
   /** 多视频：单条直发；多条优先合并转发，失败则顺序直发。 */
@@ -507,9 +552,16 @@ export class ReplyStrategyEngine {
   private replyPlanText(outputs: ReplyPlanOutputLike[]): string {
     return outputs
       .map((output) => {
-        if (output.text && output.text.trim()) return output.text.trim();
-        const title = typeof output.meta?.title === 'string' ? output.meta.title : '';
-        return [title, output.url || ''].filter(Boolean).join(' ');
+        const text = exactPlanText(output.text);
+        const title = exactPlanText(output.meta?.title);
+        const url = exactPlanText(output.url);
+        if (output.kind === 'link' || output.kind === 'card') {
+          const label = text || title;
+          if (!url) return label;
+          if (label.includes(url)) return label;
+          return [label, url].filter(Boolean).join('\n');
+        }
+        return text || [title, url].filter(Boolean).join(' ');
       })
       .filter(Boolean)
       .join('\n\n');

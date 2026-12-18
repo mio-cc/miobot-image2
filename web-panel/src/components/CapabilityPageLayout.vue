@@ -169,14 +169,17 @@ const schemaRows = computed(() => {
 /* ── 卡5：能力测试三档 ──────────────────────────────────────── */
 
 const testResult = ref<{ status: string; detail: string } | null>(null);
+const testRunning = ref(false);
 
 async function runTest(mode: 'validate' | 'dry_run' | 'live') {
+    if (testRunning.value) return;
     testResult.value = { status: 'queued', detail: `${mode} 已提交` };
     try {
         if (mode === 'live' && !window.confirm(`将真实执行能力 ${props.capabilityId}，可能产生费用，且测试结果不会发送到 QQ。继续？`)) {
             testResult.value = null;
             return;
         }
+        testRunning.value = true;
         const res = await client.post('/orchestration/capabilities/test', { id: props.capabilityId, mode, allowLive: mode === 'live' });
         const testId = String(res.data?.testId || '');
         if (!testId) {
@@ -200,6 +203,8 @@ async function runTest(mode: 'validate' | 'dry_run' | 'live') {
         testResult.value = { status: 'timeout', detail: '测试任务尚未返回' };
     } catch (error: any) {
         testResult.value = { status: 'error', detail: error?.response?.data?.error || '测试失败' };
+    } finally {
+        testRunning.value = false;
     }
 }
 
@@ -330,9 +335,9 @@ onMounted(() => {
 
     <SectionCard title="能力测试" hint="三档：validate 只校验描述符 / dry_run 干跑 handler / live 真实执行（可能产生费用）" class="mb-4">
       <div class="flex flex-wrap items-center gap-2">
-        <button class="btn-outline !px-3 !py-1" type="button" @click="runTest('validate')">校验</button>
-        <button class="btn-outline !px-3 !py-1" type="button" @click="runTest('dry_run')">干跑</button>
-        <button class="btn-outline !px-3 !py-1" type="button" @click="runTest('live')">实跑</button>
+        <button class="btn-outline !px-3 !py-1" type="button" :disabled="testRunning" @click="runTest('validate')">校验</button>
+        <button class="btn-outline !px-3 !py-1" type="button" :disabled="testRunning" @click="runTest('dry_run')">干跑</button>
+        <button class="btn-outline !px-3 !py-1" type="button" :disabled="testRunning" @click="runTest('live')">实跑</button>
         <ToggleField :model-value="capability?.approvalRequired ?? false" label="高风险需审批" @update:model-value="toggleRegistryApproval" />
         <span v-if="capability?.health" class="text-xs text-[color:var(--ink-3)]">
           健康：<span :class="capability.health.status === 'ok' ? 'status-good' : capability.health.status === 'disabled' ? 'status-warn' : 'status-crit'">{{ capability.health.status }}</span>

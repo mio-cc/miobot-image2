@@ -162,7 +162,11 @@ export function buildGroupContext(params: BuildGroupContextParams): GroupContext
     const msg = messages[i];
     if (!msg) continue;
     if (options.skipForward && isForwardMessage(msg)) continue;
-    if (selfIdStr && String(msg.user_id ?? '') === selfIdStr) continue; // bot 自己发的
+    // NapCat 的群历史通常把 user_id 放在顶层，但部分适配器只填
+    // sender.user_id；两种形态都要过滤，否则开启上报自身消息时会把 bot
+    // 自己的上一条回复再次注入模型上下文。
+    const messageUserId = msg.user_id ?? msg.sender?.user_id;
+    if (selfIdStr && String(messageUserId ?? '') === selfIdStr) continue; // bot 自己发的
     if (anchorStr && String(msg.message_id ?? '') === anchorStr) continue; // 触发的那条
     if (isRejected?.(msg)) {
       // 被拒登记命中：保留说话人与时序，正文替换为占位符（不整条删除——避免时序断层误导模型）。

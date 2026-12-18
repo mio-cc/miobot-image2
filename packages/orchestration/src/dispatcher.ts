@@ -93,6 +93,46 @@ export interface CapabilityRateGate {
   acquire(context: CapabilityRateGateContext): Promise<() => void>;
 }
 
+/**
+ * A rate gate may be backed by a queue that cannot itself observe an abort
+ * signal. Stop waiting at the dispatcher boundary, and release a permit if
+ * the queued acquire completes after cancellation.
+ */
+async function acquireRateGate(
+  rateGate: CapabilityRateGate,
+  context: CapabilityRateGateContext,
+  signal?: AbortSignal,
+): Promise<{ release?: () => void; cancelled: boolean }> {
+  if (signal?.aborted) return { cancelled: true };
+  const acquisition = rateGate.acquire(context);
+  if (!signal) return { release: await acquisition, cancelled: false };
+
+  let removeAbortListener: (() => void) | undefined;
+  const aborted = new Promise<{ cancelled: true }>((resolve) => {
+    const onAbort = () => resolve({ cancelled: true });
+    removeAbortListener = () => signal.removeEventListener('abort', onAbort);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    const outcome = await Promise.race([
+      acquisition.then((release) => ({ release, cancelled: false as const })),
+      aborted,
+    ]);
+    if (outcome.cancelled) {
+      // The underlying gate may still have a queued waiter. It owns the
+      // permit eventually; release it as soon as it becomes available.
+      void acquisition.then((release) => {
+        try { release?.(); } catch { /* release is best effort */ }
+      }, () => undefined);
+      return outcome;
+    }
+    return outcome;
+  } finally {
+    removeAbortListener?.();
+  }
+}
+
 export class CapabilityDispatcher {
   private readonly handlers = new Map<string, CapabilityHandler>();
 
@@ -113,6 +153,7 @@ export class CapabilityDispatcher {
   getCapability(capabilityId: string): CapabilityDescriptor | undefined {
     return this.registry.get(String(capabilityId));
   }
+
   unregisterHandler(capabilityId: string): boolean {
     return this.handlers.delete(String(capabilityId));
   }
@@ -128,7 +169,7 @@ export class CapabilityDispatcher {
     request: UserRequest,
     plan: IntentPlan,
     step: IntentStep,
-    options: { approvalGranted?: boolean } = {},
+    options: { approvalGranted?: boolean; dependencyResults?: Record<string, ExecutionResult> } = {},
   ): DispatchAuthorization {
     const capability = this.registry.get(step.capability);
     if (!capability || !capability.enabled) {
@@ -166,7 +207,21 @@ export class CapabilityDispatcher {
         },
       };
     }
-    const argsNormalization = normalizeCapabilityArgs(capability.inputSchema, step.args);
+    const rendered = renderStepReferences(step.args, options.dependencyResults || {});
+    if (rendered.missing.length) {
+      return {
+        capability,
+        result: {
+          jobId: plan.planId,
+          stepId: step.id,
+          status: 'needs_input',
+          outputs: [],
+          diagnostics: { validationIssues: [{ code: 'missing_step_reference', refs: rendered.missing }] },
+          retryable: false,
+        },
+      };
+    }
+    const argsNormalization = normalizeCapabilityArgs(capability.inputSchema, rendered.value);
     if (!argsNormalization.ok) {
       return {
         capability,
@@ -248,7 +303,10 @@ export class CapabilityDispatcher {
     dependencyResults: Record<string, ExecutionResult> = {},
     options: { approvalGranted?: boolean; signal?: AbortSignal; reportExternalTask?: (taskId: string) => void } = {},
   ): Promise<DispatchResult> {
-    const authorization = this.authorize(request, plan, step, options);
+    const authorization = this.authorize(request, plan, step, {
+      approvalGranted: options.approvalGranted,
+      dependencyResults,
+    });
     if (authorization.result) {
       return {
         result: authorization.result,
@@ -257,8 +315,7 @@ export class CapabilityDispatcher {
       };
     }
     const effectiveStep = authorization.normalizedStep || step;
-    const handler = this.handlers.get(String(effectiveStep.capability));
-    if (!handler) {
+    if (!this.handlers.has(String(effectiveStep.capability))) {
       return {
         permission: authorization.permission,
         capability: authorization.capability,
@@ -273,40 +330,43 @@ export class CapabilityDispatcher {
         },
       };
     }
-    // T1.1：执行前渲染依赖输出引用（{{steps.<id>.outputs[n].text|url}}）；
-    // 引用缺失（含引用了不存在/无输出的步骤）按 needs_input 返回结构化事实（模型修复轮/追问），
-    // 不执行 handler、不消耗限流额度。无引用的 args 原样通过，零开销。
-    let stepForExecution = effectiveStep;
-    {
-      const rendered = renderStepReferences(effectiveStep.args, dependencyResults || {});
-      if (rendered.missing.length) {
-        return {
-          permission: authorization.permission,
-          capability: authorization.capability,
-          result: {
-            jobId: plan.planId,
-            stepId: step.id,
-            status: 'needs_input',
-            outputs: [],
-            diagnostics: { validationIssues: [{ code: 'missing_step_reference', refs: rendered.missing }] },
-            retryable: false,
-          },
-        };
-      }
-      stepForExecution = { ...effectiveStep, args: rendered.value as Record<string, unknown> };
+    // authorize() renders references before schema validation and permission resolution,
+    // so the values approved here are the values the handler will receive.
+    const stepForExecution = effectiveStep;
+    if (options.signal?.aborted) {
+      return {
+        permission: authorization.permission,
+        capability: authorization.capability,
+        result: { jobId: plan.planId, stepId: step.id, status: 'failed', outputs: [], error: 'cancelled', retryable: false, diagnostics: { cancelled: true } },
+      };
     }
     // T0.2：执行前统一过限流闸（冷却/日限额/并发）；限流触发按确定性失败处理，
     // 不重试（静默降级原则：上层 partial + problem 上报，用户侧不刷提示）。
     let releaseGate: (() => void) | undefined;
     if (this.rateGate) {
       try {
-        releaseGate = await this.rateGate.acquire({
+        const acquired = await acquireRateGate(this.rateGate, {
           featureId: authorization.capability!.id,
           chatType: request.chat.type,
           groupId: request.chat.groupId,
           userId: request.user.qq,
-        });
+        }, options.signal);
+        if (acquired.cancelled) {
+          return {
+            permission: authorization.permission,
+            capability: authorization.capability,
+            result: { jobId: plan.planId, stepId: step.id, status: 'failed', outputs: [], error: 'cancelled', retryable: false, diagnostics: { cancelled: true } },
+          };
+        }
+        releaseGate = acquired.release;
       } catch (error) {
+        if (options.signal?.aborted) {
+          return {
+            permission: authorization.permission,
+            capability: authorization.capability,
+            result: { jobId: plan.planId, stepId: step.id, status: 'failed', outputs: [], error: 'cancelled', retryable: false, diagnostics: { cancelled: true } },
+          };
+        }
         return {
           permission: authorization.permission,
           capability: authorization.capability,
@@ -322,33 +382,75 @@ export class CapabilityDispatcher {
         };
       }
     }
+    let activeAuthorization = authorization;
     try {
-      const result = await handler.execute({ request, plan, step: stepForExecution, dependencyResults, validationWarnings: authorization.validationWarnings, signal: options.signal, reportExternalTask: options.reportExternalTask });
+      if (options.signal?.aborted) {
+        return {
+          permission: authorization.permission,
+          capability: authorization.capability,
+          result: { jobId: plan.planId, stepId: step.id, status: 'failed', outputs: [], error: 'cancelled', retryable: false, diagnostics: { cancelled: true } },
+        };
+      }
+      // acquire() may wait. Re-read current capability and policy after that await so
+      // a revocation/disablement while queued cannot execute under stale authorization.
+      const currentAuthorization = this.authorize(request, plan, step, {
+        approvalGranted: options.approvalGranted,
+        dependencyResults,
+      });
+      if (currentAuthorization.result) {
+        return {
+          permission: currentAuthorization.permission,
+          capability: currentAuthorization.capability,
+          result: currentAuthorization.result,
+        };
+      }
+      activeAuthorization = currentAuthorization;
+      const currentStep = currentAuthorization.normalizedStep || stepForExecution;
+      const currentHandler = this.handlers.get(String(currentStep.capability));
+      if (!currentHandler) {
+        return {
+          permission: currentAuthorization.permission,
+          capability: currentAuthorization.capability,
+          result: {
+            jobId: plan.planId,
+            stepId: step.id,
+            status: 'failed',
+            outputs: [],
+            error: 'capability_handler_missing:' + currentStep.capability,
+            retryable: false,
+          },
+        };
+      }
+      const result = await currentHandler.execute({ request, plan, step: currentStep, dependencyResults, validationWarnings: currentAuthorization.validationWarnings || authorization.validationWarnings, signal: options.signal, reportExternalTask: options.reportExternalTask });
       return {
-        permission: authorization.permission,
-        capability: authorization.capability,
+        permission: currentAuthorization.permission,
+        capability: currentAuthorization.capability,
         result: {
           ...result,
           jobId: result.jobId || plan.planId,
           stepId: result.stepId || effectiveStep.id,
           diagnostics: {
             ...(result.diagnostics || {}),
-            ...(authorization.validationWarnings?.length ? { validationWarnings: authorization.validationWarnings } : {}),
+            ...((currentAuthorization.validationWarnings || authorization.validationWarnings)?.length ? { validationWarnings: currentAuthorization.validationWarnings || authorization.validationWarnings } : {}),
           },
         },
       };
     } catch (error) {
+      const errorRecord = error as { code?: unknown; name?: unknown } | undefined;
+      const cancelled = Boolean(options.signal?.aborted)
+        || errorRecord?.code === 'cancelled'
+        || errorRecord?.name === 'AbortError';
       return {
-        permission: authorization.permission,
-        capability: authorization.capability,
+        permission: activeAuthorization.permission,
+        capability: activeAuthorization.capability,
         result: {
           jobId: plan.planId,
           stepId: step.id,
           status: 'failed',
           outputs: [],
-          diagnostics: { permission: authorization.permission },
-          error: String((error as Error)?.message || error),
-          retryable: true,
+          diagnostics: { permission: activeAuthorization.permission, ...(cancelled ? { cancelled: true } : {}) },
+          error: cancelled ? 'cancelled' : String((error as Error)?.message || error),
+          retryable: !cancelled,
         },
       };
     } finally {

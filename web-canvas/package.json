@@ -4,6 +4,13 @@
   "private": true,
   "license": "MIT",
   "packageManager": "pnpm@9.14.2",
+  "pnpm": {
+    "overrides": {
+      "cos-nodejs-sdk-v5>fast-xml-parser": "4.5.4",
+      "request>form-data": "2.5.6",
+      "prosemirror-view": "1.42.3"
+    }
+  },
   "description": "Local professional AI canvas powered by tldraw and GPT Image 2.",
   "engines": {
     "node": ">=22"
@@ -17,8 +24,8 @@
     "start": "pnpm --filter @gpt-image-canvas/api start"
   },
   "devDependencies": {
-    "@types/node": "^22.15.3",
-    "concurrently": "^9.1.2",
-    "typescript": "^5.8.3"
+    "@types/node": "^22.20.8",
+    "concurrently": "^9.2.5",
+    "typescript": "^5.9.3"
   }
 }

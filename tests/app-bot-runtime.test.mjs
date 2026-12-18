@@ -343,6 +343,115 @@ test('private /clear 命令 -> 清会话并确认', async () => {
   assert.match(reply.sent[0][2], /新对话|清除/);
 });
 
+test('/clear 等待在途 Agent 回合结束，删除其上下文并丢弃迟到回复', async () => {
+  const config = () => {
+    const c = withAgentOff(createDefaultConfig());
+    c.bot.botQqId = '10000';
+    c.agent.enabled = true;
+    c.agent.mode = 'enforce';
+    c.orchestration.enabled = false;
+    return c;
+  };
+  const app = createBotApp({ getConfig: config, client: makeModelClient() });
+  const reply = makeReply();
+  let markAgentStarted;
+  const agentStarted = new Promise((resolve) => { markAgentStarted = resolve; });
+  let finishAgent;
+  const agentGate = new Promise((resolve) => { finishAgent = resolve; });
+  const history = ['pre-existing'];
+  const rt = createBotMessageRuntime({
+    app,
+    reply,
+    getConfig: config,
+    agentRuntime: async () => {
+      markAgentStarted();
+      await agentGate;
+      history.push('late old-turn context');
+      return { handled: true, text: '这条旧回合回复不能发出' };
+    },
+    consolidateSession: async () => {},
+    clearAgentSession: () => { history.length = 0; },
+  });
+
+  const oldTurn = rt.handleMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 55123, message_id: 98001, raw_message: '旧回合问题',
+  });
+  await agentStarted;
+  const clearTurn = rt.handleMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 55123, message_id: 98002, raw_message: '/clear',
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(history, ['pre-existing'], '清理应等 Agent 回合结束后再执行');
+
+  finishAgent();
+  const [oldResult, clearResult] = await Promise.all([oldTurn, clearTurn]);
+  assert.equal(oldResult.kind, 'chat-superseded');
+  assert.equal(clearResult.kind, 'clear');
+  assert.deepEqual(history, [], 'Agent 会话存储必须一并清除');
+  assert.ok(!reply.sent.some((entry) => String(entry.at(-1)).includes('旧回合回复不能发出')),
+    '清理前的迟到回复不得发送');
+});
+
+test('/clear 优先隔离已排队但尚未取得 Agent 名额的旧回合', async () => {
+  const config = () => {
+    const c = withAgentOff(createDefaultConfig());
+    c.bot.botQqId = '10000';
+    c.agent.enabled = true;
+    c.agent.mode = 'enforce';
+    c.agent.maxConcurrentTurns = 1;
+    c.orchestration.enabled = false;
+    c.orchestration.memory.observation.coalesceWindowMs = 0;
+    return c;
+  };
+  const app = createBotApp({ getConfig: config, client: makeModelClient() });
+  const reply = makeReply();
+  const agentCalls = [];
+  let markBlockerStarted;
+  const blockerStarted = new Promise((resolve) => { markBlockerStarted = resolve; });
+  let releaseBlocker;
+  const blockerGate = new Promise((resolve) => { releaseBlocker = resolve; });
+  const history = ['old context'];
+  const rt = createBotMessageRuntime({
+    app,
+    reply,
+    getConfig: config,
+    agentRuntime: async (input) => {
+      agentCalls.push(String(input.userId));
+      if (String(input.userId) === '7') {
+        markBlockerStarted();
+        await blockerGate;
+        return { handled: true, text: '占用全局槽的回合' };
+      }
+      history.push('旧回合不应写入');
+      return { handled: true, text: '旧回合不应执行' };
+    },
+    clearAgentSession: () => { history.length = 0; },
+  });
+
+  const blockerTurn = rt.handleMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 7, message_id: 98100, raw_message: '占用名额',
+  });
+  await blockerStarted;
+  const oldTurn = rt.handleMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 5, message_id: 98101, raw_message: '排队中的旧问题',
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const clearTurn = rt.handleMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 5, message_id: 98102, raw_message: '/clear',
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(agentCalls, ['7'], '旧回合应停留在队列中，不能先调用 Agent');
+
+  releaseBlocker();
+  const [blockerResult, oldResult, clearResult] = await Promise.all([blockerTurn, oldTurn, clearTurn]);
+  assert.equal(blockerResult.kind, 'chat');
+  assert.equal(oldResult.kind, 'agent-cleared-before-turn');
+  assert.equal(clearResult.kind, 'clear');
+  assert.deepEqual(agentCalls, ['7']);
+  assert.deepEqual(history, []);
+  assert.ok(!reply.sent.some((entry) => String(entry.at(-1)).includes('旧回合不应执行')));
+});
+
 test('private 帮助 命令 -> 指令说明', async () => {
   const { reply, rt } = setup();
   const r = await rt.handleMessageEvent({ post_type: 'message', message_type: 'private', user_id: 5, message_id: 11, raw_message: '帮助' });
@@ -1035,6 +1144,37 @@ test('runtime 会话收尾: /clear 触发 consolidateSession（会话尾巴交�
   assert.equal(consolidations.length, 2);
   assert.deepEqual(consolidations[1].turns, [], '旧引擎会话已清空，turns 为空');
 });
+test('runtime shutdown drains an in-flight /clear and rejects later messages', async () => {
+  let markConsolidationStarted;
+  const consolidationStarted = new Promise((resolve) => { markConsolidationStarted = resolve; });
+  let finishConsolidation;
+  const consolidationGate = new Promise((resolve) => { finishConsolidation = resolve; });
+  let agentSessionClears = 0;
+  const { rt } = setup({
+    consolidateSession: async () => { markConsolidationStarted(); await consolidationGate; },
+    clearAgentSession: () => { agentSessionClears += 1; },
+  });
+
+  const clearTurn = rt.handleMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 65001, message_id: 96501, raw_message: '/clear',
+  });
+  await consolidationStarted;
+  let drained = false;
+  const drain = rt.stopAcceptingMessages().then(() => { drained = true; });
+  const rejected = await rt.handleMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 65001, message_id: 96502, raw_message: '/clear',
+  });
+  assert.equal(rejected.reason, 'runtime_closing');
+  assert.equal(drained, false, 'shutdown must wait for the already-started clear operation');
+  assert.equal(agentSessionClears, 0);
+
+  finishConsolidation();
+  const result = await clearTurn;
+  await drain;
+  assert.equal(result.kind, 'clear');
+  assert.equal(agentSessionClears, 1);
+  assert.equal(drained, true);
+});
 test('runtime 记忆库优先: memoryFirstGroupContext 开启且记忆命中时跳过群历史拉取', async () => {
   let historyCalls = 0;
   const { rt } = setup({
@@ -1216,6 +1356,43 @@ test('runtime T3.7: 高危 owner 命令二次确认——/plch 20 先确认，/o
   // 无待确认时 /ok 得到过期提示。
   const stray = await rt.handleMessageEvent({ post_type: 'message', message_type: 'private', user_id: 5, message_id: 902, raw_message: '/ok' });
   assert.equal(stray.kind, 'owner:confirm-expired');
+});
+
+test('runtime T3.7: 高危 owner 确认绑定发起群聊，其他群的 /ok 不能执行待确认命令', async () => {
+  const { rt } = setup({
+    owner: { ownerQQs: () => ['5'], handle: async () => null },
+  });
+  const event = (groupId, messageId, rawMessage) => ({
+    post_type: 'message', message_type: 'group', group_id: groupId, user_id: 5, message_id: messageId, raw_message: `[CQ:at,qq=10000] ${rawMessage}`,
+  });
+
+  const first = await rt.handleMessageEvent(event(111, 910, '/plch 20'));
+  assert.equal(first.kind, 'owner:confirm-required');
+  const wrongGroup = await rt.handleMessageEvent(event(222, 911, '/ok'));
+  assert.equal(wrongGroup.kind, 'owner:confirm-expired');
+  const sameGroup = await rt.handleMessageEvent(event(111, 912, '/ok'));
+  assert.equal(sameGroup.kind, 'owner:recall');
+});
+
+test('runtime keyword cooldown: 同一用户在不同群互不节流，同群内仍节流', async () => {
+  const cfg = withAgentOff(createDefaultConfig());
+  cfg.bot.botQqId = '10000';
+  cfg.bot.keywordTrigger = { ...cfg.bot.keywordTrigger, enabled: true, words: ['小喵'], windowMs: 60000 };
+  const getConfig = () => cfg;
+  const app = createBotApp({ getConfig, client: makeModelClient() });
+  let checks = 0;
+  const rt = createBotMessageRuntime({
+    app, reply: makeReply(), getConfig,
+    triggerIntentChecker: { checkKeywordIntent: async () => { checks += 1; return false; }, checkContinueIntent: async () => false },
+  });
+  const event = (groupId, messageId) => ({
+    post_type: 'message', message_type: 'group', group_id: groupId, user_id: 5, message_id: messageId, raw_message: '小喵 看一下',
+  });
+
+  await rt.handleMessageEvent(event(111, 920));
+  await rt.handleMessageEvent(event(222, 921));
+  await rt.handleMessageEvent(event(111, 922));
+  assert.equal(checks, 2, '两个群各检查一次；首群后续触发在冷却期内被节流');
 });
 
 test('runtime B: 群历史与记忆合并注入（上下文统一组装，enforce 单字段接收）', async () => {

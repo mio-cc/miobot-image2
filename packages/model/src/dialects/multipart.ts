@@ -18,6 +18,13 @@ export interface ResolvedImage {
   fileName: string;
 }
 
+export interface ImageDownloadOptions {
+  /** 参考图下载的独立超时；省略时保持调用方原有的无超时行为。 */
+  timeoutMs?: number;
+  /** 调用方的取消信号。 */
+  signal?: AbortSignal;
+}
+
 const EXT_BY_MIME: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
@@ -34,29 +41,92 @@ export function extensionForMime(mimeType: string): string {
  * 把一个图片引用解析成字节。
  * 支持 data URL、base64://、http(s) URL；本地路径不在这里处理（Node 侧由调用方决定是否放行）。
  */
-export async function resolveImageBytes(reference: string, fetchImpl: typeof fetch = fetch): Promise<ResolvedImage> {
+export async function resolveImageBytes(
+  reference: string,
+  fetchImpl: typeof fetch = fetch,
+  options: ImageDownloadOptions = {},
+): Promise<ResolvedImage> {
   const value = String(reference || '').trim();
   if (!value) throw new ModelError('改图缺少图片', { category: 'validation', retryable: false });
 
-  const dataUrl = value.match(/^data:([^;]+);base64,(.+)$/is);
+  // RFC 2397 允许媒体类型后带参数，例如
+  // data:image/jpeg;charset=utf-8;base64,...；参数不能被当成 MIME 类型的一部分。
+  const dataUrl = value.match(/^data:([^,]*);base64,(.+)$/is);
   if (dataUrl) {
-    const mimeType = dataUrl[1].toLowerCase();
+    const mimeType = String(dataUrl[1].split(';', 1)[0] || 'image/png').trim().toLowerCase();
     return { bytes: base64ToBytes(dataUrl[2]), mimeType, fileName: `image.${extensionForMime(mimeType)}` };
   }
 
-  if (value.startsWith('base64://')) {
+  if (/^base64:\/\//i.test(value)) {
     // 没有 MIME 信息，按 png 处理——官方接口只看实际字节，扩展名仅作提示。
     return { bytes: base64ToBytes(value.slice('base64://'.length)), mimeType: 'image/png', fileName: 'image.png' };
   }
 
   if (/^https?:\/\//i.test(value)) {
-    const response = await fetchImpl(value);
-    if (!response.ok) {
-      throw new ModelError(`下载参考图失败：HTTP ${response.status}`, { category: 'upstream', retryable: true });
+    const controller = new AbortController();
+    const externalSignal = options.signal;
+    if (externalSignal?.aborted) {
+      throw new ModelError('下载参考图已取消', { category: 'timeout', retryable: false, code: 'image_download_aborted' });
     }
-    const mimeType = String(response.headers.get('content-type') || 'image/png').split(';')[0];
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    return { bytes, mimeType, fileName: `image.${extensionForMime(mimeType)}` };
+    let rejectExternal: ((reason?: unknown) => void) | undefined;
+    const abortFromExternal = () => {
+      controller.abort();
+      rejectExternal?.(new ModelError('下载参考图已取消', { category: 'timeout', retryable: false, code: 'image_download_aborted' }));
+    };
+    const externalCancellation = externalSignal
+      ? new Promise<ResolvedImage>((_, reject) => {
+        rejectExternal = reject;
+        if (externalSignal.aborted) abortFromExternal();
+        else externalSignal.addEventListener('abort', abortFromExternal, { once: true });
+      })
+      : undefined;
+
+    const requestedTimeout = options.timeoutMs === undefined ? undefined : Number(options.timeoutMs);
+    const timeoutMs = requestedTimeout === undefined
+      ? undefined
+      : Math.max(1, Number.isFinite(requestedTimeout) ? Math.trunc(requestedTimeout) : 1);
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const download = (async () => {
+      const response = await fetchImpl(value, { signal: controller.signal });
+      if (controller.signal.aborted || !response.ok) {
+        // 失败响应和取消后迟到的响应都不再读 body；主动释放，避免占用下载连接。
+        // 清理异常不能覆盖原始错误，也不能拖住已经到期的下载。
+        void response.body?.cancel().catch(() => undefined);
+        controller.signal.throwIfAborted();
+        throw new ModelError(`下载参考图失败：HTTP ${response.status}`, { category: 'upstream', retryable: true });
+      }
+      const mimeType = String(response.headers.get('content-type') || 'image/png').split(';')[0].trim().toLowerCase() || 'image/png';
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return { bytes, mimeType, fileName: `image.${extensionForMime(mimeType)}` };
+    })();
+    try {
+      const racers: Promise<ResolvedImage>[] = [download];
+      if (externalCancellation) racers.push(externalCancellation);
+      if (timeoutMs !== undefined) {
+        racers.push(new Promise<ResolvedImage>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new ModelError(`下载参考图超时（${timeoutMs}ms）`, { category: 'timeout', retryable: true, code: 'image_download_timeout' }));
+          }, timeoutMs);
+        }));
+      }
+      const timed = racers.length === 1 ? racers[0] : Promise.race(racers);
+      return await timed;
+    } catch (error) {
+      controller.abort();
+      if (timedOut) {
+        throw new ModelError(`下载参考图超时（${timeoutMs}ms）`, { category: 'timeout', retryable: true, code: 'image_download_timeout' });
+      }
+      if (externalSignal?.aborted) {
+        throw new ModelError('下载参考图已取消', { category: 'timeout', retryable: false, code: 'image_download_aborted' });
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', abortFromExternal);
+    }
   }
 
   throw new ModelError(`无法解析参考图（既不是 data URL、base64:// 也不是 http 链接）：${value.slice(0, 80)}`, {

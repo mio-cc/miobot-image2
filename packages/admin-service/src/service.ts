@@ -1,7 +1,7 @@
 import { createWebApi, type ConfigRepository, type WebApi, type WebApiRequest } from '../../web-api/src/index.js';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import type { LogQuery } from '../../logger/src/index.js';
+import { redactValue, type LogQuery } from '../../logger/src/index.js';
 import type { PackageDescriptor } from '@miobot-v2/shared';
 import { COMMON_FEATURE_LIMIT_FIELDS, FEATURE_DEFINITIONS, featureAliasCollisions, type FeatureSettings } from '../../shared/src/features.js';
 import { createInMemoryLogStore, type AdminLogStore } from './logs.js';
@@ -131,7 +131,13 @@ export class AdminService {
       const items = this.deps.canvasCards.list();
       return { status: 200, body: { success: true, items, total: items.length } };
     }
-    const cardDelete = matchCanvasCardDelete(method, path);
+    // 路径段来自 HTTP，非法百分号编码应明确返回 400，而不是让它冒泡成 500。
+    let cardDelete: ReturnType<typeof matchCanvasCardDelete>;
+    try {
+      cardDelete = matchCanvasCardDelete(method, path);
+    } catch {
+      return { status: 400, body: { success: false, error: 'Card id is invalid' } };
+    }
     if (cardDelete) {
       if (!this.deps.canvasCards) return notConfigured('canvas/cards');
       const deleted = this.deps.canvasCards.delete(cardDelete.kind, cardDelete.id);
@@ -155,7 +161,8 @@ export class AdminService {
     try {
       return await handler(body);
     } catch (error) {
-      return { status: 502, body: { success: false, error: error instanceof Error ? error.message : String(error) } };
+      // 上游异常可能包含 URL、Authorization 或本地路径；面板只需要稳定的错误码。
+      return { status: 502, body: { success: false, error: name + '_failed' } };
     }
   }
 
@@ -196,15 +203,15 @@ export class AdminService {
  * bot 与面板是两个进程——日志只能靠文件交换，这是面板看到 bot 日志的唯一通道。
  */
 function readBotLogFile(query: LogQuery): unknown[] {
-  const dataDir = process.env.MIOBOT_DATA_DIR || process.env.MIOBOT_RUNTIME_DIR || path.resolve('.runtime');
-  const logPath = process.env.MIOBOT_LOG_FILE || path.join(dataDir, 'bot-logs.jsonl');
+  const logPath = resolveBotLogPath();
+  if (!logPath) return [];
   try {
     const raw = readFileSync(logPath, 'utf8');
     const lines = raw.split('\n').filter(Boolean);
     const records: unknown[] = [];
     const maxLines = Math.min(2000, (query.limit || 300) * 3);
     for (const line of lines.slice(-maxLines)) {
-      try { records.push(JSON.parse(line)); } catch { /* skip malformed */ }
+      try { records.push(redactValue(JSON.parse(line))); } catch { /* skip malformed */ }
     }
     let items = records;
     if (query.level) items = items.filter((item) => (item as any).level === query.level);
@@ -238,7 +245,7 @@ function paginateLogs(filtered: unknown[], query: LogQuery, grandTotal: number) 
   const offset = Math.max(0, Math.trunc(query.offset || 0));
   const end = Math.max(0, filtered.length - offset);
   const start = Math.max(0, end - limit);
-  return { success: true as const, items: filtered.slice(start, end), total: filtered.length, grandTotal, offset, limit };
+  return { success: true as const, items: filtered.slice(start, end).map((item) => redactValue(item)), total: filtered.length, grandTotal, offset, limit };
 }
 
 export function createAdminService(options: AdminServiceOptions = {}): AdminService {
@@ -268,9 +275,9 @@ function parseLogQuery(rawPath: string): LogQuery {
   const level = params.get('level');
   if (level === 'debug' || level === 'info' || level === 'warn' || level === 'error') out.level = level;
   const scope = params.get('scope');
-  if (scope) out.scope = scope;
+  if (scope) out.scope = scope.slice(0, 120);
   const contains = params.get('contains') || params.get('q');
-  if (contains) out.contains = contains;
+  if (contains) out.contains = contains.slice(0, 500);
   const limit = params.get('limit');
   if (limit && Number.isFinite(Number(limit))) out.limit = Math.min(10000, Math.max(0, Math.trunc(Number(limit))));
   const offset = params.get('offset');
@@ -288,4 +295,23 @@ function matchCanvasCardDelete(method: string, path: string): { kind: 'gallery' 
   const m = path.match(/^\/api\/canvas\/cards\/(gallery|interrogation)\/(.+)$/);
   if (!m) return undefined;
   return { kind: m[1] as 'gallery' | 'interrogation', id: decodeURIComponent(m[2]) };
+}
+
+/** bot 日志只能从运行数据目录读取，且只接受一个 basename；禁止 env 配置把面板变成任意文件读取器。 */
+function resolveBotLogPath(): string | undefined {
+  const dataDir = path.resolve(process.env.MIOBOT_DATA_DIR || process.env.MIOBOT_RUNTIME_DIR || path.resolve('.runtime'));
+  const configured = String(process.env.MIOBOT_LOG_FILE || '').trim();
+  const candidate = configured ? path.resolve(configured) : path.join(dataDir, 'bot-logs.jsonl');
+  const relative = path.relative(dataDir, candidate);
+  const isBasename = !relative || (!relative.startsWith('..' + path.sep) && !path.isAbsolute(relative) && path.basename(candidate) === relative);
+  if (!isBasename) return undefined;
+  try {
+    const realDir = realpathSync(dataDir);
+    const realFile = realpathSync(candidate);
+    const realRelative = path.relative(realDir, realFile);
+    if (realRelative.startsWith('..' + path.sep) || path.isAbsolute(realRelative)) return undefined;
+  } catch {
+    // 尚不存在的日志允许返回空；已存在的软链在 realpath 分支被拒绝。
+  }
+  return candidate;
 }

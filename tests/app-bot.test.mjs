@@ -146,6 +146,28 @@ test('createBotApp: chat fallback when image model lacks capability (gated to ch
   assert.equal(client.calls.some((c) => c[0] === 'generate'), false);
 });
 
+test('createBotApp: persona changes take effect on the next text and vision chat', async () => {
+  const client = makeClient();
+  const cfg = createDefaultConfig();
+  cfg.bot.persona.enabled = true;
+  cfg.bot.persona.name = '小米';
+  cfg.bot.persona.systemPrompt = '回答简洁';
+  const app = createBotApp({ getConfig: () => cfg, client });
+
+  await app.engine.handleExplicit('chat', { text: '你好', chatType: 'private', sessionId: 'private:persona-text' }, { prompt: '你好' });
+  assert.equal(client.calls[0][2].messages[0].content, '你的名字是小米。\n回答简洁');
+
+  cfg.bot.persona.name = '小麦';
+  cfg.bot.persona.systemPrompt = '回答详细';
+  await app.engine.handleExplicit('chat', { text: '这张图是什么', images: ['https://example.com/image.png'], chatType: 'private', sessionId: 'private:persona-vision' }, { prompt: '这张图是什么' });
+  assert.equal(client.calls[1][0], 'vision');
+  assert.match(client.calls[1][2].prompt, /你的名字是小麦。\n回答详细/);
+
+  cfg.bot.groupOverrides['3000'] = { persona: { name: '小群', systemPrompt: '群内回答要活泼' } };
+  await app.engine.handleExplicit('chat', { text: '你好群友', chatType: 'group', groupId: '3000', sessionId: 'group:3000:1' }, { prompt: '你好群友' });
+  assert.equal(client.calls[2][2].messages[0].content, '你的名字是小群。\n群内回答要活泼');
+});
+
 test('createBotApp: ComfyUI image node is routed through ComfyUI even with injected model client', async () => {
   const client = makeClient();
   const cfg = createDefaultConfig();

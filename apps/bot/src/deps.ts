@@ -31,7 +31,7 @@ export function videoArtifactsToStrings(result: VideoResult): string[] {
 }
 
 export interface RuntimeDeps {
-  chat(req: { model: string; text: string; images?: string[]; videos?: string[]; sessionId?: string; nodeIndex?: number; context?: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: ReasoningEffort; forceSearch?: boolean }): Promise<{ text: string }>;
+  chat(req: { model: string; text: string; images?: string[]; videos?: string[]; sessionId?: string; groupId?: string | number; nodeIndex?: number; context?: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: ReasoningEffort; forceSearch?: boolean }): Promise<{ text: string }>;
   generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; templateId?: string }): Promise<{ images: string[] }>;
   editImage(req: { model: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string }): Promise<{ images: string[] }>;
   interrogate(req: { model: string; images: string[]; prompt?: string }): Promise<{ text: string }>;
@@ -46,7 +46,7 @@ export interface ModelDepsOptions {
   /** 会话记忆(可选)；提供后 chat 带历史并回存。 */
   sessions?: SessionStore;
   /** chat 系统提示词(可选)。 */
-  chatSystemPrompt?: string;
+  chatSystemPrompt?: string | ((groupId?: string | number) => string);
   /** 生图提示词流水线(可选)：模板渲染 + 润色 + 失败安全改写。 */
   pipeline?: ImagePromptPipeline;
   /** P2(方案 6-P2)：用途级备用状态机；不传则四个模型出口保持无备用直调（测试兼容）。 */
@@ -89,6 +89,7 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
   return {
     async chat(req) {
       const routing = getRouting();
+      const systemPrompt = typeof chatSystemPrompt === 'function' ? chatSystemPrompt(req.groupId) : chatSystemPrompt;
       const nodeIndex = req.nodeIndex ?? routing.chatNodeIndex;
       const rawImages = (req.images || []).filter(Boolean);
       const sanitizedImages = sanitizeModelImageReferences(rawImages);
@@ -127,7 +128,7 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
         ? client.shouldAttempt(req.model, op)
         : client.can(req.model, op));
       if (images.length > 0 && canAttempt('vision')) {
-        const promptBase = [contextSystem?.content, searchSystem?.content, req.text].filter(Boolean).join('\n\n');
+        const promptBase = [systemPrompt, contextSystem?.content, searchSystem?.content, req.text].filter(Boolean).join('\n\n');
         const prompt = `${promptBase}${videoNote}`;
         const visionReq: { model: string; prompt: string; imageUrls: string[]; maxTokens: number; reasoningEffort?: ReasoningEffort } = { model: req.model, prompt, imageUrls: images, maxTokens };
         if (reasoningEffort) visionReq.reasoningEffort = reasoningEffort;
@@ -157,7 +158,7 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
       }
       const history = sessions && req.sessionId ? sessions.get(req.sessionId) : [];
       const messages: Array<{ role: string; content: unknown }> = [];
-      if (chatSystemPrompt) messages.push({ role: 'system', content: chatSystemPrompt });
+      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
       // vision 不可用时要显式告知，不能静默丢图（否则模型会说"用户没发图片"）
       if (visionUnavailableNote) messages.push(visionUnavailableNote);
       if (contextSystem) messages.push(contextSystem);

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import client from '../api/client';
+import client, { errorMessage } from '../api/client';
 import { useConfigStore } from '../stores/config';
 import { useCapabilityStore } from '../stores/capabilities';
 import SectionCard from '../components/SectionCard.vue';
@@ -33,8 +33,13 @@ const CAPABILITY_PAGES: Record<string, string> = {
     'voice.select': '/cap-voice',
 };
 
+function hasOwn(record: object | null | undefined, key: string): boolean {
+    return record != null && Object.prototype.hasOwnProperty.call(record, key);
+}
+
 function capabilityLink(id: string): string {
-    return CAPABILITY_PAGES[id] || `/capabilities/${encodeURIComponent(id)}`;
+    const dedicated = hasOwn(CAPABILITY_PAGES, id) ? CAPABILITY_PAGES[id] : '';
+    return dedicated || `/capabilities/${encodeURIComponent(id)}`;
 }
 
 const configStore = useConfigStore();
@@ -47,6 +52,10 @@ const capabilities = ref<any[]>([]);
 const approvals = ref<any[]>([]);
 const auditRecords = ref<any[]>([]);
 const capabilityTestResults = ref<Record<string, any>>({});
+const capabilityTestsRunning = ref<Record<string, boolean>>({});
+const approvalAction = ref('');
+const actionError = ref('');
+const loadError = ref('');
 const permissionScopes = ['global', 'provider', 'capability', 'role', 'group', 'user'] as const;
 const permissionModes = ['allow', 'ask_admin', 'deny'] as const;
 
@@ -83,6 +92,9 @@ const previewCapability = ref('image.generate');
 const previewProvider = ref('comfyui');
 const previewRisk = ref('medium');
 const permissionPreview = ref<any>(null);
+const previewLoading = ref(false);
+let previewRequestSeq = 0;
+let capabilityLoadSeq = 0;
 
 watch(orch, value => {
     groupText.value = (value?.approval?.allowedGroupIds || []).join(', ');
@@ -171,6 +183,8 @@ function syncPreviewCapability(capabilityId: string) {
 }
 
 async function previewPermission() {
+    const requestSeq = ++previewRequestSeq;
+    previewLoading.value = true;
     try {
         const res = await client.post('/orchestration/permissions/preview', {
             capability: previewCapability.value,
@@ -180,29 +194,40 @@ async function previewPermission() {
             provider: previewProvider.value,
             riskLevel: previewRisk.value,
         });
+        if (requestSeq !== previewRequestSeq) return;
         permissionPreview.value = res.data?.preview || null;
     } catch (error: any) {
+        if (requestSeq !== previewRequestSeq) return;
         permissionPreview.value = { decision: 'error', reason: error?.response?.data?.error || '预览请求失败' };
+    } finally {
+        if (requestSeq === previewRequestSeq) previewLoading.value = false;
     }
 }
 
 function toggleCapability(item: any, field: 'enabled' | 'approvalRequired') {
     if (!orch.value) return;
+    const id = String(item?.id || '');
+    if (!id) return;
     orch.value.capabilityOverrides ||= {};
-    const current = orch.value.capabilityOverrides[item.id] || {};
+    const overrides = orch.value.capabilityOverrides as Record<string, any>;
+    const current = hasOwn(overrides, id) && overrides[id] && typeof overrides[id] === 'object'
+        ? overrides[id] : {};
     const next = !item[field];
-    orch.value.capabilityOverrides[item.id] = { ...current, [field]: next };
+    orch.value.capabilityOverrides = { ...overrides, [id]: { ...current, [field]: next } };
     item[field] = next;
 }
 
 async function testCapability(item: any, mode: 'validate' | 'dry_run' | 'live' = 'validate') {
+    const id = String(item?.id || '');
+    if (!id || isCapabilityTestRunning(id)) return;
     try {
-        if (mode === 'live' && !window.confirm(`将真实执行能力 ${item.id}，可能产生费用，且测试结果不会发送到 QQ。继续？`)) return;
-        capabilityTestResults.value[item.id] = { status: 'queued', detail: `${mode} 已提交` };
-        const res = await client.post('/orchestration/capabilities/test', { id: item.id, mode, allowLive: mode === 'live' });
+        if (mode === 'live' && !window.confirm(`将真实执行能力 ${id}，可能产生费用，且测试结果不会发送到 QQ。继续？`)) return;
+        setCapabilityTestRunning(id, true);
+        setCapabilityTestResult(id, { status: 'queued', detail: `${mode} 已提交` });
+        const res = await client.post('/orchestration/capabilities/test', { id, mode, allowLive: mode === 'live' });
         const testId = String(res.data?.testId || '');
         if (!testId) {
-            capabilityTestResults.value[item.id] = res.data?.capability?.health || { status: 'queued', detail: '已提交' };
+            setCapabilityTestResult(id, res.data?.capability?.health || { status: 'queued', detail: '已提交' });
             return;
         }
         for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -211,29 +236,57 @@ async function testCapability(item: any, mode: 'validate' | 'dry_run' | 'live' =
                 const result = await client.get(`/orchestration/capabilities/test/${encodeURIComponent(testId)}`);
                 const value = result.data?.result;
                 if (value) {
-                    capabilityTestResults.value[item.id] = {
+                    setCapabilityTestResult(id, {
                         status: value.ok ? 'ok' : 'error',
                         detail: `${value.stage}/${value.result?.status || value.error || ''} (${value.durationMs}ms)`,
-                    };
+                    });
                     return;
                 }
             } catch { /* keep polling */ }
         }
-        capabilityTestResults.value[item.id] = { status: 'timeout', detail: '测试任务尚未返回' };
+        setCapabilityTestResult(id, { status: 'timeout', detail: '测试任务尚未返回' });
     } catch (error: any) {
-        capabilityTestResults.value[item.id] = { status: 'error', detail: error?.response?.data?.error || '测试失败' };
+        setCapabilityTestResult(id, { status: 'error', detail: error?.response?.data?.error || '测试失败' });
+    } finally {
+        setCapabilityTestRunning(id, false);
     }
 }
 
+function isCapabilityTestRunning(id: string): boolean {
+    return hasOwn(capabilityTestsRunning.value, id) && capabilityTestsRunning.value[id] === true;
+}
+
+function capabilityTestResult(id: string): any {
+    return hasOwn(capabilityTestResults.value, id) ? capabilityTestResults.value[id] : undefined;
+}
+
+function setCapabilityTestRunning(id: string, value: boolean) {
+    capabilityTestsRunning.value = { ...capabilityTestsRunning.value, [id]: value };
+}
+
+function setCapabilityTestResult(id: string, value: any) {
+    capabilityTestResults.value = { ...capabilityTestResults.value, [id]: value };
+}
+
 async function decideApproval(item: any, decision: 'approve' | 'reject' | 'cancel') {
+    const key = String(item.code || item.approvalId || '');
+    if (!key || approvalAction.value) return;
+    approvalAction.value = key;
+    actionError.value = '';
     try {
         await client.post('/orchestration/approvals', { code: item.code, decision });
         // 审批会写 capabilityOverrides，注册表状态随之变化 → 强刷绕过 TTL。
         await loadCapabilities(true);
-    } catch { /* 错误由后端审计日志记录 */ }
+    } catch (error: any) {
+        actionError.value = errorMessage(error, '审批操作失败');
+    } finally {
+        approvalAction.value = '';
+    }
 }
 
 async function loadCapabilities(forceRegistry = false) {
+    const requestSeq = ++capabilityLoadSeq;
+    loadError.value = '';
     try {
         // 注册表走 store 共享缓存（60s TTL，~64KB 大 payload 三页复用）；审批后由上方强刷。
         const capStore = useCapabilityStore();
@@ -242,11 +295,15 @@ async function loadCapabilities(forceRegistry = false) {
             client.get('/orchestration/approvals'),
             client.get('/orchestration/audit'),
         ]);
+        if (requestSeq !== capabilityLoadSeq) return;
         capabilities.value = capStore.registry as any[];
         syncPreviewCapability(previewCapability.value);
         approvals.value = approvalRes.data?.approvals || [];
         auditRecords.value = auditRes.data?.audit || [];
-    } catch { capabilities.value = []; approvals.value = []; auditRecords.value = []; }
+    } catch (error: any) {
+        if (requestSeq !== capabilityLoadSeq) return;
+        loadError.value = errorMessage(error, '权限与审批数据加载失败');
+    }
 }
 
 onMounted(loadCapabilities);
@@ -261,6 +318,7 @@ watch(previewCapability, syncPreviewCapability);
       <p class="text-[color:var(--ink-3)] text-xs">
         治理平面：三态默认值、规则矩阵、审批中心、审计记录与能力启停。
       </p>
+      <p v-if="loadError" class="text-xs status-crit mt-2" role="alert">{{ loadError }}</p>
     </header>
 
     <SectionCard title="三态权限默认值" hint="owner 全权限、admin 高风险审批、普通用户高风险拒绝" class="mb-4">
@@ -338,7 +396,7 @@ watch(previewCapability, syncPreviewCapability);
           <FormField label="风险级别"><AppSelect v-model="previewRisk" :options="previewRiskOptions" /></FormField>
         </div>
         <div class="flex items-center gap-3 mt-3">
-          <button class="btn-primary !px-3 !py-1" type="button" @click="previewPermission">预览最终策略</button>
+          <button class="btn-primary !px-3 !py-1" type="button" :disabled="previewLoading" @click="previewPermission">{{ previewLoading ? '预览中…' : '预览最终策略' }}</button>
           <span v-if="permissionPreview" class="text-xs">
             结果：<strong class="mono">{{ permissionPreview.decision }}</strong>
             <span class="text-[color:var(--ink-3)]">命中 {{ permissionPreview.matchedRule || 'fallback' }}；{{ permissionPreview.reason }}</span>
@@ -378,6 +436,7 @@ watch(previewCapability, syncPreviewCapability);
     </SectionCard>
 
     <SectionCard title="审批中心" hint="最近审批请求；持久化在 bot 数据目录，重启后可恢复查看" class="mb-4">
+      <p v-if="actionError" class="text-xs status-crit mb-3" role="alert">{{ actionError }}</p>
       <div class="overflow-x-auto max-h-[300px]">
         <table class="w-full text-xs">
           <thead class="text-[color:var(--ink-3)] border-b border-[color:var(--hairline-2)]">
@@ -392,9 +451,9 @@ watch(previewCapability, syncPreviewCapability);
               <td class="py-2 pr-3">{{ String(item.expiresAt || '').slice(0, 19).replace('T', ' ') }}</td>
               <td class="py-2 space-x-1 whitespace-nowrap">
                 <template v-if="item.status === 'pending'">
-                  <button class="btn-outline !px-2 !py-1" type="button" @click="decideApproval(item, 'approve')">同意</button>
-                  <button class="btn-outline !px-2 !py-1" type="button" @click="decideApproval(item, 'reject')">拒绝</button>
-                  <button class="btn-outline !px-2 !py-1" type="button" @click="decideApproval(item, 'cancel')">取消</button>
+                  <button class="btn-outline !px-2 !py-1" type="button" :disabled="!!approvalAction" @click="decideApproval(item, 'approve')">{{ approvalAction === String(item.code || item.approvalId || '') ? '处理中…' : '同意' }}</button>
+                  <button class="btn-outline !px-2 !py-1" type="button" :disabled="!!approvalAction" @click="decideApproval(item, 'reject')">拒绝</button>
+                  <button class="btn-outline !px-2 !py-1" type="button" :disabled="!!approvalAction" @click="decideApproval(item, 'cancel')">取消</button>
                 </template>
                 <span v-else class="text-[color:var(--ink-3)]">{{ item.status }}</span>
               </td>
@@ -423,7 +482,7 @@ watch(previewCapability, syncPreviewCapability);
               <td class="py-2 pr-3">{{ item.mode || 'sync' }}</td>
               <td class="py-2 pr-3"><span :class="item.health?.status === 'ok' ? 'status-good' : item.health?.status === 'disabled' ? 'status-warn' : 'status-crit'">{{ item.health?.status || 'unknown' }}</span><div class="text-[color:var(--ink-3)]">{{ item.health?.detail }}</div></td>
               <td class="py-2"><button class="btn-outline !px-2 !py-1" type="button" @click="toggleCapability(item, 'approvalRequired')">{{ item.approvalRequired ? '需要' : '否' }}</button></td>
-              <td class="py-2 space-y-1"><button class="btn-outline !px-2 !py-1" type="button" @click="toggleCapability(item, 'enabled')">{{ item.enabled ? '启用' : '停用' }}</button><div class="flex flex-wrap gap-1"><button class="btn-outline !px-2 !py-1" type="button" @click="testCapability(item, 'validate')">校验</button><button class="btn-outline !px-2 !py-1" type="button" @click="testCapability(item, 'dry_run')">干跑</button><button class="btn-outline !px-2 !py-1" type="button" @click="testCapability(item, 'live')">实跑</button></div><div v-if="capabilityTestResults[item.id]" class="text-[color:var(--ink-3)]">{{ capabilityTestResults[item.id].status }}: {{ capabilityTestResults[item.id].detail }}</div></td>
+              <td class="py-2 space-y-1"><button class="btn-outline !px-2 !py-1" type="button" @click="toggleCapability(item, 'enabled')">{{ item.enabled ? '启用' : '停用' }}</button><div class="flex flex-wrap gap-1"><button class="btn-outline !px-2 !py-1" type="button" :disabled="isCapabilityTestRunning(String(item.id))" @click="testCapability(item, 'validate')">{{ isCapabilityTestRunning(String(item.id)) ? '处理中…' : '校验' }}</button><button class="btn-outline !px-2 !py-1" type="button" :disabled="isCapabilityTestRunning(String(item.id))" @click="testCapability(item, 'dry_run')">干跑</button><button class="btn-outline !px-2 !py-1" type="button" :disabled="isCapabilityTestRunning(String(item.id))" @click="testCapability(item, 'live')">实跑</button></div><div v-if="capabilityTestResult(String(item.id))" class="text-[color:var(--ink-3)]">{{ capabilityTestResult(String(item.id)).status }}: {{ capabilityTestResult(String(item.id)).detail }}</div></td>
             </tr>
             <tr v-if="!capabilities.length"><td colspan="11" class="py-3 text-[color:var(--ink-3)]">暂无能力目录数据</td></tr>
           </tbody>

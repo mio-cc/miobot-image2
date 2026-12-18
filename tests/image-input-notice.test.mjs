@@ -38,7 +38,10 @@ test('系统事实不会被写成用户原话（不在 userText 里拼接）', (
   assert.doesNotMatch(hostSrc, /userText: \[[^\]]*systemNotices/);
 });
 
-test('图片全部不可读时仍保留原有硬失败链路（不静默降级）', () => {
+test('图片全部不可读时发送用户可见提示，并按发送结果决定是否可重试', () => {
   assert.match(runtimeSrc, /image-input-failed/);
-  assert.match(runtimeSrc, /if \(!forwardText\) return \{ handled: true, kind: 'image-input-failed' \}/);
+  assert.match(runtimeSrc, /if \(allInputImagesFailed && !forwardText\)/);
+  assert.match(runtimeSrc, /我收到了你发的图片，但这边暂时没能读取/);
+  assert.match(runtimeSrc, /reply-send-failed/);
+  assert.match(runtimeSrc, /image-input-notice-send-error/);
 });

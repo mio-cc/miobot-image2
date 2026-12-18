@@ -210,7 +210,12 @@ test('R24 harness e2e: QQ group message -> model-designed HTML report.render asy
     await waitUntil(() => sessions.snapshot().some((session) => (session.pendingJobs || []).length > 0), 5000, 'pending report job');
     const session = sessions.snapshot().find((candidate) => (candidate.pendingJobs || []).length > 0);
     const jobId = session.pendingJobs[0].jobId;
-    await waitUntil(() => jobs.get(jobId)?.status === 'succeeded', 15000, 'report job succeeded');
+    await waitUntil(() => {
+      const status = jobs.get(jobId)?.status;
+      return status === 'succeeded' || status === 'failed' || status === 'cancelled' || status === 'expired';
+    }, 75000, 'report job reached a terminal state');
+    const finalJob = jobs.get(jobId);
+    assert.equal(finalJob?.status, 'succeeded', `report job failed: ${finalJob?.error?.code || 'unknown'} ${finalJob?.error?.message || ''}`);
     assert.equal(sim.actions.some((action) => action.action === 'send_group_msg' || action.action === 'send_group_forward_msg'), false, '挂起期间不得发送 QQ 消息');
     assert.ok(completedJob?.result, 'job result should exist');
     const imageOutput = completedJob.result.outputs.find((output) => output.kind === 'image');

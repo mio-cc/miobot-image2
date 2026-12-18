@@ -17,6 +17,12 @@ const rules = computed<Record<string, Rule>>(() => props.modelValue || {});
 const entries = computed(() => Object.entries(rules.value));
 
 function update(next: Record<string, Rule>) { emit('update:modelValue', next); }
+function hasOwn(key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(rules.value, key);
+}
+function ruleOf(key: string): Rule | undefined {
+  return hasOwn(key) ? rules.value[key] : undefined;
+}
 function parseValue(text: string): string | number | boolean {
   const trimmed = text.trim();
   if (trimmed === 'true') return true;
@@ -27,15 +33,21 @@ function parseValue(text: string): string | number | boolean {
 function setKey(oldKey: string, newKey: string) {
   const key = newKey.trim().slice(0, 120);
   if (!key || key === oldKey) return;
-  const next = Object.fromEntries(Object.entries(rules.value).filter(([k]) => k !== oldKey));
-  next[key] = rules.value[oldKey];
-  update(next);
+  const rule = ruleOf(oldKey);
+  if (!rule) return;
+  const next = { ...rules.value };
+  delete next[oldKey];
+  update({ ...next, [key]: rule });
 }
 function setValue(key: string, text: string) {
-  update({ ...rules.value, [key]: { ...rules.value[key], value: parseValue(text) } });
+  const rule = ruleOf(key);
+  if (!rule) return;
+  update({ ...rules.value, [key]: { ...rule, value: parseValue(text) } });
 }
 function toggleLock(key: string) {
-  update({ ...rules.value, [key]: { ...rules.value[key], locked: !rules.value[key].locked } });
+  const rule = ruleOf(key);
+  if (!rule) return;
+  update({ ...rules.value, [key]: { ...rule, locked: !rule.locked } });
 }
 function removeRule(key: string) {
   const next = { ...rules.value };
@@ -44,7 +56,7 @@ function removeRule(key: string) {
 }
 function addRule() {
   let index = 1;
-  while (rules.value[`key${index}`] !== undefined) index += 1;
+  while (hasOwn(`key${index}`)) index += 1;
   update({ ...rules.value, [`key${index}`]: { value: '' } });
 }
 </script>

@@ -373,12 +373,25 @@ function fallbackHint(role: RoleDef): string {
 /* ── 保存 ── */
 const saving = ref(false);
 const savedFlash = ref('');
+const savedFlashIsError = ref(false);
+let savedFlashTimer: number | null = null;
+
+function showSavedFlash(message: string, isError = false) {
+    if (savedFlashTimer != null) window.clearTimeout(savedFlashTimer);
+    savedFlashIsError.value = isError;
+    savedFlash.value = message;
+    savedFlashTimer = window.setTimeout(() => {
+        savedFlashTimer = null;
+        savedFlash.value = '';
+    }, 3000);
+}
+
 async function saveAll() {
     saving.value = true;
     try {
-        await configStore.save();
-        savedFlash.value = '已保存 · 下一轮对话热重载';
-        window.setTimeout(() => { savedFlash.value = ''; }, 3000);
+        const result = await configStore.save();
+        if (result.ok) showSavedFlash('已保存 · 下一轮对话热重载');
+        else if (!result.conflict) showSavedFlash(configStore.saveStatus || '保存失败', true);
     } finally { saving.value = false; }
 }
 
@@ -399,7 +412,7 @@ onMounted(() => { void capabilityStore.refresh(); });
         <button :class="view === 'roles' ? 'on' : ''" @click="view = 'roles'">用途分配</button>
         <button :class="view === 'nodes' ? 'on' : ''" @click="view = 'nodes'">节点池（{{ stats.total }}）</button>
       </div>
-      <span v-if="savedFlash" class="status-good text-xs font-medium">{{ savedFlash }}</span>
+      <span v-if="savedFlash" class="text-xs font-medium" :class="savedFlashIsError ? 'status-crit' : 'status-good'">{{ savedFlash }}</span>
       <button class="btn-primary text-xs ml-auto" @click="saveAll" :disabled="saving">
         {{ saving ? '保存中…' : '保存全部' }}
       </button>

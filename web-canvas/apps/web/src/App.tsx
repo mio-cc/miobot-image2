@@ -140,7 +140,31 @@ class AccessDeniedError extends Error {
   }
 }
 
-/** 401/403/429 归为终态，其余仍按可重试处理。 */
+/** 400-499 的请求错误不会因为重试而改变结果。 */
+class RequestRejectedError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "RequestRejectedError";
+    this.status = status;
+  }
+}
+
+/** 服务器已经明确返回的非 2xx 响应，直接走终态展示路径。 */
+class ApiResponseError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiResponseError";
+    this.status = status;
+  }
+}
+
+function isTerminalApiError(error: unknown): error is AccessDeniedError | RequestRejectedError | ApiResponseError {
+  return error instanceof AccessDeniedError || error instanceof RequestRejectedError || error instanceof ApiResponseError;
+}
+
+/** 401/403/429 和其他明确的 HTTP 错误都归为终态；网络异常仍可按调用方策略重试。 */
 function isAccessDenied(status: number): boolean {
   return status === 401 || status === 403 || status === 429;
 }
@@ -149,7 +173,8 @@ function isAccessDenied(status: number): boolean {
 async function throwApiError(response: Response, fallback: string): Promise<never> {
   const message = await readApiError(response, fallback);
   if (isAccessDenied(response.status)) throw new AccessDeniedError(message, response.status);
-  throw new Error(message);
+  if (response.status >= 400 && response.status < 500) throw new RequestRejectedError(message, response.status);
+  throw new ApiResponseError(message, response.status);
 }
 
 interface GenerationJob {
@@ -328,12 +353,20 @@ const modeOptions: Array<{
   label: string;
   short: string;
   description: string;
+  available: boolean;
   icon: typeof WandSparkles;
 }> = [
-  { id: "text", label: "文生图", short: "文", description: "只用提示词生成图片", icon: WandSparkles },
-  { id: "image", label: "图生图", short: "图", description: "参考上传图片重新生成", icon: ImagePlus },
-  { id: "edit", label: "编辑图", short: "编", description: "按提示词修改参考图", icon: Brush },
-  { id: "mask", label: "遮罩改图", short: "遮", description: "在参考图上涂抹要改的区域", icon: FileImage }
+  { id: "text", label: "文生图", short: "文", description: "只用提示词生成图片", available: true, icon: WandSparkles },
+  { id: "image", label: "图生图", short: "图", description: "参考上传图片重新生成", available: true, icon: ImagePlus },
+  { id: "edit", label: "编辑图", short: "编", description: "按提示词修改参考图", available: true, icon: Brush },
+  {
+    id: "mask",
+    label: "遮罩改图",
+    short: "遮",
+    description: "当前服务暂不支持遮罩参数",
+    available: false,
+    icon: FileImage
+  }
 ];
 
 export function App() {
@@ -388,6 +421,7 @@ export function App() {
   const lightboxPinchRef = useRef<{ distance: number; centerX: number; centerY: number; startZoom: number; originX: number; originY: number } | null>(null);
   const lightboxUserZoomedRef = useRef(false);
   const scrollMomentumRef = useRef<{ velocity: number; frame: number | null }>({ velocity: 0, frame: null });
+  const pendingRecoveryRunsRef = useRef(new Set<string>());
   const galleryPaneRef = useRef<HTMLElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const interrogateInputRef = useRef<HTMLInputElement | null>(null);
@@ -407,6 +441,7 @@ export function App() {
     return interrogateItems.filter((item) => {
       if (favoritesOnly && !item.favorite) return false;
       if (statusFilter === "failed") return item.clientStatus === "failed";
+      if (statusFilter === "done" && item.clientStatus) return false;
       if (!query) return true;
       return normalizeSearch(`${item.prompt} ${item.templatePrompt} ${item.fileName ?? ""}`).includes(query);
     });
@@ -608,7 +643,12 @@ export function App() {
         ...current
       ]));
       pendingGenerations.forEach((entry) => {
-        void resumePendingGeneration(entry);
+        const recoveryKey = "generation:" + entry.pendingItem.outputId;
+        if (pendingRecoveryRunsRef.current.has(recoveryKey)) return;
+        pendingRecoveryRunsRef.current.add(recoveryKey);
+        void resumePendingGeneration(entry).finally(() => {
+          pendingRecoveryRunsRef.current.delete(recoveryKey);
+        });
       });
     }
 
@@ -623,7 +663,12 @@ export function App() {
         ...current
       ]));
       pendingInterrogations.forEach((entry) => {
-        void resumePendingInterrogation(entry);
+        const recoveryKey = "interrogation:" + entry.pendingItem.id;
+        if (pendingRecoveryRunsRef.current.has(recoveryKey)) return;
+        pendingRecoveryRunsRef.current.add(recoveryKey);
+        void resumePendingInterrogation(entry).finally(() => {
+          pendingRecoveryRunsRef.current.delete(recoveryKey);
+        });
       });
     }
   }, []);
@@ -732,6 +777,12 @@ export function App() {
   }, [primaryReferenceImage?.id]);
 
   function selectMode(nextMode: GenerationMode) {
+    const selectedOption = modeOptions.find((option) => option.id === nextMode);
+    if (!selectedOption?.available) {
+      setNotice({ tone: "info", message: "当前服务暂不支持遮罩改图，请使用编辑图模式。" });
+      return;
+    }
+
     setMode(nextMode);
     if (nextMode === "text") {
       setNotice(null);
@@ -763,20 +814,28 @@ export function App() {
   async function addFiles(files: FileList | File[], _target: UploadTarget) {
     const selectedFiles = Array.from(files).filter(Boolean);
     if (!selectedFiles.length) return;
+    const availableSlots = Math.max(0, MAX_REFERENCE_IMAGES - referenceImages.length);
+    if (!availableSlots) {
+      setNotice({ tone: "warning", message: `最多添加 ${MAX_REFERENCE_IMAGES} 张参考图，请先移除已有图片。` });
+      return;
+    }
+    const acceptedFiles = selectedFiles.slice(0, availableSlots);
 
-    const invalidFile = selectedFiles.find((file) => !SUPPORTED_UPLOAD_TYPES.has(file.type.toLowerCase()) || file.size > MAX_UPLOAD_BYTES);
+    const invalidFile = acceptedFiles.find((file) => !SUPPORTED_UPLOAD_TYPES.has(file.type.toLowerCase()) || file.size > MAX_UPLOAD_BYTES);
     if (invalidFile) {
       setNotice({ tone: "error", message: `${invalidFile.name} 不是可用图片，支持 PNG/JPEG/WebP 且不超过 50MB。` });
       return;
     }
 
     try {
-      const uploaded = await Promise.all(selectedFiles.map(fileToUploadedImage));
+      const uploaded = await Promise.all(acceptedFiles.map(fileToUploadedImage));
       setReferenceImages((current) => [...current, ...uploaded].slice(0, MAX_REFERENCE_IMAGES));
       if (mode === "text") setMode("image");
       setNotice({
-        tone: "success",
-        message: uploaded.length > MAX_REFERENCE_IMAGES ? `已载入前 ${MAX_REFERENCE_IMAGES} 张参考图。` : "参考图已载入。"
+        tone: selectedFiles.length > acceptedFiles.length ? "warning" : "success",
+        message: selectedFiles.length > acceptedFiles.length
+          ? `已载入 ${uploaded.length} 张参考图；当前最多保留 ${MAX_REFERENCE_IMAGES} 张，超出部分未读取。`
+          : "参考图已载入。"
       });
     } catch (error) {
       setNotice({ tone: "error", message: error instanceof Error ? error.message : "图片读取失败" });
@@ -785,6 +844,10 @@ export function App() {
 
   function removeReferenceImage(id: string) {
     setReferenceImages((current) => current.filter((image) => image.id !== id));
+    if (referenceImages.length <= 1) {
+      setMode("text");
+      setMaskImage(null);
+    }
   }
 
   function updateActiveSearch(value: string) {
@@ -812,6 +875,8 @@ export function App() {
   }
 
   async function submitInterrogation() {
+    if (isInterrogating) return;
+
     const sourceImage = interrogateImage;
     if (!sourceImage) {
       setInterrogateError("请先上传一张图片。");
@@ -867,7 +932,9 @@ export function App() {
       // 保留错误文案；被访问控制拒绝时再额外挂一条不会自动消失的顶部提示。
       setInterrogateError(message);
       setInterrogateStatus("");
-      if (error instanceof AccessDeniedError) setNotice({ tone: "error", message });
+      if (isTerminalApiError(error)) {
+        setNotice({ tone: "error", message });
+      }
     } finally {
       setIsInterrogating(false);
     }
@@ -992,10 +1059,13 @@ export function App() {
   function mergeGenerationRecordIntoGallery(record: GenerationRecord, pendingId: string): GalleryImageItem[] {
     const nextGalleryItems = galleryItemsForRecord(record);
     if (nextGalleryItems.length) {
-      setGalleryItems((current) => [
-        ...nextGalleryItems,
-        ...current.filter((item) => item.outputId !== pendingId && !nextGalleryItems.some((nextItem) => nextItem.outputId === item.outputId))
-      ]);
+      setGalleryItems((current) => {
+        const nextIds = new Set(nextGalleryItems.map((item) => item.outputId));
+        return [
+          ...nextGalleryItems,
+          ...current.filter((item) => item.outputId !== pendingId && !nextIds.has(item.outputId))
+        ];
+      });
     }
     return nextGalleryItems;
   }
@@ -1034,7 +1104,7 @@ export function App() {
       // 被访问控制拒绝：立刻认输。重试和「恢复已完成的生成」都没有意义，
       // 而且失败卡片 1 秒后就自毁，所以必须同时挂一条不会自动消失的提示，
       // 否则用户回头看界面像什么都没发生过。
-      if (error instanceof AccessDeniedError) {
+      if (isTerminalApiError(error)) {
         updatePendingGalleryItem(pendingItem.outputId, {
           clientStatus: "failed",
           progress: 100,
@@ -1091,7 +1161,15 @@ export function App() {
         progress: 100,
         error: error instanceof Error ? error.message : "生成任务恢复失败"
       });
-      scheduleRemovePendingInterrogationItem(pendingItem.id);
+      // 恢复失败也要留在当前列表里，用户至少能看到失败原因；从持久化队列移除，
+      // 避免刷新页面或 StrictMode 再次把同一条失败任务自动投入轮询。
+      removeStoredPendingInterrogation(pendingItem.id);
+      const message = error instanceof Error ? error.message : "反推任务恢复失败";
+      setInterrogateError(message);
+      setInterrogateStatus("");
+      if (isTerminalApiError(error)) {
+        setNotice({ tone: "error", message });
+      }
     }
   }
 
@@ -1110,17 +1188,21 @@ export function App() {
     while (Date.now() - startedAt < timeoutMs) {
       try {
         const response = await fetch(apiPath(`/gallery?limit=${COLLECTION_FETCH_LIMIT}&recover=${Date.now()}`), { cache: "no-store" });
-        if (response.ok) {
-          const body = (await response.json()) as GalleryResponse;
-          const recoveredItems = findRecoveredGenerationItems(Array.isArray(body.items) ? body.items : [], snapshot, pendingItem);
-          if (recoveredItems.length) {
-            mergeRecoveredGalleryItems(recoveredItems, pendingItem.outputId);
-            setLastRequest(snapshot);
-            setToast({ tone: "success", message: "生成已完成，已自动同步到图库。" });
-            return true;
-          }
+        if (!response.ok) await throwApiError(response, "恢复图库失败");
+        const body = (await response.json()) as GalleryResponse;
+        const recoveredItems = findRecoveredGenerationItems(Array.isArray(body.items) ? body.items : [], snapshot, pendingItem);
+        if (recoveredItems.length) {
+          mergeRecoveredGalleryItems(recoveredItems, pendingItem.outputId);
+          setLastRequest(snapshot);
+          setToast({ tone: "success", message: "生成已完成，已自动同步到图库。" });
+          return true;
         }
-      } catch {
+      } catch (error) {
+        if (isTerminalApiError(error)) {
+          // HTTP 错误已经被 throwApiError 归一化，直接展示终态，避免 3 分钟静默轮询。
+          setNotice({ tone: "error", message: error.message });
+          return false;
+        }
         // Keep the pending card alive while the backend may still be finishing the real image job.
       }
       await sleep(3000);
@@ -1205,7 +1287,7 @@ export function App() {
       // 被访问控制拒绝：立刻认输。重试和「恢复已完成的生成」都没有意义，
       // 而且失败卡片 1 秒后就自毁，所以必须同时挂一条不会自动消失的提示，
       // 否则用户回头看界面像什么都没发生过。
-      if (error instanceof AccessDeniedError) {
+      if (isTerminalApiError(error)) {
         updatePendingGalleryItem(pendingItem.outputId, {
           clientStatus: "failed",
           progress: 100,
@@ -1813,66 +1895,66 @@ export function App() {
 
           {activeTab === "interrogate" ? (
             <div className="playground-interrogate-card">
-              <button
-                className="playground-interrogate-drop"
-                type="button"
-                data-has-image={Boolean(interrogateImage)}
-                data-drag-active={interrogateDragActive || dragTarget === "panel"}
-                onClick={() => interrogateInputRef.current?.click()}
-                onDragEnter={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setDragTarget("panel");
-                  setInterrogateDragActive(true);
-                }}
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setInterrogateDragActive(true);
-                }}
-                onDragLeave={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              <div className="playground-interrogate-drop-wrap">
+                <button
+                  aria-label={interrogateImage ? "更换反推图片：" + interrogateImage.fileName : "上传图片反推"}
+                  className="playground-interrogate-drop"
+                  type="button"
+                  data-has-image={Boolean(interrogateImage)}
+                  data-drag-active={interrogateDragActive || dragTarget === "panel"}
+                  onClick={() => interrogateInputRef.current?.click()}
+                  onDragEnter={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setDragTarget("panel");
+                    setInterrogateDragActive(true);
+                  }}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setInterrogateDragActive(true);
+                  }}
+                  onDragLeave={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      setInterrogateDragActive(false);
+                    }
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setDragTarget(null);
                     setInterrogateDragActive(false);
-                  }
-                }}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setDragTarget(null);
-                  setInterrogateDragActive(false);
-                  void addInterrogateFiles(event.dataTransfer.files);
-                }}
-              >
-                {interrogateImage ? (
-                  <img src={interrogateImage.previewUrl} alt={interrogateImage.fileName} />
-                ) : (
-                  <UploadCloud className="icon" aria-hidden="true" />
-                )}
-                <span className="playground-interrogate-copy">
-                  <strong>{interrogateImage ? interrogateImage.fileName : "上传图片反推"}</strong>
-                  <small>{interrogateImage ? "点击可更换图片，右侧开始反推" : "拖入或选择 PNG/JPEG/WebP 图片"}</small>
-                </span>
+                    void addInterrogateFiles(event.dataTransfer.files);
+                  }}
+                >
+                  {interrogateImage ? (
+                    <img src={interrogateImage.previewUrl} alt={interrogateImage.fileName} />
+                  ) : (
+                    <UploadCloud className="icon" aria-hidden="true" />
+                  )}
+                  <span className="playground-interrogate-copy">
+                    <strong>{interrogateImage ? interrogateImage.fileName : "上传图片反推"}</strong>
+                    <small>{interrogateImage ? "点击可更换图片，右侧开始反推" : "拖入或选择 PNG/JPEG/WebP 图片"}</small>
+                  </span>
+                </button>
                 {interrogateImage ? (
                   <button
-                    className="playground-interrogate-clear"
-                    type="button"
                     aria-label="移除反推图片"
+                    className="playground-interrogate-clear"
                     data-ui-tooltip="移除图片"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setInterrogateImage(null);
-                    }}
+                    type="button"
+                    onClick={() => setInterrogateImage(null)}
                   >
                     <X className="icon" aria-hidden="true" />
                   </button>
                 ) : null}
-              </button>
+              </div>
               <div className="playground-interrogate-actions">
                 <button
                   className="playground-mobile-submit playground-interrogate-submit"
-                  disabled={!interrogateImage}
+                  disabled={!interrogateImage || isInterrogating}
                   data-ui-tooltip={interrogateImage ? "开始反推" : "请先上传图片"}
                   type="button"
                   onClick={() => void submitInterrogation()}
@@ -1895,6 +1977,32 @@ export function App() {
           ) : (
 
             <>
+              <div className="playground-mode-switch" role="radiogroup" aria-label="生成模式">
+                {modeOptions.map((option) => {
+                  const Icon = option.icon;
+                  const disabled = !option.available;
+                  return (
+                    <button
+                      aria-checked={mode === option.id}
+                      aria-label={option.label + "：" + option.description}
+                      className="playground-mode-option"
+                      data-active={mode === option.id}
+                      data-disabled={disabled}
+                      disabled={disabled}
+                      key={option.id}
+                      role="radio"
+                      title={option.description}
+                      type="button"
+                      onClick={() => selectMode(option.id)}
+                    >
+                      <Icon className="icon" aria-hidden="true" />
+                      <span>{option.label}</span>
+                      <small>{option.description}</small>
+                    </button>
+                  );
+                })}
+              </div>
+
               {referenceImages.length ? (
                 <div className="playground-reference-strip" aria-label="参考图">
                   {referenceImages.map((image, index) => (
@@ -2814,6 +2922,7 @@ async function waitForGenerationJob(jobId: string, onPoll?: (job: GenerationJob)
       transientFailures = 0;
     } catch (error) {
       transientFailures += 1;
+      if (isTerminalApiError(error)) throw error;
       if (transientFailures <= 6) {
         onPoll?.({
           id: jobId,
@@ -2837,11 +2946,32 @@ async function waitForGenerationJob(jobId: string, onPoll?: (job: GenerationJob)
 }
 
 async function waitForInterrogationJob(jobId: string, onPoll?: (job: InterrogationJob) => void): Promise<InterrogationItem> {
+  let transientFailures = 0;
   for (let attempt = 0; attempt < GENERATION_JOB_MAX_POLLS; attempt += 1) {
     await sleep(GENERATION_JOB_POLL_INTERVAL_MS);
-    const response = await fetch(apiPath(`/interrogate/jobs/${encodeURIComponent(jobId)}`), { cache: "no-store" });
-    if (!response.ok) await throwApiError(response, "读取反推任务失败");
-    const data = (await response.json()) as InterrogationJobResponse;
+    let data: InterrogationJobResponse;
+    try {
+      const response = await fetch(apiPath(`/interrogate/jobs/${encodeURIComponent(jobId)}?t=${Date.now()}`), { cache: "no-store" });
+      if (!response.ok) await throwApiError(response, "读取反推任务失败");
+      data = (await response.json()) as InterrogationJobResponse;
+      transientFailures = 0;
+    } catch (error) {
+      transientFailures += 1;
+      if (isTerminalApiError(error)) throw error;
+      if (transientFailures <= 6) {
+        const now = new Date().toISOString();
+        onPoll?.({
+          id: jobId,
+          status: "running",
+          progress: 96,
+          createdAt: now,
+          updatedAt: now,
+          error: error instanceof Error ? error.message : undefined
+        });
+        continue;
+      }
+      throw error;
+    }
     const job = data.job;
     onPoll?.(job);
     if (job.status === "succeeded" && job.item) return job.item;
@@ -2970,21 +3100,25 @@ function fileToUploadedImage(file: File): Promise<UploadedImage> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error(`${file.name} 读取失败。`));
-    reader.onload = async () => {
+    reader.onload = () => {
       const dataUrl = String(reader.result || "");
       if (!dataUrl.startsWith("data:image/")) {
         reject(new Error(`${file.name} 不是有效图片。`));
         return;
       }
-      const dimensions = await loadImageDimensions(dataUrl).catch(() => ({ width: 1024, height: 1024 }));
-      resolve({
-        id: createId(),
-        dataUrl,
-        fileName: file.name || "image.png",
-        width: dimensions.width,
-        height: dimensions.height,
-        previewUrl: dataUrl
-      });
+      void loadImageDimensions(dataUrl).then(
+        (dimensions) => {
+          resolve({
+            id: createId(),
+            dataUrl,
+            fileName: file.name || "image.png",
+            width: dimensions.width,
+            height: dimensions.height,
+            previewUrl: dataUrl
+          });
+        },
+        () => reject(new Error(`${file.name} 无法读取图片尺寸。`))
+      );
     };
     reader.readAsDataURL(file);
   });

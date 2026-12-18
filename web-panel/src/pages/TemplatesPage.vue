@@ -25,6 +25,26 @@ const filteredTemplates = computed(() => {
         || String(tpl.prompt || '').toLowerCase().includes(keyword));
 });
 
+function templateKey(tpl: any, idx: number): string {
+    return String(tpl?.id || `mb_${idx + 1}`);
+}
+
+function recordFlag(record: Record<string, boolean>, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(record, key) && record[key] === true;
+}
+
+function isTitleLoading(key: string): boolean {
+    return recordFlag(titleLoading.value, key);
+}
+
+function isCollapsed(key: string): boolean {
+    return recordFlag(collapsed.value, key);
+}
+
+function toggleCollapsed(key: string) {
+    collapsed.value = { ...collapsed.value, [key]: !isCollapsed(key) };
+}
+
 function addTemplate() {
     templates.value.push({
         id: `mb_${templates.value.length + 1}`,
@@ -72,7 +92,8 @@ async function convertToTemplate() {
 
 async function generateTitle(tpl: any, idx: number) {
     if (!tpl?.prompt?.trim()) { convertStatus.value = '模板内容为空，无法命名'; return; }
-    const key = tpl.id || `mb_${idx + 1}`;
+    const key = templateKey(tpl, idx);
+    if (isTitleLoading(key)) return;
     titleLoading.value = { ...titleLoading.value, [key]: true };
     try {
         const res = await client.post('/templates/title', { templatePrompt: tpl.prompt });
@@ -108,16 +129,16 @@ const statusIsError = computed(() => /失败|为空|请先/.test(convertStatus.v
           <div class="flex flex-wrap items-center gap-2 mb-2">
             <span class="tag">{{ tpl.id || `mb_${idx + 1}` }}</span>
             <input v-model="tpl.title" @blur="normalizeIds" class="input-field !w-auto md:!w-64" placeholder="模板标题" />
-            <button class="btn-outline text-xs" :disabled="titleLoading[tpl.id || `mb_${idx + 1}`]" @click="generateTitle(tpl, idx)">
-              {{ titleLoading[tpl.id || `mb_${idx + 1}`] ? '命名中...' : 'AI 命名' }}
+            <button class="btn-outline text-xs" :disabled="isTitleLoading(templateKey(tpl, idx))" @click="generateTitle(tpl, idx)">
+              {{ isTitleLoading(templateKey(tpl, idx)) ? '命名中...' : 'AI 命名' }}
             </button>
             <span class="flex-1"></span>
-            <button class="btn-outline text-xs" @click="collapsed[tpl.id || idx] = !collapsed[tpl.id || idx]">
-              {{ collapsed[tpl.id || idx] ? '展开' : '折叠' }}
+            <button class="btn-outline text-xs" @click="toggleCollapsed(templateKey(tpl, idx))">
+              {{ isCollapsed(templateKey(tpl, idx)) ? '展开' : '折叠' }}
             </button>
             <button class="btn-danger text-xs" @click="removeTemplate(idx)">删除</button>
           </div>
-          <textarea v-if="!collapsed[tpl.id || idx]" v-model="tpl.prompt" @blur="normalizeIds" rows="5"
+          <textarea v-if="!isCollapsed(templateKey(tpl, idx))" v-model="tpl.prompt" @blur="normalizeIds" rows="5"
             class="input-field font-mono text-xs"
             placeholder="支持 {{prompt}} 占位用户描述；不写占位符时会把用户描述追加到模板后"></textarea>
           <div v-else class="rounded-lg border border-[color:var(--hairline-2)] px-3 py-2 text-xs text-[color:var(--ink-3)] max-h-12 overflow-hidden whitespace-pre-wrap">

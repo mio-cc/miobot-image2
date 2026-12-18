@@ -20,7 +20,12 @@ const SECTION_LABELS: Record<string, string> = {
     intentRecognition: '意图识别', browserRender: '浏览器渲染', codeRender: '代码画图',
     comfyuiTransform: 'ComfyUI 参数转化', search: '联网搜索', orchestration: '智能编排',
     agent: 'Agent 运行时', toolRegistry: '工具注册表', replyPolicy: '回复策略', contextPolicy: '上下文策略',
+    capabilitiesHttp: 'HTTP 能力',
 };
+
+function hasOwn(record: object | null | undefined, key: string): boolean {
+    return record != null && Object.prototype.hasOwnProperty.call(record, key);
+}
 
 export const useConfigStore = defineStore('config', () => {
     const config = ref<any>(null);
@@ -41,11 +46,13 @@ export const useConfigStore = defineStore('config', () => {
     const saveConflict = ref(false);
 
     let debounceTimer: number | null = null;
-    /** 是否有请求在飞（同一时刻只允许一个） */
-    let inFlight = false;
+    /** 并发调用共享完整保存过程，包括请求期间编辑触发的后续提交。 */
+    let inFlightPromise: Promise<{ ok: boolean; hotReload?: any; conflict?: boolean }> | null = null;
     /** 飞行期间又有改动 → 结束后再跑一轮 */
     let pendingSave = false;
     let statusTimer: number | null = null;
+    let generation = 0;
+    let fetchSeq = 0;
 
     function clearDebounce() {
         if (debounceTimer != null) { window.clearTimeout(debounceTimer); debounceTimer = null; }
@@ -146,6 +153,7 @@ export const useConfigStore = defineStore('config', () => {
         c.toolRegistry.exposure ||= {};
         c.replyPolicy ||= {};
         c.contextPolicy ||= {};
+        c.capabilitiesHttp ||= {};
     }
 
     function markSaved() {
@@ -154,9 +162,9 @@ export const useConfigStore = defineStore('config', () => {
     }
 
     /** 当前每个顶层区块的序列化快照（用于「飞行期间是否又被改过」的比对）。 */
-    function sectionSignature(): Record<string, string> {
+    function sectionSignature(value = config.value): Record<string, string> {
         return Object.fromEntries(
-            Object.keys(SECTION_LABELS).map(key => [key, JSON.stringify(config.value?.[key])]),
+            Object.keys(SECTION_LABELS).map(key => [key, JSON.stringify(value?.[key])]),
         );
     }
 
@@ -202,19 +210,78 @@ export const useConfigStore = defineStore('config', () => {
         }
     }
 
+    /**
+     * 刷新时保留请求开始前已经修改的区块。
+     *
+     * 这条路径不能调用 applyServerConfig：它会用服务端整份配置替换本地，
+     * 把用户尚未保存的内容悄悄抹掉。干净区块仍吸收服务端最新值，
+     * 这样专用接口保存后的回刷不会留下旧配置；脏区块继续沿用原快照，
+     * 顶栏也会继续正确显示未保存状态。
+     */
+    function applyServerConfigPreservingDirty(payload: any, preservedKeys: ReadonlySet<string>) {
+        const serverConfig = payload?.config ?? payload;
+        const localConfig = config.value;
+        if (!localConfig || !serverConfig || typeof serverConfig !== 'object') {
+            absorbMetaOnly(payload);
+            return;
+        }
+
+        const nextConfig = { ...localConfig, ...serverConfig };
+        for (const key of preservedKeys) {
+            if (hasOwn(localConfig, key)) nextConfig[key] = localConfig[key];
+            else delete nextConfig[key];
+        }
+        config.value = nextConfig;
+        guardShape();
+        absorbMetaOnly(payload);
+
+        if (payload?.persisted === false) {
+            savedSnapshot.value = '';
+            return;
+        }
+        const nextSections = sectionSignature();
+        for (const key of Object.keys(SECTION_LABELS)) {
+            if (!preservedKeys.has(key)) savedSections.value[key] = nextSections[key];
+        }
+    }
+
     async function fetchConfig() {
+        const currentGeneration = generation;
+        const requestSeq = ++fetchSeq;
+        // 显式刷新要等已有保存收尾，避免读到保存前的旧版本。
+        if (inFlightPromise) await inFlightPromise;
+        const before = sectionSignature();
+        // 请求开始时已有未保存内容，即使请求期间没有继续输入，也不能整份替换本地。
+        // savedSnapshot 为空表示当前没有可用基线（例如落盘失败），此时保留全部本地配置。
+        const dirtyAtStart: ReadonlySet<string> | null = !loaded.value || !dirty.value
+            ? new Set()
+            : !savedSnapshot.value
+                ? null
+                : new Set(Object.keys(SECTION_LABELS)
+                    .filter(key => before[key] !== savedSections.value[key]));
         // ?meta=1 让服务端把 revision 一起带回来，乐观锁才有正确的起点。
         // 服务端若不支持（老版本），返回的是裸 config，这里按裸 config 兼容处理。
         const res = await client.get('/config?meta=1');
-        applyServerConfig(res.data);
+        if (currentGeneration !== generation || requestSeq !== fetchSeq) {
+            throw new DOMException('配置读取已取消', 'AbortError');
+        }
+        // GET 期间用户继续编辑时保留本地输入，也不能把旧快照的 revision 附到新输入上。
+        if (sameSections(before, sectionSignature())) {
+            if (dirtyAtStart === null) absorbMetaOnly(res.data);
+            else if (dirtyAtStart.size > 0) applyServerConfigPreservingDirty(res.data, dirtyAtStart);
+            else applyServerConfig(res.data);
+        }
         return config.value;
     }
 
     /** 冲突后重新对齐 revision（不改本地配置）。 */
     async function refreshRevision(): Promise<boolean> {
+        const currentGeneration = generation;
         try {
             const res = await client.get('/config?meta=1');
-            if (typeof res.data?.revision === 'number') {
+            if (currentGeneration === generation && res.data?.config && savedSnapshot.value
+                && sameSections(savedSections.value, sectionSignature(res.data.config))
+                && typeof res.data?.revision === 'number') {
                 revision.value = res.data.revision;
                 return true;
             }
@@ -229,8 +296,8 @@ export const useConfigStore = defineStore('config', () => {
      * **绝不能**用服务端返回整体覆盖 config（那会把用户飞行期间的输入吞掉），
      * 只吸收 revision/鉴权，并置 pendingSave 让下一轮继续落盘。
      */
-    async function saveInternal() {
-        saving.value = true;
+    async function saveInternal(currentGeneration: number) {
+        clearStatusTimer();
         saveTone.value = 'saving';
         saveStatus.value = '保存中…';
         const sentSig = sectionSignature();
@@ -238,11 +305,19 @@ export const useConfigStore = defineStore('config', () => {
             // 带 revision 乐观锁：提示词注册表 / 导入 / 回滚等旁路保存会递增服务端 revision，
             // 陈旧快照提交会被 409 拒绝，防止详细页保存把注册表等旁路改动悄悄覆盖回旧值。
             const res = await client.post('/config', { revision: revision.value, config: config.value });
+            if (currentGeneration !== generation) return { ok: false };
 
             const editedDuringFlight = !sameSections(sentSig, sectionSignature());
+            const persisted = res.data?.persisted !== false;
+            const message = res.data?.message || '已保存并热重载';
             if (editedDuringFlight) {
                 absorbMetaOnly(res.data);
-                // 本地仍是脏的，紧接着再来一轮
+                if (!persisted) {
+                    savedSnapshot.value = '';
+                    saveTone.value = 'error';
+                    saveStatus.value = `保存失败：${message}`;
+                    return { ok: false, hotReload: res.data?.hotReload };
+                }
                 pendingSave = true;
                 saveTone.value = 'warning';
                 saveStatus.value = '已保存较早的改动，继续提交中…';
@@ -250,8 +325,6 @@ export const useConfigStore = defineStore('config', () => {
             }
 
             applyServerConfig(res.data);
-            const persisted = res.data?.persisted !== false;
-            const message = res.data?.message || '已保存并热重载';
             if (persisted) {
                 saveTone.value = 'success';
                 saveStatus.value = message;
@@ -263,6 +336,7 @@ export const useConfigStore = defineStore('config', () => {
             }
             return { ok: persisted, hotReload: res.data?.hotReload };
         } catch (error: any) {
+            if (currentGeneration !== generation) return { ok: false };
             if (error?.response?.status === 409) {
                 // 版本冲突：停止自动重试，避免死循环刷接口
                 saveConflict.value = true;
@@ -274,36 +348,38 @@ export const useConfigStore = defineStore('config', () => {
             saveTone.value = 'error';
             saveStatus.value = `保存失败：${errorMessage(error)}`;
             return { ok: false, hotReload: undefined };
-        } finally {
-            saving.value = false;
         }
     }
 
     /** 串行化执行：飞行中再来就排到下一轮。 */
     async function performSave(): Promise<{ ok: boolean; hotReload?: any; conflict?: boolean }> {
-        if (inFlight) { pendingSave = true; return { ok: true }; }
-        inFlight = true;
-        try {
-            let result = await saveInternal();
-
-            /* 409 多数情况不是「真的被别人改了」，而是本地 revision 起点不对
-               （服务端被别的入口保存过 / 服务重启过）。先对齐 revision 再重试一次，
-               成功就当无事发生；仍失败才真正进入冲突态、停止自动重试。 */
-            if (result.conflict) {
-                const synced = await refreshRevision();
-                if (synced) {
-                    saveConflict.value = false;
-                    result = await saveInternal();
-                }
-            }
-            return result;
-        } finally {
-            inFlight = false;
-            if (pendingSave) {
+        if (inFlightPromise) return inFlightPromise;
+        if (!loaded.value) return { ok: false };
+        const currentGeneration = generation;
+        ++fetchSeq;
+        saving.value = true;
+        const current = (async () => {
+            let result: { ok: boolean; hotReload?: any; conflict?: boolean };
+            do {
                 pendingSave = false;
-                if (autoSave.value && !saveConflict.value) {
-                    scheduleAutoSave();
+                clearDebounce();
+                result = await saveInternal(currentGeneration);
+                // 仅服务端内容仍等于加载时快照时允许对齐 revision；真实冲突不能强行覆盖。
+                if (result.conflict && await refreshRevision()) {
+                    saveConflict.value = false;
+                    result = await saveInternal(currentGeneration);
                 }
+            } while (result.ok && pendingSave && currentGeneration === generation);
+            return result;
+        })();
+        inFlightPromise = current;
+        try {
+            return await current;
+        } finally {
+            if (currentGeneration === generation) {
+                inFlightPromise = null;
+                saving.value = false;
+                pendingSave = false;
             }
         }
     }
@@ -374,9 +450,14 @@ export const useConfigStore = defineStore('config', () => {
     }
 
     function reset() {
+        ++generation;
+        ++fetchSeq;
         clearDebounce();
         clearStatusTimer();
         config.value = null;
+        revision.value = 0;
+        saving.value = false;
+        inFlightPromise = null;
         savedSnapshot.value = '';
         saveStatus.value = '';
         saveTone.value = 'idle';
@@ -435,9 +516,10 @@ export const useConfigStore = defineStore('config', () => {
     function capabilityEnabled(capabilityId: string): boolean {
         const c = config.value;
         if (!c) return true;
-        const explicit = c.orchestration?.capabilityOverrides?.[capabilityId]?.enabled;
+        const overrides = c.orchestration?.capabilityOverrides;
+        const explicit = hasOwn(overrides, capabilityId) ? overrides[capabilityId]?.enabled : undefined;
         if (typeof explicit === 'boolean') return explicit;
-        const alias = CAPABILITY_LEGACY_SWITCHES[capabilityId];
+        const alias = hasOwn(CAPABILITY_LEGACY_SWITCHES, capabilityId) ? CAPABILITY_LEGACY_SWITCHES[capabilityId] : undefined;
         if (alias?.llmField) return (c.llm as any)?.[alias.llmField] !== false;
         if (alias?.section === 'codeRender') return (c as any).codeRender?.enabled !== false;
         if (alias?.featureId) return (c.bot?.features as any)?.[alias.featureId]?.enabled !== false;
@@ -451,8 +533,10 @@ export const useConfigStore = defineStore('config', () => {
         c.orchestration ||= {} as any;
         (c.orchestration as any).capabilityOverrides ||= {};
         const overrides = (c.orchestration as any).capabilityOverrides;
-        overrides[capabilityId] = { ...(overrides[capabilityId] || {}), enabled: value };
-        const alias = CAPABILITY_LEGACY_SWITCHES[capabilityId];
+        const current = hasOwn(overrides, capabilityId) && overrides[capabilityId]
+            && typeof overrides[capabilityId] === 'object' ? overrides[capabilityId] : {};
+        c.orchestration.capabilityOverrides = { ...overrides, [capabilityId]: { ...current, enabled: value } };
+        const alias = hasOwn(CAPABILITY_LEGACY_SWITCHES, capabilityId) ? CAPABILITY_LEGACY_SWITCHES[capabilityId] : undefined;
         if (alias?.llmField && c.llm) (c.llm as any)[alias.llmField] = value;
         if (alias?.section === 'codeRender') (c as any).codeRender.enabled = value;
         if (alias?.featureId) {

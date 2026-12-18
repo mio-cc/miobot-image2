@@ -16,7 +16,7 @@ interface GenerationPlaceholderProps {
   outputIndex: number;
 }
 
-declare module "@tldraw/tlschema" {
+declare module "tldraw" {
   interface TLGlobalShapePropsMap {
     [GENERATION_PLACEHOLDER_TYPE]: GenerationPlaceholderProps;
   }

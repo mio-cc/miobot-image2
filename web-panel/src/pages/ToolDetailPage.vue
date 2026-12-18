@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import client, { errorMessage } from '../api/client';
 import SectionCard from '../components/SectionCard.vue';
 import FormField from '../components/FormField.vue';
 import ToggleField from '../components/ToggleField.vue';
 import AppSelect from '../components/AppSelect.vue';
+import { useConfigStore } from '../stores/config';
 
 const route = useRoute();
-const toolId = computed(() => decodeURIComponent(String(route.params.id || '')));
+const toolId = computed(() => String(route.params.id || ''));
+const configStore = useConfigStore();
 
 interface CapabilityItem {
     id: string;
@@ -28,7 +30,7 @@ interface CapabilityItem {
 }
 
 const capability = ref<CapabilityItem | null>(null);
-const exposure = ref<Record<string, string>>({});
+const exposure = computed<Record<string, string>>(() => configStore.config?.toolRegistry?.exposure || {});
 
 /* P1 最后一批·下拉收尾：暴露级别选项（与原 <option> 一一对应，文案零变更）。
    非 v-model 受控形态：@change 单一 handler → saveExposure 只发一次保存请求；
@@ -43,43 +45,87 @@ const exposureOptions = [
 const loading = ref(false);
 const error = ref('');
 const saved = ref(false);
+const saving = ref(false);
+let loadSeq = 0;
 
-async function loadTool() {
+function isCurrentLoad(seq: number, id: string): boolean {
+    return seq === loadSeq && id === toolId.value;
+}
+
+function ownExposure(id: string): string {
+    const map = exposure.value;
+    if (!Object.prototype.hasOwnProperty.call(map, id)) return '';
+    const value = map[id];
+    return typeof value === 'string' ? value : '';
+}
+
+function withExposure(map: Record<string, string>, id: string, value: string | undefined): Record<string, string> {
+    const next = { ...map };
+    if (value) return { ...next, [id]: value };
+    delete next[id];
+    return next;
+}
+
+async function loadTool(seq: number, id: string) {
     loading.value = true;
-    error.value = '';
     try {
         const res = await client.get('/orchestration/capabilities');
         const list: CapabilityItem[] = res.data.capabilities || [];
-        capability.value = list.find((item) => item.id === toolId.value) || null;
-        if (!capability.value) error.value = `未找到工具 ${toolId.value}`;
+        if (!isCurrentLoad(seq, id)) return;
+        capability.value = list.find((item) => item.id === id) || null;
+        if (!capability.value) error.value = '未找到工具 ' + id;
     } catch (e: any) {
-        error.value = errorMessage(e, '读取工具详情失败');
+        if (isCurrentLoad(seq, id)) error.value = errorMessage(e, '读取工具详情失败');
     } finally {
-        loading.value = false;
+        if (isCurrentLoad(seq, id)) loading.value = false;
     }
 }
 
-async function loadExposure() {
+async function loadExposure(seq: number, id: string) {
     try {
-        const res = await client.get('/config');
-        exposure.value = res.data?.config?.toolRegistry?.exposure || {};
-    } catch { exposure.value = {}; }
+        if (!configStore.loaded) await configStore.fetchConfig();
+    } catch (e: any) {
+        if (isCurrentLoad(seq, id)) error.value = errorMessage(e, '读取暴露级别失败');
+    }
 }
 
 async function saveExposure(value: string | undefined) {
+    if (saving.value) return;
+    const id = toolId.value;
+    const seq = loadSeq;
     saved.value = false;
+    error.value = '';
+    if (!configStore.config) {
+        error.value = '配置尚未加载，请稍后重试';
+        return;
+    }
+    const config = configStore.config;
+    config.toolRegistry ||= {};
+    config.toolRegistry.exposure ||= {};
+    const exposures = config.toolRegistry.exposure as Record<string, string>;
+    const hadPrevious = Object.prototype.hasOwnProperty.call(exposures, id);
+    const previous = hadPrevious ? exposures[id] : undefined;
+    config.toolRegistry.exposure = withExposure(exposures, id, value);
+    saving.value = true;
     try {
-        const res = await client.get('/config');
-        const config = res.data?.config || {};
-        config.toolRegistry = config.toolRegistry || {};
-        config.toolRegistry.exposure = config.toolRegistry.exposure || {};
-        if (value) config.toolRegistry.exposure[toolId.value] = value;
-        else delete config.toolRegistry.exposure[toolId.value];
-        await client.post('/config', config);
-        saved.value = true;
-        await loadExposure();
+        const result = await configStore.save();
+        if (!result.ok) {
+            const current = config.toolRegistry.exposure as Record<string, string>;
+            config.toolRegistry.exposure = hadPrevious
+                ? withExposure(current, id, previous)
+                : withExposure(current, id, undefined);
+            if (isCurrentLoad(seq, id)) error.value = configStore.saveStatus || '保存暴露级别失败';
+            return;
+        }
+        if (isCurrentLoad(seq, id)) saved.value = true;
     } catch (e: any) {
-        error.value = errorMessage(e, '保存暴露级别失败');
+        const current = config.toolRegistry.exposure as Record<string, string>;
+        config.toolRegistry.exposure = hadPrevious
+            ? withExposure(current, id, previous)
+            : withExposure(current, id, undefined);
+        if (isCurrentLoad(seq, id)) error.value = errorMessage(e, '保存暴露级别失败');
+    } finally {
+        saving.value = false;
     }
 }
 
@@ -88,7 +134,14 @@ const schemaText = computed(() => {
     return schema ? JSON.stringify(schema, null, 2) : '（未声明 schema）';
 });
 
-onMounted(() => { void loadTool(); void loadExposure(); });
+watch(toolId, (id) => {
+    const seq = ++loadSeq;
+    error.value = '';
+    saved.value = false;
+    capability.value = null;
+    void loadTool(seq, id);
+    void loadExposure(seq, id);
+}, { immediate: true });
 </script>
 
 <template>
@@ -120,8 +173,9 @@ onMounted(() => { void loadTool(); void loadExposure(); });
         <div class="flex flex-wrap gap-3 items-center">
           <AppSelect
             trigger-class="!w-auto"
-            :model-value="exposure[toolId] || ''"
+            :model-value="ownExposure(toolId)"
             :options="exposureOptions"
+            :disabled="saving"
             @change="(value: string | number) => saveExposure(String(value) || undefined)"
           />
           <span v-if="saved" class="tag status-good">已保存</span>

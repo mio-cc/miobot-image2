@@ -1,6 +1,7 @@
 import type { CodexAccessSession } from "./codex-auth.js";
 import type {
   EditImageProviderInput,
+  ImageInterrogationInput,
   ImageProvider,
   ImageProviderInput,
   ProviderResult
@@ -168,6 +169,36 @@ class CodexResponsesImageProvider implements ImageProvider {
     return this.requestImage(input, signal);
   }
 
+  async interrogate(input: ImageInterrogationInput, signal?: AbortSignal): Promise<{ text: string }> {
+    const session = await this.config.getSession(signal);
+    if (!session) {
+      throw new ProviderError("missing_provider", "服务器没有可用的 Codex 登录会话。请先登录 Codex 后重试。", 401);
+    }
+    const timeout = timeoutSignal(signal, this.config.timeoutMs);
+    try {
+      const response = await fetch(this.config.baseURL.replace(/\/+$/u, "") + "/responses", {
+        method: "POST",
+        headers: codexRequestHeaders(session),
+        body: JSON.stringify({
+          model: process.env.OPENAI_INTERROGATE_MODEL?.trim() || "gpt-4o-mini",
+          input: [{ role: "user", content: [
+            { type: "input_text", text: input.prompt },
+            { type: "input_image", image_url: input.image }
+          ] }],
+          stream: true
+        }),
+        signal: timeout.signal
+      }).catch((error: unknown) => { throw fetchFailureToProviderError(error); });
+      if (!response.ok) throw codexHttpProviderError(response.status);
+      const events = await readCodexResponseEvents(response);
+      const text = events.map(extractCodexText).filter(Boolean).join("\n").trim();
+      if (!text) throw new ProviderError("unsupported_provider_behavior", "Codex 图像服务没有返回反推文本。", 502);
+      return { text };
+    } finally {
+      timeout.cleanup();
+    }
+  }
+
   private async requestImage(input: ResponsesImageInput, signal?: AbortSignal): Promise<ProviderResult> {
     const session = await this.config.getSession(signal);
     if (!session) {
@@ -213,6 +244,22 @@ class CodexResponsesImageProvider implements ImageProvider {
       timeout.cleanup();
     }
   }
+}
+
+function extractCodexText(value: unknown): string {
+  const record = objectValue(value);
+  if (!record) return "";
+  if (typeof record.output_text === "string") return record.output_text;
+  const response = objectValue(record.response);
+  const output = Array.isArray(record.output) ? record.output : Array.isArray(response?.output) ? response.output : [];
+  return output.flatMap((item) => {
+    const itemRecord = objectValue(item);
+    const content = Array.isArray(itemRecord?.content) ? itemRecord.content : [];
+    return content.map((part) => {
+      const partRecord = objectValue(part);
+      return typeof partRecord?.text === "string" ? partRecord.text : "";
+    });
+  }).filter(Boolean).join("\n");
 }
 
 async function readCodexResponseEvents(response: Response): Promise<unknown[]> {

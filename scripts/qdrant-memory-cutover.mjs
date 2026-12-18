@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -37,7 +38,7 @@ function usage() {
 }
 
 function parseArgs(argv) {
-  const o = { ...DEFAULTS, dimensions: 0, apply: false, enableBot: false, start: true, skipDryRun: false };
+  const o = { ...DEFAULTS, collection: undefined, service: undefined, dimensions: 0, apply: false, enableBot: false, start: true, skipDryRun: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
     if (arg === '--apply') { o.apply = true; continue; }
@@ -57,23 +58,65 @@ function parseArgs(argv) {
     else if (arg === '--service') o.service = value;
     else throw new Error('unknown option: ' + arg);
   }
-  o.dimensions = Math.max(0, Math.trunc(o.dimensions) || 0);
-  o.heapMb = Math.max(512, Math.trunc(o.heapMb) || 2048);
+  if (!Number.isSafeInteger(o.dimensions) || o.dimensions < 0 || o.dimensions > 65536) throw new Error('invalid dimensions');
+  if (!Number.isSafeInteger(o.heapMb) || o.heapMb < 512 || o.heapMb > 65536) throw new Error('invalid heap-mb');
   return o;
 }
 
-function readEnv(file) {
-  const values = {};
+export function readEnv(file) {
+  const values = Object.create(null);
   let lines = [];
-  try { lines = fs.readFileSync(file, 'utf8').split(/\r?\n/); } catch {}
+  try { lines = fs.readFileSync(file, 'utf8').split(/\r?\n/); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eq = trimmed.indexOf('=');
-    if (eq < 1) continue;
-    values[trimmed.slice(0, eq)] = trimmed.slice(eq + 1);
+    const assignment = parseEnvAssignment(line);
+    if (assignment) values[assignment.key] = assignment.value;
   }
   return { values, lines };
+}
+
+function parseEnvAssignment(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) return undefined;
+  const eq = trimmed.indexOf('=');
+  if (eq < 1) return undefined;
+  const key = trimmed.slice(0, eq).trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return undefined;
+  return { key, value: decodeEnvValue(trimmed.slice(eq + 1)) };
+}
+
+function decodeEnvValue(raw) {
+  const value = String(raw ?? '').trim();
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    const content = value.slice(1, -1);
+    let decoded = '';
+    for (let i = 0; i < content.length; i += 1) {
+      if (content[i] === '\\' && (content[i + 1] === '\\' || content[i + 1] === '"')) {
+        decoded += content[i + 1];
+        i += 1;
+      } else {
+        decoded += content[i];
+      }
+    }
+    return decoded;
+  }
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1);
+  return value;
+}
+
+function encodeEnvValue(value) {
+  const text = String(value ?? '');
+  if (/[\r\n\0]/.test(text)) throw new Error('invalid environment value');
+  // systemd EnvironmentFile does not expand dollar signs or backticks. Escape
+  // only the characters that delimit this double-quoted value, so keys with
+  // dollar signs round-trip without gaining a literal backslash.
+  return '"' + text.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+function httpUrl(value) {
+  let parsed;
+  try { parsed = new URL(String(value)); } catch { throw new Error('invalid Qdrant URL'); }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error('invalid Qdrant URL');
+  return parsed.toString().replace(/\/+$/, '');
 }
 
 function valueOr(values, keys, fallback = '') {
@@ -89,26 +132,33 @@ function run(command, args, opts = {}) {
     encoding: 'utf8',
     timeout: opts.timeout || 0,
   });
-  if (result.error) throw new Error(command + ': ' + result.error.message);
+  if (result.error) throw new Error(path.basename(command) + ': command failed (' + (result.error.code || 'unknown') + ')');
   if (result.status !== 0 && !opts.allowFailure) throw new Error(command + ' exited ' + result.status);
   return result;
 }
 
-function updateEnv(file, updates) {
+export function updateEnv(file, updates) {
   const { lines } = readEnv(file);
   const keys = new Set(Object.keys(updates));
   const kept = lines.filter((line) => {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) return true;
-    const eq = trimmed.indexOf("=");
-    return eq < 1 || !keys.has(trimmed.slice(0, eq));
+    const assignment = parseEnvAssignment(line);
+    return !assignment || !keys.has(assignment.key);
   });
   while (kept.length && !kept[kept.length - 1]) kept.pop();
-  for (const [key, value] of Object.entries(updates)) kept.push(key + "=" + value);
+  for (const [key, value] of Object.entries(updates)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error('invalid environment name');
+    kept.push(key + '=' + encodeEnvValue(value));
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temp = file + ".qdrant-" + process.pid + ".tmp";
-  fs.writeFileSync(temp, kept.join("\\n") + "\\n", { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(temp, file);
+  const temp = file + '.qdrant-' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temp, kept.join('\n') + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    if (process.platform === 'linux' && fs.existsSync(file)) {
+      const owner = fs.statSync(file);
+      fs.chownSync(temp, owner.uid, owner.gid);
+    }
+    fs.renameSync(temp, file);
+  } finally { fs.rmSync(temp, { force: true }); }
   try { fs.chmodSync(file, 0o600); } catch {}
 }
 
@@ -125,15 +175,16 @@ function configDimensions(configPath, envValues, optionDimensions) {
 async function fetchQdrant(baseUrl, apiKey, collection) {
   const headers = { "api-key": apiKey, "content-type": "application/json" };
   const collectionUrl = baseUrl.replace(/\/+$/, "") + "/collections/" + encodeURIComponent(collection);
-  const info = await fetch(collectionUrl, { headers, signal: AbortSignal.timeout(10000) });
-  if (info.status === 404) return { exists: false };
-  if (!info.ok) throw new Error("qdrant_http_" + info.status);
+  const info = await fetch(collectionUrl, { headers, redirect: 'error', signal: AbortSignal.timeout(10000) }).catch(() => { throw new Error('qdrant_unavailable'); });
+  if (info.status === 404) { await info.body?.cancel(); return { exists: false }; }
+  if (!info.ok) { await info.body?.cancel(); throw new Error("qdrant_http_" + info.status); }
+  const json = await info.json().catch(() => { throw new Error('qdrant_invalid_response'); });
   let points = 0;
   try {
-    const count = await fetch(collectionUrl + "/points/count", { method: "POST", headers, body: JSON.stringify({ exact: true }), signal: AbortSignal.timeout(10000) });
+    const count = await fetch(collectionUrl + "/points/count", { method: "POST", headers, body: JSON.stringify({ exact: true }), redirect: 'error', signal: AbortSignal.timeout(10000) });
     if (count.ok) points = Number((await count.json())?.result?.count || 0);
+    else await count.body?.cancel();
   } catch {}
-  const json = await info.json();
   return { exists: true, vectorSize: Number(json?.result?.config?.params?.vectors?.size || 0), points };
 }
 
@@ -142,14 +193,15 @@ function isActive(service) {
   return result.status === 0;
 }
 
-function waitHealth(url, timeoutMs = 60000) {
+async function waitHealth(url, timeoutMs = 60000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     try {
-      const result = spawnSync("curl", ["-fsS", "--max-time", "3", url], { encoding: "utf8" });
-      if (result.status === 0) return true;
+      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(3000) });
+      await response.body?.cancel();
+      if (response.ok) return true;
     } catch {}
-    spawnSync("sleep", ["2"]);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
   }
   return false;
 }
@@ -161,12 +213,20 @@ export async function main(argv = process.argv.slice(2)) {
   const dataDir = valueOr(env, ["MIOBOT_RUNTIME_DIR", "DATA_DIR"], "/var/lib/miobot-v2");
   const source = path.resolve(opts.source || path.join(dataDir, "memory"));
   const configPath = valueOr(env, ["MIOBOT_CONFIG_PATH"], path.join(dataDir, "config.json"));
-  const url = String(opts.url || env.QDRANT_URL || process.env.QDRANT_URL || "").replace(/\/+$/, "");
+  const rawUrl = opts.url || env.QDRANT_URL || process.env.QDRANT_URL || '';
+  if (!rawUrl) throw new Error('QDRANT_URL missing');
+  const url = httpUrl(rawUrl);
   const key = String(process.env.QDRANT_API_KEY || env.QDRANT_API_KEY || "");
   const collection = String(opts.collection || env.QDRANT_COLLECTION || DEFAULTS.collection);
   const dimensions = configDimensions(configPath, env, opts.dimensions);
   const migration = path.join(APP_DIR, "scripts/migrate-memory-to-qdrant.mjs");
   const service = opts.service || env.MIOBOT_SERVICE || DEFAULTS.service;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(collection)) throw new Error('invalid Qdrant collection');
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/.test(service)) throw new Error('invalid service name');
+  if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 65536) throw new Error('invalid dimensions');
+  if (/[\r\n\0]/.test(key)) throw new Error('invalid QDRANT_API_KEY');
+  if (/[\r\n\0]/.test(opts.envFile) || /[\r\n\0]/.test(source)) throw new Error('invalid file path');
+  if (fs.existsSync(opts.envFile) && !fs.lstatSync(opts.envFile).isFile()) throw new Error('env-file must be a regular file');
   const qdrantUrl = url || "(missing)";
   console.log("Qdrant memory cutover");
   console.log("env-file=" + opts.envFile);
@@ -174,9 +234,9 @@ export async function main(argv = process.argv.slice(2)) {
   console.log("qdrant=" + qdrantUrl);
   console.log("collection=" + collection + " dimensions=" + dimensions);
   console.log("mode=" + (opts.apply ? "APPLY" : "CHECK"));
-  if (!url) throw new Error("QDRANT_URL missing (pass --url or add QDRANT_URL to " + opts.envFile + ")");
   if (!key) throw new Error("QDRANT_API_KEY missing (set it in the environment or " + opts.envFile + ")");
   if (!fs.existsSync(source)) throw new Error("source memory directory missing: " + source);
+  if (!fs.lstatSync(source).isDirectory()) throw new Error('source must be a directory without a symlink');
   if (!fs.existsSync(migration)) throw new Error("migration script missing: " + migration);
   const before = await fetchQdrant(url, key, collection);
   console.log("qdrant-exists=" + Boolean(before.exists) + " vector-size=" + (before.vectorSize || "?") + " points=" + (before.points || 0));
@@ -196,6 +256,7 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     if (wasActive) run("systemctl", ["stop", service]);
     fs.cpSync(source, memoryBackup, { recursive: true, force: false, errorOnExist: true });
+    fs.chmodSync(memoryBackup, 0o700);
     fs.copyFileSync(opts.envFile, envBackup);
     try { fs.chmodSync(envBackup, 0o600); } catch {}
     const migrationEnv = { ...process.env, QDRANT_URL: url, QDRANT_API_KEY: key };
@@ -211,7 +272,7 @@ export async function main(argv = process.argv.slice(2)) {
     envChanged = true;
     if (opts.start) {
       run("systemctl", ["start", service], { allowFailure: false });
-      if (!waitHealth(opts.healthUrl)) throw new Error("service health check failed: " + opts.healthUrl);
+      if (!await waitHealth(opts.healthUrl)) throw new Error('service health check failed');
     }
     const after = await fetchQdrant(url, key, collection);
     console.log("qdrant-after-exists=" + Boolean(after.exists) + " points=" + (after.points || 0));
@@ -226,9 +287,8 @@ export async function main(argv = process.argv.slice(2)) {
       try { fs.chmodSync(opts.envFile, 0o600); } catch {}
       console.error("restored " + opts.envFile);
     }
-    if (opts.start) {
-      try { run("systemctl", ["start", service], { allowFailure: true }); } catch {}
-    }
+    // Restore the state that preceded this operation, including --no-start.
+    try { run('systemctl', [wasActive ? 'restart' : 'stop', service], { allowFailure: true }); } catch {}
     throw error;
   }
 }

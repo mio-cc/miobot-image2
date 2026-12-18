@@ -8,6 +8,7 @@ import { createModelBackedDeps } from './deps.js';
 import type { RuntimeInput, RuntimeResult, RuntimeExplicitEngine } from './runtime-types.js';
 import { createImagePromptPipeline, type ImagePromptPipeline } from './image-pipeline.js';
 import type { ModelFallbackController } from './model-fallback.js';
+import { resolveBotPersona } from './persona.js';
 
 export const DEFAULT_CHAT_SYSTEM_PROMPT = '你是 Miobot，一个运行在 QQ/Napcat 上的中文机器人。回答要简洁、直接、有帮助。';
 
@@ -80,11 +81,10 @@ export function createBotApp(options: BotAppOptions): BotApp {
   });
   const pipeline = options.pipeline || createImagePromptPipeline(client, options.getConfig, options.fallback);
   // 人格系统提示词：面板配置的 bot.persona 优先于硬编码默认值（每次请求现读支持热重载）。
-  const effectiveChatSystemPrompt = (): string => {
-    const persona = options.getConfig().bot?.persona;
-    if (persona?.enabled && persona.systemPrompt?.trim()) {
-      const name = persona.name?.trim();
-      return (name ? `你的名字是${name}。` : '') + persona.systemPrompt.trim();
+  const effectiveChatSystemPrompt = (groupId?: string | number): string => {
+    const persona = resolveBotPersona(options.getConfig(), groupId);
+    if (persona) {
+      return [persona.name ? `你的名字是${persona.name}。` : '', persona.systemPrompt || ''].filter(Boolean).join('\n');
     }
     return options.chatSystemPrompt ?? DEFAULT_CHAT_SYSTEM_PROMPT;
   };
@@ -94,7 +94,7 @@ export function createBotApp(options: BotAppOptions): BotApp {
     getConfig: options.getConfig,
     getRouting: () => toBotRouting(options.getConfig()),
     sessions,
-    chatSystemPrompt: effectiveChatSystemPrompt(),
+    chatSystemPrompt: effectiveChatSystemPrompt,
     pipeline,
     fallback: options.fallback,
     search: options.search,

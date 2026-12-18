@@ -269,8 +269,10 @@ export class SessionStore {
 
   /** 取某会话的历史副本(不含 system)。 */
   get(key: string): SessionMessage[] {
+    const messages = this.store.get(key);
+    if (!messages) return [];
     this.accessedAt.set(key, this.clock());
-    return [...(this.store.get(key) || [])];
+    return [...messages];
   }
 
   /** 追加一轮(user + assistant)并裁剪,返回裁剪后的历史。 */
@@ -327,7 +329,9 @@ export class SessionStore {
     for (const [key, value] of Object.entries(snapshot as Record<string, unknown>)) {
       if (!key || !Array.isArray(value)) continue;
       const messages = value.filter((item): item is SessionMessage =>
-        Boolean(item) && typeof item === 'object' && typeof (item as SessionMessage).role === 'string' && typeof (item as SessionMessage).content === 'string');
+        isRecord(item)
+        && ['system', 'user', 'assistant'].includes(item.role)
+        && Object.prototype.hasOwnProperty.call(item, 'content'));
       if (!messages.length) continue;
       this.store.set(key, this.prune(messages));
       this.accessedAt.set(key, this.clock());

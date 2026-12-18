@@ -71,3 +71,45 @@ test('feature gate T0.2: 未配置能力回退默认配额，显式配置优先'
   const again = await gate.acquire({ featureId: 'chat.reply', chatType: 'private', userId: 'u9' });
   again();
 });
+
+test('feature gate: queued requests reserve daily quota before waiting for concurrency', async () => {
+  const cfg = normalizeConfig(createDefaultConfig());
+  cfg.bot.features['image.generate'].limits = {
+    cooldownSec: 0, userDailyLimit: 2, groupDailyLimit: 0, maxPromptChars: 0, sendDelayMs: 0, concurrency: 1,
+  };
+  const gate = new FeatureGate({ getConfig: () => cfg });
+  const first = await gate.acquire({ featureId: 'image.generate', chatType: 'private', userId: 'quota-user' });
+  const secondPromise = gate.acquire({ featureId: 'image.generate', chatType: 'private', userId: 'quota-user' });
+  await assert.rejects(
+    () => gate.acquire({ featureId: 'image.generate', chatType: 'private', userId: 'quota-user' }),
+    /用户上限/,
+    '第三个并发请求不能绕过前两个已占用的每日配额',
+  );
+  first();
+  const second = await secondPromise;
+  second();
+});
+
+test('feature gate: daily counters roll over and expired per-user cooldown keys are reclaimed', async () => {
+  let now = new Date(2026, 0, 1, 12).getTime();
+  const cfg = normalizeConfig(createDefaultConfig());
+  cfg.bot.features['image.generate'].limits = {
+    cooldownSec: 2, userDailyLimit: 1, groupDailyLimit: 0, maxPromptChars: 0, sendDelayMs: 0, concurrency: 0,
+  };
+  const gate = new FeatureGate({ getConfig: () => cfg, now: () => now });
+
+  const first = await gate.acquire({ featureId: 'image.generate', chatType: 'private', userId: 'day-one-user' });
+  first();
+  assert.equal(gate.daily.size, 1);
+  assert.equal(gate.cooldowns.size, 1);
+
+  now = new Date(2026, 0, 2, 12).getTime();
+  const second = await gate.acquire({ featureId: 'image.generate', chatType: 'private', userId: 'day-two-user' });
+  second();
+  assert.equal(gate.daily.size, 1, 'the previous day’s quota entries should be discarded');
+
+  now += 65_000;
+  const third = await gate.acquire({ featureId: 'image.generate', chatType: 'private', userId: 'day-three-user' });
+  third();
+  assert.equal(gate.cooldowns.size, 1, 'expired cooldown keys should be swept before adding the next one');
+});

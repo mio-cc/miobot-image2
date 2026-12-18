@@ -162,6 +162,241 @@ test('agent-approval R5.4c: multiple pending approvals resume in order and clear
   assert.equal(saved.pendingToolCalls, undefined);
 });
 
+test('agent-approval R5.4c: approved prefix is persisted when a later approval is still pending', async () => {
+  const makeSpec = (name) => normalizeToolSpec({
+    name,
+    title: name,
+    description: name,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    riskLevel: 'low',
+    outputKinds: ['text'],
+    exposure: 'core',
+  });
+  const calls = [
+    { id: 'call-1', name: 'first.action', arguments: {} },
+    { id: 'call-2', name: 'second.action', arguments: {} },
+  ];
+  const registry = new ToolRegistry();
+  registry.register(makeSpec('first.action'));
+  registry.register(makeSpec('second.action'));
+  const executor = new ToolExecutor({ registry });
+  const executed = [];
+  executor.registerHandler('first.action', async () => { executed.push('first'); return { ok: true, content: 'first done' }; });
+  executor.registerHandler('second.action', async () => { executed.push('second'); return { ok: true, content: 'second done' }; });
+
+  const sessions = new InMemoryAgentSessionManager();
+  const now = '2026-10-26T12:00:00.000Z';
+  sessions.save({
+    sessionKey: 'private:partial-approval',
+    turnId: 't1',
+    messages: [
+      { role: 'user', content: '执行两个操作' },
+      { role: 'assistant', content: '', toolCalls: calls },
+    ],
+    pendingToolCalls: calls,
+    pendingApprovals: calls.map((call, index) => ({
+      approvalId: 'partial-approval-' + (index + 1),
+      status: 'pending',
+      toolName: call.name,
+      callId: call.id,
+      payloadHash: hashApprovalPayload(call.arguments),
+      createdAt: now,
+    })),
+    pinnedFacts: {},
+    artifacts: [],
+    configRevision: 'rev',
+    runtimeVersion: 'r5.4c',
+    createdAt: now,
+    updatedAt: now,
+  });
+  const runtime = new AgentRuntime({
+    model: { async chat() { throw new Error('model must not run while approval is pending'); } },
+    sessions,
+    mainModel: 'test-model',
+    featureFlag: { enabled: true, mode: 'enforce' },
+    toolRegistry: registry,
+    toolExecutor: executor,
+    resolveApproval: (record) => record.approvalId === 'partial-approval-1'
+      ? { approvalId: record.approvalId, status: 'approved', payloadHash: record.payloadHash }
+      : { approvalId: record.approvalId, status: 'pending' },
+    clock: () => new Date(now),
+  });
+
+  const result = await runtime.runTurn({
+    sessionKey: 'private:partial-approval',
+    turnId: 't2',
+    userText: '继续',
+    configRevision: 'rev',
+    runtimeVersion: 'r5.4c',
+  });
+  assert.equal(result.status, 'suspended');
+  assert.deepEqual(executed, ['first']);
+  const saved = sessions.load('private:partial-approval');
+  assert.deepEqual(saved.pendingApprovals.map((approval) => approval.approvalId), ['partial-approval-2']);
+  assert.deepEqual(saved.pendingToolCalls.map((call) => call.id), ['call-2']);
+  assert.ok(saved.messages.some((message) => message.role === 'tool' && message.toolCallId === 'call-1'));
+});
+
+test('agent-approval R5.4c: cancellation during approval lookup prevents resumed side effects', async () => {
+  const spec = normalizeToolSpec({
+    name: 'account.mutate',
+    title: 'Account mutation',
+    description: 'Mutate an account',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    riskLevel: 'high',
+    sideEffects: ['mutates_data'],
+    exposure: 'core',
+  });
+  const registry = new ToolRegistry();
+  registry.register(spec);
+  const executor = new ToolExecutor({ registry });
+  let executions = 0;
+  executor.registerHandler('account.mutate', async () => {
+    executions += 1;
+    return { ok: true, content: 'mutated' };
+  });
+  const call = { id: 'mutate-1', name: 'account.mutate', arguments: {} };
+  const sessions = new InMemoryAgentSessionManager({ initialSessions: [{
+    sessionKey: 'private:cancel-approval',
+    turnId: 't1',
+    messages: [
+      { role: 'user', content: '修改账户' },
+      { role: 'assistant', content: '', toolCalls: [call] },
+    ],
+    pendingToolCalls: [call],
+    pendingApprovals: [{
+      approvalId: 'approval-cancel',
+      status: 'pending',
+      toolName: call.name,
+      callId: call.id,
+      payloadHash: hashApprovalPayload(call.arguments),
+      createdAt: '2026-10-26T12:00:00.000Z',
+    }],
+    pinnedFacts: {},
+    artifacts: [],
+    configRevision: 'rev',
+    runtimeVersion: 'r5.4c',
+  }] });
+  let resolveLookup;
+  let lookupStartedResolve;
+  const lookupStarted = new Promise((resolve) => { lookupStartedResolve = resolve; });
+  const lookupResult = new Promise((resolve) => { resolveLookup = resolve; });
+  const runtime = new AgentRuntime({
+    model: { async chat() { throw new Error('cancelled approval must not reach model'); } },
+    sessions,
+    mainModel: 'test-model',
+    featureFlag: { enabled: true, mode: 'enforce' },
+    toolRegistry: registry,
+    toolExecutor: executor,
+    resolveApproval: (record) => {
+      lookupStartedResolve();
+      return lookupResult.then(() => ({
+        approvalId: record.approvalId,
+        status: 'approved',
+        payloadHash: record.payloadHash,
+      }));
+    },
+  });
+  const controller = new AbortController();
+  const turn = runtime.runTurn({
+    sessionKey: 'private:cancel-approval',
+    turnId: 't2',
+    userText: '继续',
+    configRevision: 'rev',
+    runtimeVersion: 'r5.4c',
+    signal: controller.signal,
+  });
+  await lookupStarted;
+  controller.abort();
+  const result = await turn;
+  assert.equal(result.status, 'cancelled');
+
+  resolveLookup();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(executions, 0, 'approval completing after cancellation must not invoke the mutation');
+});
+
+test('agent-approval R5.4c: turn deadline aborts an approved tool during resume', async () => {
+  const spec = normalizeToolSpec({
+    name: 'account.mutate',
+    title: 'Account mutation',
+    description: 'Mutate an account',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    riskLevel: 'high',
+    sideEffects: ['mutates_data'],
+    exposure: 'core',
+  });
+  const registry = new ToolRegistry();
+  registry.register(spec);
+  const executor = new ToolExecutor({ registry });
+  let handlerStarted = false;
+  let handlerAborted = false;
+  executor.registerHandler('account.mutate', async (_call, _toolSpec, context) => {
+    handlerStarted = true;
+    await new Promise((resolve) => {
+      if (context.signal.aborted) {
+        handlerAborted = true;
+        resolve();
+        return;
+      }
+      context.signal.addEventListener('abort', () => {
+        handlerAborted = true;
+        resolve();
+      }, { once: true });
+    });
+    return { ok: true, content: 'stopped' };
+  });
+  const call = { id: 'mutate-timeout', name: 'account.mutate', arguments: {} };
+  const now = '2026-10-26T12:00:00.000Z';
+  const sessions = new InMemoryAgentSessionManager({ initialSessions: [{
+    sessionKey: 'private:timeout-approval',
+    turnId: 't1',
+    messages: [
+      { role: 'user', content: '修改账户' },
+      { role: 'assistant', content: '', toolCalls: [call] },
+    ],
+    pendingToolCalls: [call],
+    pendingApprovals: [{
+      approvalId: 'approval-timeout',
+      status: 'pending',
+      toolName: call.name,
+      callId: call.id,
+      payloadHash: hashApprovalPayload(call.arguments),
+      createdAt: now,
+    }],
+    pinnedFacts: {},
+    artifacts: [],
+    configRevision: 'rev',
+    runtimeVersion: 'r5.4c',
+  }] });
+  const runtime = new AgentRuntime({
+    model: { async chat() { throw new Error('model must not run after timed-out tool'); } },
+    sessions,
+    mainModel: 'test-model',
+    featureFlag: { enabled: true, mode: 'enforce' },
+    toolRegistry: registry,
+    toolExecutor: executor,
+    resolveApproval: (record) => ({
+      approvalId: record.approvalId,
+      status: 'approved',
+      payloadHash: record.payloadHash,
+    }),
+    limits: { turnTimeoutMs: 100 },
+  });
+
+  const result = await runtime.runTurn({
+    sessionKey: 'private:timeout-approval',
+    turnId: 't2',
+    userText: '继续',
+    configRevision: 'rev',
+    runtimeVersion: 'r5.4c',
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'turn_timeout');
+  assert.equal(handlerStarted, true);
+  assert.equal(handlerAborted, true, 'resumed tool handler must receive the turn deadline signal');
+});
+
 test('agent-approval R5.4c: runtime can send an approval-resume outcome without a fake user event', async () => {
   const cfg = createDefaultConfig();
   cfg.bot.replyStrategies.text = 'plain';
@@ -183,4 +418,24 @@ test('agent-approval R5.4c: runtime can send an approval-resume outcome without 
   });
   assert.equal(result.handled, true);
   assert.deepEqual(sent, ['审批已通过，配置已更新。']);
+});
+
+test('agent-approval R5.4c: definite resume delivery failure remains visible to job recovery', async () => {
+  const cfg = createDefaultConfig();
+  cfg.bot.replyStrategies.text = 'plain';
+  const runtime = createBotMessageRuntime({
+    reply: {
+      sendPrivateText: async () => ({ success: false, error: 'napcat_down' }),
+    },
+    getConfig: () => cfg,
+    botName: 'Mio',
+  });
+  const result = await runtime.sendAgentOutcome({
+    chatType: 'private',
+    userId: '1',
+    text: '审批已通过，配置已更新。',
+    reason: 'agent_approval_resumed',
+  });
+  assert.equal(result.handled, false);
+  assert.equal(result.reason, 'approval-resume-send-failed');
 });

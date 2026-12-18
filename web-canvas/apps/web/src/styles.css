@@ -7406,3 +7406,103 @@ body {
     opacity: .78;
   }
 }
+
+/* Canvas generation modes: keep supported request paths discoverable in the dock. */
+.playground-mode-switch {
+  display: grid !important;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  margin: 0 0 10px;
+}
+
+.playground-mode-option {
+  display: grid !important;
+  min-width: 0;
+  min-height: 42px;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  align-items: center;
+  column-gap: 7px;
+  row-gap: 1px;
+  border: 1px solid rgba(226, 232, 240, .96) !important;
+  border-radius: 12px !important;
+  background: rgba(248, 250, 252, .82) !important;
+  color: #64748b !important;
+  padding: 6px 8px !important;
+  text-align: left;
+  transition: border-color 160ms ease, background-color 160ms ease, color 160ms ease, transform 160ms ease;
+}
+
+.playground-mode-option .icon {
+  grid-row: 1 / span 2;
+  width: 1rem;
+  height: 1rem;
+}
+
+.playground-mode-option > span {
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: .76rem;
+  font-weight: 820;
+  line-height: 1.1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playground-mode-option > small {
+  min-width: 0;
+  overflow: hidden;
+  color: #94a3b8;
+  font-size: .61rem;
+  font-weight: 650;
+  line-height: 1.15;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playground-mode-option[data-active="true"] {
+  border-color: rgba(59, 130, 246, .46) !important;
+  background: rgba(239, 246, 255, .96) !important;
+  color: #2563eb !important;
+  box-shadow: 0 5px 16px rgba(59, 130, 246, .10);
+}
+
+.playground-mode-option:not(:disabled):hover {
+  border-color: rgba(96, 165, 250, .66) !important;
+  transform: translateY(-1px);
+}
+
+.playground-mode-option[data-disabled="true"] {
+  cursor: not-allowed !important;
+  opacity: .58;
+}
+
+.playground-interrogate-drop-wrap {
+  position: relative;
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+}
+
+.playground-interrogate-drop-wrap .playground-interrogate-drop {
+  width: 100%;
+}
+
+@media (max-width: 640px) {
+  .playground-mode-switch {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+    margin-bottom: 8px;
+  }
+
+  .playground-mode-option {
+    min-height: 38px;
+    padding: 5px 7px !important;
+  }
+
+  .playground-mode-option > small {
+    display: none;
+  }
+}

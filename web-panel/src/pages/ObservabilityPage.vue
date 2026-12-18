@@ -41,14 +41,18 @@ const queues = ref<QueuesSnapshot | null>(null);
 const queuesStale = ref(true);
 const queuesAgeMs = ref<number | undefined>(undefined);
 const queuesError = ref('');
+let queueRequestSeq = 0;
 async function refreshQueues() {
+    const requestSeq = ++queueRequestSeq;
     try {
         const res = await client.get('/system/queues');
+        if (requestSeq !== queueRequestSeq) return;
         queues.value = res.data?.snapshot || null;
         queuesStale.value = Boolean(res.data?.stale);
         queuesAgeMs.value = typeof res.data?.ageMs === 'number' ? res.data.ageMs : undefined;
         queuesError.value = '';
     } catch (e: any) {
+        if (requestSeq !== queueRequestSeq) return;
         queuesError.value = errorMessage(e);
     }
 }
@@ -91,6 +95,7 @@ const loading = ref(false);
 const logError = ref('');
 const autoRefresh = ref(true);
 const copyStatus = ref('');
+const clearingLogs = ref(false);
 /**
  * 展开状态按日志**身份**记，不能用数组下标。
  * 5 秒自动刷新会在头部插入新日志，下标全体后移——
@@ -101,6 +106,7 @@ function keyOf(entry: LogEntry) {
     return `${entry.timestamp}|${entry.scope}|${entry.level}|${entry.message}`;
 }
 let timer: number | undefined;
+let logRequestSeq = 0;
 
 const basePath = computed(() => (source.value === 'canvas' ? '/canvas/logs' : '/logs'));
 
@@ -112,6 +118,8 @@ function applyLogLimit() {
 }
 
 async function fetchLogs(showLoading = true) {
+  if (clearingLogs.value) return;
+  const requestSeq = ++logRequestSeq;
   if (showLoading) loading.value = true;
   logError.value = '';
   try {
@@ -119,15 +127,19 @@ async function fetchLogs(showLoading = true) {
     if (level.value !== 'all') params.level = level.value;
     if (search.value.trim()) params.contains = search.value.trim();
     const res = await client.get(basePath.value, { params });
+    // 筛选/日志源切换会并发发请求；旧请求晚到时不能把新筛选结果覆盖掉。
+    if (requestSeq !== logRequestSeq) return;
     // 后端按时间正序返回；界面要最新的在最上面。
     entries.value = [...(res.data.items || [])].reverse();
     total.value = res.data.total || 0;
     filteredTotal.value = res.data.total ?? entries.value.length;
     grandTotal.value = res.data.grandTotal ?? res.data.total ?? 0;
   } catch (e: any) {
+    if (requestSeq !== logRequestSeq) return;
     logError.value = errorMessage(e, '日志加载失败');
   } finally {
-    if (showLoading) loading.value = false;
+    // 最新请求无论是筛选触发还是后台刷新，都要结束前一轮的加载态。
+    if (requestSeq === logRequestSeq) loading.value = false;
   }
 }
 
@@ -137,18 +149,33 @@ async function fetchLogs(showLoading = true) {
  */
 
 async function clearLogs() {
+  if (clearingLogs.value) return;
   if (!window.confirm(`确定清空${source.value === 'canvas' ? '画布' : '运行'}日志吗？`)) return;
+  const clearPath = basePath.value;
+  const requestSeq = ++logRequestSeq;
+  clearingLogs.value = true;
   loading.value = true;
+  logError.value = '';
+  let cleared = false;
   try {
-    const res = await client.post(`${basePath.value}/clear`, {});
-    entries.value = [...(res.data.items || [])].reverse();
-    total.value = res.data.total || 0;
-    filteredTotal.value = res.data.total ?? 0;
-    grandTotal.value = res.data.grandTotal ?? res.data.total ?? 0;
+    const res = await client.post(`${clearPath}/clear`, {});
+    if (requestSeq !== logRequestSeq) return;
+    if (clearPath === basePath.value) {
+      entries.value = [...(res.data.items || [])].reverse();
+      total.value = res.data.total || 0;
+      filteredTotal.value = res.data.total ?? 0;
+      grandTotal.value = res.data.grandTotal ?? res.data.total ?? 0;
+    }
+    cleared = true;
   } catch (e: any) {
-    logError.value = errorMessage(e, '清空失败');
+    if (requestSeq === logRequestSeq) logError.value = errorMessage(e, '清空失败');
   } finally {
-    loading.value = false;
+    if (requestSeq === logRequestSeq) {
+      clearingLogs.value = false;
+      loading.value = false;
+      // 清空期间可能切换了日志源/筛选；以当前条件重新取一次，避免旧源响应回写。
+      if (cleared) void fetchLogs(false);
+    }
   }
 }
 
@@ -187,9 +214,12 @@ async function copyText(text: string, label: string) {
       textarea.style.position = 'fixed';
       textarea.style.opacity = '0';
       document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
+      try {
+        textarea.select();
+        if (!document.execCommand('copy')) throw new Error('浏览器拒绝复制');
+      } finally {
+        document.body.removeChild(textarea);
+      }
     }
     copyStatus.value = label;
     window.setTimeout(() => { if (copyStatus.value === label) copyStatus.value = ''; }, 1800);
@@ -237,6 +267,12 @@ const traces = ref<any[]>([]);
 const pendingJobs = ref<any[]>([]);
 const configVersions = ref<any[]>([]);
 const traceReplay = ref<any>(null);
+const traceReplayError = ref('');
+const rollbackBusy = ref<number | null>(null);
+const rollbackError = ref('');
+let traceReplaySeq = 0;
+let observabilitySeq = 0;
+const observabilityError = ref('');
 /** T3.6 span 链：按 requestId 过滤，串看 request→plan→execute→reply 全链。 */
 const traceRequestIdFilter = ref('');
 
@@ -248,31 +284,53 @@ const filteredTraces = computed(() => {
 
 async function loadTraceReplay(trace: any) {
     if (!trace?.requestId) return;
+    const requestSeq = ++traceReplaySeq;
+    const requestId = String(trace.requestId);
+    traceReplayError.value = '';
     try {
-        const res = await client.get('/orchestration/traces/' + encodeURIComponent(trace.requestId));
+        const res = await client.get('/orchestration/traces/' + encodeURIComponent(requestId));
+        if (requestSeq !== traceReplaySeq) return;
         traceReplay.value = res.data || null;
-    } catch { traceReplay.value = { traces: [], timeline: [] }; }
+    } catch (error: any) {
+        if (requestSeq !== traceReplaySeq) return;
+        traceReplay.value = null;
+        traceReplayError.value = errorMessage(error, 'Trace 回放加载失败');
+    }
 }
 
 async function rollbackConfigVersion(version: number) {
+    if (rollbackBusy.value !== null) return;
+    if (!window.confirm('回滚到配置版本 v' + version + '？当前配置会被该版本替换。')) return;
+    rollbackBusy.value = version;
+    rollbackError.value = '';
     try {
         await client.post('/config/rollback', { version });
         await configStore.fetchConfig();
         await loadObservability();
-    } catch { /* 回滚失败由后端审计日志记录，保留当前配置 */ }
+    } catch (error: any) {
+        rollbackError.value = errorMessage(error, '回滚失败，当前配置未改变');
+    } finally {
+        rollbackBusy.value = null;
+    }
 }
 
 async function loadObservability() {
+    const requestSeq = ++observabilitySeq;
+    observabilityError.value = '';
     try {
         const [traceRes, jobRes, versionRes] = await Promise.all([
             client.get('/orchestration/traces'),
             client.get('/orchestration/jobs'),
             client.get('/config/versions'),
         ]);
+        if (requestSeq !== observabilitySeq) return;
         traces.value = traceRes.data?.traces || [];
         pendingJobs.value = jobRes.data?.jobs || [];
         configVersions.value = versionRes.data?.versions || [];
-    } catch { traces.value = []; pendingJobs.value = []; configVersions.value = []; }
+    } catch (error: any) {
+        if (requestSeq !== observabilitySeq) return;
+        observabilityError.value = errorMessage(error, '观测数据加载失败');
+    }
 }
 
 watch([source, level], () => fetchLogs());
@@ -292,6 +350,7 @@ onBeforeUnmount(stopTimer);
       <p class="text-[color:var(--ink-3)] text-xs">
         日志（主进程与画布双源）、编排 trace 回放、配置版本回滚、待补全任务与每日日报。
       </p>
+      <p v-if="observabilityError" class="status-crit text-xs mt-2" role="alert">{{ observabilityError }}</p>
     </header>
 
     <SectionCard title="队列与并发" hint="bot 每 5s 写一次快照；这里只看不调度" class="mb-4">
@@ -344,7 +403,7 @@ onBeforeUnmount(stopTimer);
         <button class="btn-outline text-xs" :disabled="!entries.length"
           :title="`下载屏幕上显示的 ${entries.length} 条为 .log（与界面所见同口径，文件名带条数）`"
           @click="downloadLogs">下载 .log · {{ entries.length }} 条</button>
-        <button class="btn-danger text-xs" :disabled="loading" @click="clearLogs">清空</button>
+        <button class="btn-danger text-xs" :disabled="loading || clearingLogs" @click="clearLogs">{{ clearingLogs ? '清空中…' : '清空' }}</button>
       </div>
 
       <p v-if="logError" class="status-crit text-xs mb-2">{{ logError }}</p>
@@ -442,6 +501,7 @@ onBeforeUnmount(stopTimer);
           </tbody>
         </table>
       </div>
+      <p v-if="traceReplayError" class="status-crit text-xs mt-2" role="alert">{{ traceReplayError }}</p>
       <div v-if="traceReplay" class="mt-3 border-t border-[color:var(--hairline-2)] pt-3 max-h-[320px] overflow-auto">
         <p class="text-xs mb-2">Trace 回放：<span class="mono">{{ traceReplay.requestId }}</span>（只读，不重新执行）</p>
         <div v-for="(item, index) in traceReplay.timeline || []" :key="index" class="text-xs py-1 border-b border-[color:var(--hairline-2)]/40">
@@ -452,6 +512,7 @@ onBeforeUnmount(stopTimer);
     </SectionCard>
 
     <SectionCard title="配置版本与回滚" hint="每次保存记录变更路径与版本快照；回滚会重新校验、热重载并写入审计" class="mb-4">
+      <p v-if="rollbackError" class="status-crit text-xs mb-2">{{ rollbackError }}</p>
       <div class="overflow-x-auto max-h-[280px]">
         <table class="data-tbl text-xs">
           <thead>
@@ -464,7 +525,7 @@ onBeforeUnmount(stopTimer);
               <td class="max-w-[520px] truncate" :title="(item.changedPaths || []).join(', ')">{{ (item.changedPaths || []).join(', ') || '初始配置' }}</td>
               <td>
                 <span v-if="item.current" class="text-[color:var(--ink-3)]">当前</span>
-                <button v-else class="btn-outline !px-2 !py-1" type="button" @click="rollbackConfigVersion(item.version)">回滚</button>
+                <button v-else class="btn-outline !px-2 !py-1" type="button" :disabled="rollbackBusy !== null" @click="rollbackConfigVersion(item.version)">{{ rollbackBusy === item.version ? '回滚中…' : '回滚' }}</button>
               </td>
             </tr>
             <tr v-if="!configVersions.length"><td colspan="4" class="text-center py-4 text-[color:var(--ink-3)]">暂无版本记录</td></tr>

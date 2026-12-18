@@ -10,6 +10,7 @@
  *   MIOBOT_CONFIG_PATH                 配置文件(默认 .runtime/config.json)
  *   MIOBOT_CANVAS_STATE_PATH           画布状态(默认 .runtime/canvas-state.json)
  *   MIOBOT_CANVAS_ASSET_DIR            画布资产目录(默认 .runtime/canvas-assets)
+ *   MIOBOT_CANVAS_STATIC_DIR           画布前端静态目录(可选覆盖)
  *   MIOBOT_SYSTEM_LOG_PATH             系统日志(默认 .runtime/logs/system.ndjson)
  *   MIOBOT_CANVAS_LOG_PATH             画布日志(默认 .runtime/logs/canvas.ndjson)
  *   MIOBOT_RUNTIME_DIR                 运行时根(覆盖以上默认)
@@ -26,7 +27,7 @@ import { createCanvasApp } from '../dist/apps/canvas/src/main.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
 const adminRoot = path.join(projectRoot, 'apps', 'panel', 'static', 'admin');
-const canvasRoot = path.join(projectRoot, 'apps', 'panel', 'static', 'canvas');
+const canvasRoot = resolveCanvasRoot(projectRoot, process.env.MIOBOT_CANVAS_STATIC_DIR);
 const runtimeDir = process.env.MIOBOT_RUNTIME_DIR ? path.resolve(process.env.MIOBOT_RUNTIME_DIR) : path.join(projectRoot, '.runtime');
 const configPath = process.env.MIOBOT_CONFIG_PATH ? path.resolve(process.env.MIOBOT_CONFIG_PATH) : path.join(runtimeDir, 'config.json');
 const canvasStatePath = process.env.MIOBOT_CANVAS_STATE_PATH ? path.resolve(process.env.MIOBOT_CANVAS_STATE_PATH) : path.join(runtimeDir, 'canvas-state.json');
@@ -37,7 +38,33 @@ const canvasLogPath = process.env.MIOBOT_CANVAS_LOG_PATH ? path.resolve(process.
 // 指标文件：bot 进程写、这里读，两边必须指到同一个。
 const metricsFilePath = process.env.MIOBOT_METRICS_PATH ? path.resolve(process.env.MIOBOT_METRICS_PATH) : path.join(runtimeDir, 'metrics.json');
 const port = Number(process.env.MIOBOT_PORT || process.env.MIOBOT_VERIFY_PORT || process.env.PORT || 3018);
-const host = process.env.MIOBOT_HOST || process.env.HOST || 'localhost';
+const host = String(process.env.MIOBOT_HOST || process.env.HOST || 'localhost').trim();
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('MIOBOT_PORT must be an integer between 1 and 65535');
+if (!host || host.length > 253 || /[\r\n\0]/.test(host)) throw new Error('MIOBOT_HOST is invalid');
+
+/**
+ * 保持部署脚本使用的集成目录优先；本地隔离构建则直接从 web workspace 的 dist 服务。
+ * 显式配置目录优先级最高，但仅当其中有可用 index.html 时才采用，避免无效配置
+ * 把可用的集成产物或 workspace 构建产物遮住。
+ */
+function resolveCanvasRoot(root, configuredRoot) {
+  const integratedRoot = path.join(root, 'apps', 'panel', 'static', 'canvas');
+  const workspaceDistRoot = path.join(root, 'web-canvas', 'apps', 'web', 'dist');
+  const candidates = [
+    configuredRoot ? path.resolve(configuredRoot) : undefined,
+    integratedRoot,
+    workspaceDistRoot,
+  ].filter(Boolean);
+  const available = candidates.find((candidate) => {
+    try {
+      return fssync.statSync(candidate).isDirectory()
+        && fssync.statSync(path.join(candidate, 'index.html')).isFile();
+    } catch {
+      return false;
+    }
+  });
+  return available || (configuredRoot ? path.resolve(configuredRoot) : integratedRoot);
+}
 
 // —— 两阶段装配(打破 admin↔canvas 循环依赖) ——
 // admin 的 canvasCards 闭包在【请求时】才读 canvas store(此时 canvas 已装配)，
@@ -114,37 +141,47 @@ canvasStoreRef = canvasService.getStore();
 // —— HTTP 层(对齐单体 send/sendJson/serveFile/mime，但路由走 service.handle) ——
 
 const server = http.createServer(async (req, res) => {
+  for (const [name, value] of Object.entries({ ...securityHeaders(), ...corsHeadersFor(req) })) res.setHeader(name, value);
   if (req.method === 'OPTIONS') {
     // 预检只对白名单来源放行；不在白名单时不回 CORS 头，浏览器自己会拦下后续请求。
-    res.writeHead(204, corsHeadersFor(req));
+    res.writeHead(204, { ...securityHeaders(), ...corsHeadersFor(req) });
     return res.end();
   }
   let url;
   try {
-    url = new URL(req.url || '/', `http://${req.headers.host || `${host}:${port}`}`);
+    url = new URL(req.url || '/', 'http://localhost');
   } catch {
     return sendJson(res, 400, { error: 'Bad Request' });
   }
   const pathname = url.pathname;
   try {
-    if (pathname === '/favicon.ico') return serveFile(res, canvasRoot, '/canvas/favicon.ico', '/canvas/', false);
+    if (pathname === '/favicon.ico') return await serveFile(res, canvasRoot, '/canvas/favicon.ico', '/canvas/', false);
     if (pathname === '/') return send(res, 302, '', { location: '/canvas/' });
     if (pathname === '/admin') return send(res, 302, '', { location: '/admin/' });
-    if (pathname.startsWith('/admin/')) return serveFile(res, adminRoot, pathname, '/admin/', false);
+    if (pathname.startsWith('/admin/')) return await serveFile(res, adminRoot, pathname, '/admin/', false);
     if (pathname === '/canvas') return send(res, 302, '', { location: '/canvas/' });
-    if (pathname.startsWith('/canvas/')) return serveFile(res, canvasRoot, pathname, '/canvas/', true);
-    if (pathname.startsWith('/api/')) return handleAdmin(req, res, url);
-    if (pathname.startsWith('/canvas-api/')) return handleCanvas(req, res, url);
+    if (pathname.startsWith('/canvas/')) return await serveFile(res, canvasRoot, pathname, '/canvas/', true);
+    if (pathname.startsWith('/api/')) return await handleAdmin(req, res, url);
+    if (pathname.startsWith('/canvas-api/')) return await handleCanvas(req, res, url);
     return sendJson(res, 404, { error: 'Not Found' });
-  } catch (error) {
-    console.error('[web-v2] request failed', error);
-    return sendJson(res, 500, { error: error?.message || String(error) });
+  } catch {
+    console.error('[web-v2] request failed');
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) return res.destroy();
+    return sendJson(res, 500, { error: 'Internal Server Error' });
   }
 });
 
 async function handleAdmin(req, res, url) {
   const parsed = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method || '') ? await readBody(req) : { value: undefined };
   if (bodyErrorResponse(res, parsed)) return;
+  if (req.method === 'POST' && url.pathname === '/api/logout') {
+    res.setHeader(
+      'Set-Cookie',
+      PANEL_SESSION_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    );
+    return sendJson(res, 200, { success: true });
+  }
   const body = parsed.value;
   const result = await adminService.handle({
     method: req.method || 'GET',
@@ -237,10 +274,17 @@ function corsHeadersFor(req) {
 }
 
 function send(res, status, body, headers = {}) {
-  res.writeHead(status, { ...headers });
+  res.writeHead(status, { ...securityHeaders(), ...headers });
   res.end(body);
 }
 function sendJson(res, status, body) { send(res, status, JSON.stringify(body, null, 2), { 'content-type': 'application/json; charset=utf-8' }); }
+function securityHeaders() {
+  return {
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'SAMEORIGIN',
+  };
+}
 
 function mime(file) {
   const ext = path.extname(file).toLowerCase();
@@ -248,16 +292,32 @@ function mime(file) {
 }
 
 async function serveFile(res, root, requestPath, prefix, rewriteHtml = false) {
-  let rel = decodeURIComponent(requestPath.slice(prefix.length)).replace(/^\/+/, '');
+  let rel;
+  try {
+    rel = decodeURIComponent(requestPath.slice(prefix.length)).replace(/^\/+/, '');
+  } catch {
+    return sendJson(res, 400, { error: 'Bad Request' });
+  }
   if (!rel || rel.endsWith('/')) rel = path.join(rel, 'index.html');
-  const file = path.resolve(root, rel);
-  if (!file.startsWith(path.resolve(root))) return sendJson(res, 403, { error: 'Forbidden' });
+  const resolvedRoot = path.resolve(root);
+  const file = path.resolve(resolvedRoot, rel);
+  const relative = path.relative(resolvedRoot, file);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    return sendJson(res, 403, { error: 'Forbidden' });
+  }
+  if (rel.includes(String.fromCharCode(0))) return sendJson(res, 400, { error: 'Bad Request' });
   // 静态缓存策略：带内容指纹的产物 immutable；入口/无指纹文件 no-cache（发布不锁死）。
   const base = path.basename(file);
   const cacheControl = base !== 'index.html' && /[-_][A-Za-z0-9_-]{8,}\.[a-z0-9]+$/i.test(base)
     ? 'public, max-age=31536000, immutable'
     : 'no-cache';
   try {
+    const realRoot = await fs.realpath(resolvedRoot);
+    const realFile = await fs.realpath(file);
+    const realRelative = path.relative(realRoot, realFile);
+    if (realRelative === '..' || realRelative.startsWith('..' + path.sep) || path.isAbsolute(realRelative)) {
+      return sendJson(res, 403, { error: 'Forbidden' });
+    }
     const data = await fs.readFile(file);
     if (rewriteHtml && path.basename(file) === 'index.html') {
       const html = data.toString('utf8')
@@ -287,6 +347,11 @@ async function serveFile(res, root, requestPath, prefix, rewriteHtml = false) {
 // 画布改图会把参考图以 base64 塞进请求体，正常也有十几 MB，所以上限不能定太小；
 // 但必须有上限，否则一个不断发数据的连接就能把内存吃光。
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_BUFFERED_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_BODY_READERS = 8;
+const BODY_READ_TIMEOUT_MS = 20_000;
+let activeBodyReaders = 0;
+let bufferedBodyBytes = 0;
 
 /**
  * 读请求体。返回 { value } 或 { error }。
@@ -299,41 +364,103 @@ const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
  */
 function readBody(req) {
   return new Promise((resolve) => {
+    const contentLength = req.headers['content-length'];
+    const declaredLength = contentLength === undefined ? 0 : Number(contentLength);
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const isJson = /^application\/(?:json|[a-z0-9!#$&^_.+-]+\+json)$/.test(contentType);
+    const hasBody = declaredLength > 0 || Boolean(req.headers['transfer-encoding']);
+    const rejectEarly = (error) => {
+      req.once('error', () => {});
+      req.resume();
+      resolve({ error });
+    };
+    if (!Number.isSafeInteger(declaredLength) || declaredLength < 0) return rejectEarly('invalid_length');
+    if (declaredLength > MAX_REQUEST_BODY_BYTES) return rejectEarly('too_large');
+    if (hasBody && (!isJson || !['', 'identity'].includes(String(req.headers['content-encoding'] || '').toLowerCase()))) return rejectEarly('unsupported_content_type');
+    if (activeBodyReaders >= MAX_BODY_READERS) return rejectEarly('busy');
+    activeBodyReaders += 1;
     const chunks = [];
     let size = 0;
     let done = false;
-    const finish = (result) => { if (!done) { done = true; resolve(result); } };
-
-    req.on('data', (c) => {
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      activeBodyReaders -= 1;
+      bufferedBodyBytes -= size;
+      chunks.length = 0;
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+      if (result.error) { req.once('error', () => {}); req.resume(); }
+      resolve(result);
+    };
+    const onData = (c) => {
+      if (done) return;
+      if (!isJson) return finish({ error: 'unsupported_content_type' });
+      if (size + c.length > MAX_REQUEST_BODY_BYTES) return finish({ error: 'too_large' });
+      if (bufferedBodyBytes + c.length > MAX_BUFFERED_BODY_BYTES) return finish({ error: 'busy' });
       size += c.length;
-      if (size > MAX_REQUEST_BODY_BYTES) {
-        finish({ error: 'too_large' });
-        req.destroy();
-        return;
-      }
+      bufferedBodyBytes += c.length;
       chunks.push(c);
-    });
-    req.on('end', () => {
+    };
+    const onEnd = () => {
       if (!chunks.length) return finish({ value: undefined });
       try {
-        finish({ value: JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null') });
+        const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return finish({ error: 'invalid_object' });
+        finish({ value });
       } catch {
         finish({ error: 'invalid_json' });
       }
-    });
-    req.on('error', () => finish({ error: 'stream_error' }));
+    };
+    const onError = () => finish({ error: 'stream_error' });
+    const onAborted = () => finish({ error: 'stream_error' });
+    const onClose = () => { if (!req.complete) finish({ error: 'stream_error' }); };
+    const timer = setTimeout(() => finish({ error: 'timeout' }), BODY_READ_TIMEOUT_MS);
+    timer.unref();
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onError);
+    req.once('aborted', onAborted);
+    req.once('close', onClose);
+    if (req.destroyed || req.aborted) finish({ error: 'stream_error' });
   });
 }
 
 /** 把 readBody 的结果转成响应；没问题时返回 undefined。 */
 function bodyErrorResponse(res, parsed) {
   if (!parsed || !parsed.error) return false;
+  if (res.destroyed || res.writableEnded) return true;
+  res.setHeader('Connection', 'close');
+  res.shouldKeepAlive = false;
+  if (parsed.error === 'unsupported_content_type') {
+    sendJson(res, 415, { success: false, error: '请求体必须是未压缩的 JSON。' });
+    return true;
+  }
+  if (parsed.error === 'timeout') {
+    sendJson(res, 408, { success: false, error: '读取请求体超时。' });
+    return true;
+  }
+  if (parsed.error === 'busy') {
+    res.setHeader('Retry-After', '1');
+    sendJson(res, 503, { success: false, error: '请求过多，请稍后重试。' });
+    return true;
+  }
   if (parsed.error === 'too_large') {
+    res.setHeader('Connection', 'close');
+    res.shouldKeepAlive = false;
     sendJson(res, 413, { success: false, error: `请求体超过上限 ${MAX_REQUEST_BODY_BYTES / 1024 / 1024}MB。` });
     return true;
   }
   if (parsed.error === 'invalid_json') {
     sendJson(res, 400, { success: false, error: '请求体不是合法 JSON。' });
+    return true;
+  }
+  if (parsed.error === 'invalid_object') {
+    sendJson(res, 400, { success: false, error: 'JSON 请求体必须是对象。' });
     return true;
   }
   sendJson(res, 400, { success: false, error: '读取请求体失败。' });
@@ -361,13 +488,25 @@ function publicCanvasAsset(asset) {
   return out;
 }
 
+server.requestTimeout = 30_000;
+server.headersTimeout = 15_000;
+server.keepAliveTimeout = 5_000;
+server.maxRequestsPerSocket = 1000;
 server.listen(port, host, () => {
   console.log(`Miobot v2 launcher listening on http://${host}:${port}/ (admin+canvas via service packages)`);
-  console.log(`  config: ${configPath}`);
-  console.log(`  canvas state: ${canvasStatePath}`);
-  console.log(`  canvas assets: ${canvasAssetDir}`);
 });
 
-function shutdown() { server.close(() => process.exit(0)); }
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const forceClose = setTimeout(() => {
+    server.closeAllConnections?.();
+    process.exit(1);
+  }, 5_000);
+  forceClose.unref();
+  server.close(() => { clearTimeout(forceClose); process.exit(0); });
+  server.closeIdleConnections?.();
+}
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

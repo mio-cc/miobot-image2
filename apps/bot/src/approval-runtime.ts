@@ -59,6 +59,8 @@ export interface ApprovalOutcome {
 
 export class ApprovalRuntime {
   private readonly broker: ApprovalBroker;
+  private readonly recentFeedback = new Map<string, number>();
+  private readonly feedbackDedupeWindowMs = 15000;
   private readonly waiters = new Map<string, {
     resolve: (outcome: ApprovalOutcome) => void;
     timer: ReturnType<typeof setTimeout>;
@@ -276,6 +278,58 @@ export class ApprovalRuntime {
     try { this.options.persist?.(this.broker.snapshot()); } catch { /* persistence must never block approval */ }
   }
 
+  /**
+   * 审批回复被消费后仍要给真正相关的人一个结果，但错误反馈不能把审批内容
+   * 透露给当前发消息的人。已知审批优先通知原请求者；只有在没有安全的原
+   * 请求者时，才把不含审批详情的通用反馈发回当前管理员会话。
+   */
+  private async sendReplyFeedback(
+    input: { text: string; userId: string | number; groupId?: string | number; chatType: 'group' | 'private' },
+    approval: ApprovalRequest | undefined,
+    reason: string,
+    text: string,
+    allowCurrentSessionFallback = false,
+  ): Promise<void> {
+    const requesterQq = String(approval?.requesterQq ?? '').trim();
+    let channel: 'private' | 'group' | undefined;
+    let target = '';
+    if (requesterQq) {
+      channel = 'private';
+      target = requesterQq;
+    } else if (allowCurrentSessionFallback) {
+      const userId = String(input.userId ?? '').trim();
+      const groupId = String(input.groupId ?? '').trim();
+      if (input.chatType === 'private' && userId) {
+        channel = 'private';
+        target = userId;
+      } else if (input.chatType === 'group' && groupId && this.options.sendGroup) {
+        channel = 'group';
+        target = groupId;
+      }
+    }
+    if (!channel || !target) return;
+
+    const now = Date.now();
+    for (const [key, at] of this.recentFeedback) {
+      if (now - at > this.feedbackDedupeWindowMs) this.recentFeedback.delete(key);
+    }
+    const approvalKey = String(approval?.approvalId || 'current-session');
+    const key = `${approvalKey}|${reason}|${channel}|${target}`;
+    if (this.recentFeedback.has(key)) return;
+    this.recentFeedback.set(key, now);
+
+    try {
+      const result = channel === 'group'
+        ? await this.options.sendGroup!(target, text)
+        : await this.options.sendPrivate(target, text);
+      // Napcat 的 uncertain 结果可能已经送达，不能因为回执不确定而重发。
+      if (!result.success && !result.uncertain) this.recentFeedback.delete(key);
+    } catch {
+      // 反馈不能改变审批已被消费的结果；明确抛错时允许后续消息重试。
+      this.recentFeedback.delete(key);
+    }
+  }
+
   private notifyDecision(approval: ApprovalRequest): void {
     if (approval.status === 'pending') return;
     this.clearProposalResend(approval.approvalId);
@@ -345,24 +399,64 @@ export class ApprovalRuntime {
     const owners = this.options.ownerQqIds?.() || [];
     const allowedApprovers = current?.quorum === 'owner' ? owners.map(String) : this.options.adminQqIds().map(String);
     if (!allowedApprovers.includes(adminQq)) {
+      if (current) {
+        await this.sendReplyFeedback(input, current, 'not_an_approval_admin', '该审批回复未处理：当前账号无权审批。');
+      }
       return { handled: true, reason: 'not_an_approval_admin' };
     }
     if (input.chatType === 'group') {
-      if (!this.options.allowGroupReply()) return { handled: true, reason: 'group_approval_disabled' };
+      if (!this.options.allowGroupReply()) {
+        await this.sendReplyFeedback(input, current, 'group_approval_disabled', '该审批回复未处理：群聊审批已关闭，请改用私聊。', true);
+        return { handled: true, reason: 'group_approval_disabled' };
+      }
       const allowed = this.options.allowedGroupIds?.() || [];
       if (allowed.length && !allowed.map(String).includes(String(input.groupId))) {
+        await this.sendReplyFeedback(input, current, 'approval_group_not_allowed', '该审批回复未处理：当前群不在审批白名单内。', true);
         return { handled: true, reason: 'approval_group_not_allowed' };
       }
     }
-    if (!current) return { handled: true, reason: 'approval_not_found' };
-    if (current.requesterQq === adminQq) return { handled: true, reason: 'requester_cannot_approve' };
+    if (!current) {
+      await this.sendReplyFeedback(input, undefined, 'approval_not_found', '未找到对应的审批记录，可能已过期，请重新发起。', true);
+      return { handled: true, reason: 'approval_not_found' };
+    }
+    if (current.requesterQq === adminQq) {
+      return { handled: true, reason: 'requester_cannot_approve' };
+    }
+    if (current.status !== 'pending') {
+      const expired = current.status === 'expired';
+      const feedbackReason = expired ? 'approval_expired' : `approval_${current.status}`;
+      await this.sendReplyFeedback(
+        input,
+        current,
+        feedbackReason,
+        expired ? '审批已过期，原操作未执行。' : '审批已结束，不能重复处理。',
+      );
+      return { handled: true, approval: current, reason: expired ? 'approval_expired' : 'approval_already_decided' };
+    }
     const decision: ApprovalDecision = {
       adminQq,
       decision: parsed.decision,
       at: new Date().toISOString(),
       reason: input.chatType === 'group' ? 'group_admin_approval' : 'private_admin_approval',
     };
-    const next = this.broker.decide(current.approvalId, decision);
+    let next: ApprovalRequest;
+    try {
+      next = this.broker.decide(current.approvalId, decision);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error || '');
+      if (reason === 'approval_not_found') {
+        await this.sendReplyFeedback(input, current, 'approval_not_found', '审批记录已失效，原操作未执行。');
+        return { handled: true, reason: 'approval_not_found' };
+      }
+      if (reason === 'approval_admin_not_allowed') {
+        await this.sendReplyFeedback(input, current, 'not_an_approval_admin', '该审批回复未处理：当前账号无权审批。');
+        return { handled: true, reason: 'not_an_approval_admin' };
+      }
+      if (reason === 'approval_requester_cannot_decide') {
+        return { handled: true, reason: 'requester_cannot_approve' };
+      }
+      throw error;
+    }
     this.persist();
     const waiter = this.waiters.get(next.approvalId);
     const hadWaiter = Boolean(waiter);
@@ -374,6 +468,18 @@ export class ApprovalRuntime {
     }
     if (next.status !== 'pending' && !hadWaiter) this.notifyDecision(next);
     this.audit('approval.decided', next);
+    if (next.status === 'expired') {
+      await this.sendReplyFeedback(input, next, 'approval_expired', '审批已过期，原操作未执行。');
+      return { handled: true, approval: next, reason: 'approval_expired' };
+    }
+    if (next.status === 'rejected' || next.status === 'cancelled') {
+      await this.sendReplyFeedback(
+        input,
+        next,
+        `approval_${next.status}`,
+        next.status === 'cancelled' ? '审批已取消，原操作未执行。' : '审批已拒绝，原操作未执行。',
+      );
+    }
     const confirmation = next.status === 'approved'
       ? `已批准 ${next.code}`
       : next.status === 'rejected'

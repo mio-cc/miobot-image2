@@ -68,6 +68,9 @@ export class MemoryObserver {
   private retryTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pendingCount = { value: 0 };
   private readonly stats: MemoryObserverStats = { observed: 0, queued: 0, dropped: 0, flushed: 0, failed: 0, deduped: 0, pendingCount: 0, batchFlushes: 0 };
+  /** pending 文件读改写与失败追加必须串行，否则 retryPending 可能覆盖刚追加的失败记录。 */
+  private pendingFileTail: Promise<void> = Promise.resolve();
+  private static readonly MAX_BURST_KEYS = 2000;
 
   constructor(private readonly options: MemoryObserverOptions) {}
 
@@ -136,6 +139,13 @@ export class MemoryObserver {
         while (list.length && this.now() - list[0].at > retainMs) list.shift();
         if (list.length > 50) list.splice(0, list.length - 50);
         this.burstBuffer.set(burstKey, list);
+        // 未触发的群聊也会进入爆发缓存；只在 collectBurst 清理单个 key
+        // 会让长期活跃的群数量无限增长。淘汰最早的 key 保持有界。
+        while (this.burstBuffer.size > MemoryObserver.MAX_BURST_KEYS) {
+          const oldest = this.burstBuffer.keys().next().value;
+          if (oldest === undefined) break;
+          this.burstBuffer.delete(oldest);
+        }
       }
       const maxQueue = Math.max(16, this.options.maxQueue ?? 2000);
       if (this.queue.length >= maxQueue) {
@@ -215,7 +225,6 @@ export class MemoryObserver {
         await this.appendPending(failed);
       }
       this.stats.lastFlushAt = new Date(this.now()).toISOString();
-      this.stats.batchFlushes += 1;
     } catch (error) {
       this.stats.failed += batch.length;
       this.stats.lastError = String((error as Error)?.message || error);
@@ -226,15 +235,18 @@ export class MemoryObserver {
 
   private async appendPending(items: QueueItem[]): Promise<void> {
     if (!items.length) return;
-    await fs.mkdir(this.rootPath(), { recursive: true });
-    const lines = items.map((item) => JSON.stringify({ ...item.input, pendingAt: new Date(this.now()).toISOString() }));
-    await fs.appendFile(this.pendingPath(), lines.join('\n') + '\n', 'utf8');
-    this.pendingCount.value += items.length;
-    this.stats.pendingCount = this.pendingCount.value;
+    await this.withPendingFileLock(async () => {
+      await fs.mkdir(this.rootPath(), { recursive: true });
+      const lines = items.map((item) => JSON.stringify({ ...item.input, pendingAt: new Date(this.now()).toISOString() }));
+      await fs.appendFile(this.pendingPath(), lines.join('\n') + '\n', 'utf8');
+      this.pendingCount.value += items.length;
+      this.stats.pendingCount = this.pendingCount.value;
+    });
   }
 
   /** 启动/低峰重试 pending.jsonl：成功即从文件移除，失败保留原行。 */
   async retryPending(): Promise<{ retried: number; remaining: number }> {
+    return this.withPendingFileLock(async () => {
     let raw = '';
     try { raw = await fs.readFile(this.pendingPath(), 'utf8'); } catch { return { retried: 0, remaining: 0 }; }
     const lines = raw.split('\n').map((line) => line.trim()).filter(Boolean);
@@ -272,6 +284,13 @@ export class MemoryObserver {
       this.options.logger?.info('memory pending retry finished', { retried: items.length - remaining.length, remaining: remaining.length });
     }
     return { retried: items.length - remaining.length, remaining: remaining.length };
+    });
+  }
+
+  private withPendingFileLock<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.pendingFileTail.then(operation, operation);
+    this.pendingFileTail = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   startRetryLoop(intervalMs = 10 * 60 * 1000): void {

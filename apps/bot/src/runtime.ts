@@ -34,6 +34,7 @@ import { createImageProgress, type ImageProgressKind, type ImageProgressHandle }
 import { buildHelpText } from './help-text.js';
 import { stripInlineImagePayloads } from '../../../packages/agent-runtime/src/index.js';
 import { sunoShareUrl } from './suno-downloader.js';
+import { acquireSessionOperation, runInSessionOperationContext, withSessionOperation } from './session-operation-queue.js';
 
 /** Suno clip id（标准 UUID）；只对带该 id 的音频产物尝试下载 mp3。 */
 const SUNO_CLIP_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -150,6 +151,10 @@ export interface BotRuntimeOptions {
     userId: number | string;
     turns: Array<{ role: 'system' | 'user' | 'assistant'; content: unknown }>;
   }) => void | Promise<void>;
+  /** 删除 Agent 自己的持久会话；普通 app.sessions 仅代表旧引擎上下文。 */
+  clearAgentSession?: (sessionId: string) => void | Promise<void>;
+  /** 清理前等待 Shadow Agent 回合落库，保证会话摘要包含最后一轮。 */
+  waitAgentSession?: (sessionId: string) => void | Promise<void>;
   /** 文本回复转语音:返回 record 文件引用则发语音,返回空则发文本。 */
   /** 文件元数据索引；不传则不记录文件消息。 */
   fileIndex?: PendingFileIndex;
@@ -756,7 +761,7 @@ export async function handleFileGenerateCommand(
   if (!options.generatedFileDir || !options.uploadFile) return { message: '文件生成功能尚未启用：缺少生成目录或上传器。' };
   const type = preferredType || requestedFileType(request);
   const prompt = filePrompt(request, type);
-  const generated = await options.app.engine.handleExplicit('chat', { text: prompt, chatType, sessionId, featureId: 'file.generate', featureContext: { chatType, groupId: event.group_id, userId, promptChars: request.length } }, { prompt });
+  const generated = await options.app.engine.handleExplicit('chat', { text: prompt, chatType, groupId: event.group_id, sessionId, featureId: 'file.generate', featureContext: { chatType, groupId: event.group_id, userId, promptChars: request.length } }, { prompt });
   const modelText = String(generated.text || '').trim();
   if (!modelText) return { message: '模型没有返回可生成文件的内容。' };
   let spec: GeneratedFileSpec;
@@ -875,6 +880,7 @@ export async function handleFileReadCommand(
   const result = await options.app.engine.handleExplicit('chat', {
     text: prompt,
     chatType,
+    groupId: event.group_id,
     sessionId,
     featureId: 'file.read',
     featureContext: { chatType, groupId: event.group_id, userId, promptChars: question.length },
@@ -894,6 +900,12 @@ function ownerGatewayCommand(command: OwnerCommand): { command: string; args: st
     case 'recall': return { command: 'ownerRecall', args: String(command.count) };
     default: return null;
   }
+}
+
+function ownerConfirmKey(chatType: 'group' | 'private', groupId: string | number | undefined, userId: string | number | undefined): string {
+  return chatType === 'group'
+    ? `group:${String(groupId ?? '')}:user:${String(userId ?? '')}`
+    : `private:user:${String(userId ?? '')}`;
 }
 export function createBotMessageRuntime(options: BotRuntimeOptions) {
   const log = options.logger;
@@ -927,6 +939,10 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
   // chat 文本结果发送前若已有更新消息，则丢弃这份迟到回复（图/视频等昂贵产物不丢）。
   let messageSeq = 0;
   const latestSessionSeq = new Map<string, number>();
+  // 清理代际水位：/clear 开始后，已经进入队列但尚未调用 Agent 的旧回合
+  // 必须丢弃，避免清理完成后又把旧快照写回会话。新消息的 seq 更大，仍可继续处理。
+  const sessionClearSeq = new Map<string, number>();
+  const sessionClearWaiters = new Map<string, Set<() => void>>();
   /** T2.4：会话序列表封顶（5000），超限淘汰最早插入的键，防随会话数无限增长。 */
   const recordSessionSeq = (sessionId: string, seq: number): void => {
     latestSessionSeq.set(sessionId, seq);
@@ -935,12 +951,75 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       if (oldest !== undefined) latestSessionSeq.delete(oldest);
     }
   };
+  const markSessionClear = (sessionId: string, seq: number): void => {
+    const previous = sessionClearSeq.get(sessionId);
+    if (previous === undefined || seq > previous) sessionClearSeq.set(sessionId, seq);
+    const waiters = sessionClearWaiters.get(sessionId);
+    if (waiters) {
+      sessionClearWaiters.delete(sessionId);
+      for (const notify of waiters) notify();
+    }
+    if (sessionClearSeq.size > 5000) {
+      const oldest = sessionClearSeq.keys().next().value;
+      if (oldest !== undefined) sessionClearSeq.delete(oldest);
+    }
+  };
+  const unmarkSessionClear = (sessionId: string, seq: number): void => {
+    if (sessionClearSeq.get(sessionId) === seq) sessionClearSeq.delete(sessionId);
+  };
+  const watchSessionClear = (sessionId: string, seq: number): { promise: Promise<void>; cancel: () => void } => {
+    if (sessionClearSeq.get(sessionId)! > seq) return { promise: Promise.resolve(), cancel: () => undefined };
+    let settled = false;
+    let resolveWait!: () => void;
+    const promise = new Promise<void>((resolve) => { resolveWait = resolve; });
+    const waiters = sessionClearWaiters.get(sessionId) || new Set<() => void>();
+    const remove = (): void => {
+      waiters.delete(notify);
+      if (!waiters.size && sessionClearWaiters.get(sessionId) === waiters) sessionClearWaiters.delete(sessionId);
+    };
+    const notify = (): void => {
+      if (settled) return;
+      settled = true;
+      remove();
+      resolveWait();
+    };
+    waiters.add(notify);
+    sessionClearWaiters.set(sessionId, waiters);
+    // A clear can be marked between the initial check and waiter registration.
+    if (sessionClearSeq.get(sessionId)! > seq) notify();
+    return {
+      promise,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        remove();
+      },
+    };
+  };
   const processedEvents = new Map<string, number>();
   const processedEventTtlMs = 5 * 60 * 1000;
+  let acceptingMessages = true;
+  const activeMessageEvents = new Set<Promise<BotRuntimeResult>>();
+  const stopAcceptingMessages = async (): Promise<void> => {
+    acceptingMessages = false;
+    while (activeMessageEvents.size) {
+      await Promise.allSettled([...activeMessageEvents]);
+    }
+  };
   /** metrics 模型维度反查缓存（kind → 模型名；60s 过期，见 handleMessageEvent 内 metricsModel）。 */
   const metricsModelCache = new Map<string, string>();
   let metricsModelCacheAt = 0;
   async function handleMessageEvent(event: NapcatMessageEvent): Promise<BotRuntimeResult> {
+    if (!acceptingMessages) return { handled: false, reason: 'runtime_closing' };
+    const task = processMessageEvent(event);
+    activeMessageEvents.add(task);
+    try {
+      return await task;
+    } finally {
+      activeMessageEvents.delete(task);
+    }
+  }
+  async function processMessageEvent(event: NapcatMessageEvent): Promise<BotRuntimeResult> {
     let progressMessagesSent = 0;
     if (event.post_type && event.post_type !== 'message') return { handled: false, reason: 'not-a-message' };
     const cfg = options.getConfig();
@@ -1092,14 +1171,21 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     };
 
     // 会话收尾固化（Harness Memory Layer）：清屏前把会话尾巴交给记忆层做摘要（尽力而为，
-    // 异步不阻塞清屏；未注入 consolidateSession 时为空操作）。会话真身可能在 agentSessions
+    // 未注入 consolidateSession 时为空操作）。会话真身可能在 agentSessions
     // （Agent 主运行时），runtime 不预判 turns 是否为空——是否值得固化由 start.ts 侧判断。
-    const consolidateSessionTail = (): void => {
+    const consolidateSessionTail = async (): Promise<void> => {
       try {
         const turns = options.app.sessions.get(sessionId) || [];
-        void Promise.resolve(options.consolidateSession?.({ sessionId, chatType, groupId: event.group_id, userId: userId ?? '', turns })).catch(() => undefined);
+        await Promise.resolve(options.consolidateSession?.({ sessionId, chatType, groupId: event.group_id, userId: userId ?? '', turns }));
       } catch { /* 尽力而为 */ }
     };
+    const clearSessionContext = async (): Promise<void> => withSessionOperation(sessionId, async () => {
+      // 等待此前 Agent turn 完整收尾（包括 session save），再固化最后一份快照并删除两套历史。
+      await options.waitAgentSession?.(sessionId);
+      await consolidateSessionTail();
+      options.app.sessions.clear(sessionId);
+      await options.clearAgentSession?.(sessionId);
+    });
 
     const reportProblem = async (kind: string, error: unknown, extra?: Record<string, unknown>): Promise<void> => {
       const message = String((error as Error)?.message || error || '未知问题');
@@ -1144,6 +1230,9 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       return { handled: false, reason: 'duplicate-message' };
     }
     processedEvents.set(eventKey, Date.now());
+    // 只有确定发送失败时才撤销去重标记；Napcat 的 uncertain 结果可能已经送达，
+    // 不能因为上层重试而造成双发。
+    const allowEventRetry = (): void => { processedEvents.delete(eventKey); };
     if (processedEvents.size > 2000) {
       const cutoff = Date.now() - processedEventTtlMs;
       for (const [key, at] of processedEvents) {
@@ -1227,8 +1316,9 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         // 高危命令首次调用只登记并回复确认提示，60s 内回复 /ok 才真正执行；
         // 确认后的命令重新走完整 owner 路径（含命令编排网关）。
         if (oc.command === 'confirm') {
-          const pending = ownerConfirmPending.get(String(userId));
-          ownerConfirmPending.delete(String(userId));
+          const pendingKey = ownerConfirmKey(chatType, event.group_id, userId);
+          const pending = ownerConfirmPending.get(pendingKey);
+          ownerConfirmPending.delete(pendingKey);
           if (!pending || Date.now() > pending.expiresAt) {
             const ownerReply0 = createReplyStrategyEngine(options.reply, toReplyStrategyConfig(cfg));
             await ownerReply0.replyText({ chatType, groupId: event.group_id, userId, senderId: userId, botName: options.botName || 'Miobot' }, '没有待确认的高危命令（或已超过 60 秒）。');
@@ -1236,8 +1326,17 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           }
           oc = pending.oc;
         } else if (oc.command === 'recall' && oc.count >= 10 || oc.command === 'blacklist' || oc.command === 'whitelist') {
-          ownerConfirmPending.set(String(userId), { oc, expiresAt: Date.now() + 60_000 });
-          if (ownerConfirmPending.size > 100) ownerConfirmPending.clear();
+          const now = Date.now();
+          for (const [key, pending] of ownerConfirmPending) {
+            if (now > pending.expiresAt) ownerConfirmPending.delete(key);
+          }
+          const pendingKey = ownerConfirmKey(chatType, event.group_id, userId);
+          ownerConfirmPending.delete(pendingKey);
+          ownerConfirmPending.set(pendingKey, { oc, expiresAt: now + 60_000 });
+          if (ownerConfirmPending.size > 100) {
+            const oldestKey = ownerConfirmPending.keys().next().value;
+            if (oldestKey !== undefined) ownerConfirmPending.delete(oldestKey);
+          }
           const describe = oc.command === 'recall' ? `批量撤回 ${oc.count} 条消息` : oc.command === 'blacklist' ? '拉黑用户' : '拉白用户';
           const ownerReply0 = createReplyStrategyEngine(options.reply, toReplyStrategyConfig(cfg));
           await ownerReply0.replyText({ chatType, groupId: event.group_id, userId, senderId: userId, botName: options.botName || 'Miobot' }, `即将执行高危操作：${describe}。60 秒内回复 /ok 确认执行。`);
@@ -1371,11 +1470,15 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       const plainText = stripNonTextCqSegments(rawMessage).toLowerCase();
       const triggerWord = (cfg.bot.keywordTrigger.words || []).find((word) => plainText.includes(word.toLowerCase()));
       if (triggerWord) {
-        const kwKey = 'kw:' + userId;
+        const kwKey = `kw:${event.group_id ?? ''}:${userId ?? ''}`;
         const now = Date.now();
-        const lastCheck = keywordTriggerCooldowns.get(kwKey) || 0;
         const cooldownMs = Math.max(3000, Number(cfg.bot.keywordTrigger.windowMs) || 10000);
+        for (const [key, checkedAt] of keywordTriggerCooldowns) {
+          if (now - checkedAt >= cooldownMs) keywordTriggerCooldowns.delete(key);
+        }
+        const lastCheck = keywordTriggerCooldowns.get(kwKey) || 0;
         if (now - lastCheck >= cooldownMs) {
+          keywordTriggerCooldowns.delete(kwKey);
           keywordTriggerCooldowns.set(kwKey, now);
           if (keywordTriggerCooldowns.size > 2000) {
             const oldestKw = keywordTriggerCooldowns.keys().next().value;
@@ -1408,6 +1511,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     }
     let focusContextForTurn = '';
     let continueChecked = false;
+    let autoContinueRoundToCommit: { state: { rounds: number }; round: number } | undefined;
     // 呈现偏好绑定 autoContinue 窗口：新窗口 = 新 key，旧偏好不会被读取。
     const autoContinueWindowKey = 'group:' + String(event.group_id ?? '') + ':' + String(userId ?? '');
     let replyPreferenceWindowId = '';
@@ -1447,24 +1551,27 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         const withinRounds = acState.rounds < maxRounds;
         if (withinWindow && withinRounds) {
           const plainText = stripNonTextCqSegments(rawMessage).trim();
-          if (plainText) {
+          const continuationText = plainText || (baseImages.length ? '（用户发送了图片）' : '');
+          if (continuationText) {
             stageBegin('continue');
               continueChecked = true;
             // 判定上下文：群级关注窗口的 transcript 覆盖触发以来的整段对话（此前用户级判定只看
             // botLastReply+userText，判定器是半瞎的——2026-11-02 去冷却改造时补上）。
             const focusForContext = groupFocusStates.get('group:' + String(event.group_id ?? ''));
             const shouldContinue = await options.triggerIntentChecker?.checkContinueIntent({
-              userText: plainText,
+              userText: continuationText,
               userName: String(event.sender?.card || event.sender?.nickname || userId || ''),
               botLastReply: acState.lastBotReplyText.slice(0, 300),
               ...(focusForContext?.transcript?.length ? { groupContext: focusForContext.transcript.slice(-6).join('\n') } : {}),
             });
             log?.info('对话延续判断', { rounds: acState.rounds, maxRounds, shouldContinue: Boolean(shouldContinue) });
             if (shouldContinue) {
-              acState.rounds += 1;
+              // 发送确定失败时保留本轮额度，消息重新到达后仍能续话。
+              const nextRound = acState.rounds + 1;
+              autoContinueRoundToCommit = { state: acState, round: nextRound };
               // commandText 必须带上：enforce 失败回退旧链路时，旧链路从 commandText 取用户原文；
               // 缺了会被判成空@消息，回"我在。直接说需求就行"罐头话（线上时测）。
-              decision = { kind: 'chat', source: 'auto_continue', confidence: 0.85, reason: 'continue_round_' + acState.rounds, commandText: plainText, params: { prompt: plainText, tokens: [] } } as any;
+              decision = { kind: 'chat', source: 'auto_continue', confidence: 0.85, reason: 'continue_round_' + nextRound, commandText: plainText, params: { prompt: plainText, tokens: [] } } as any;
             }
             // 意图判定 false 不再一票否决删除窗口：一次误判不应让 bot 聋到下次 @；
             // 窗口/轮次自然到期时仍会清理（原 cooldownMs 时间闸门已删除——语义判定是唯一的门）。
@@ -1484,9 +1591,10 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         if (focus && focusNow <= focus.expiresAt && focus.remainingMessages > 0) {
           focus.remainingMessages -= 1;
           const plainText = stripNonTextCqSegments(rawMessage).trim();
-          if (plainText) {
+          const continuationText = plainText || (baseImages.length ? '（用户发送了图片）' : '');
+          if (continuationText) {
             const userName = String(event.sender?.card || event.sender?.nickname || userId || '');
-            focus.transcript.push('用户(' + userName + '): ' + plainText.slice(0, 300));
+            focus.transcript.push('用户(' + userName + '): ' + continuationText.slice(0, 300));
             if (focus.transcript.length > 10) focus.transcript.splice(0, focus.transcript.length - 10);
             const currentUserReplies = focus.repliesByUser.get(String(userId)) || 0;
             const maxFocusRounds = Math.max(1, Math.min(10, Number(cfg.bot.autoContinue.maxRounds) || 1));
@@ -1494,7 +1602,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
               stageBegin('continue');
               const shouldContinue = cfg.bot.autoContinue.requireModelCheck
                 ? Boolean(await options.triggerIntentChecker?.checkContinueIntent({
-                  userText: plainText,
+                  userText: continuationText,
                   userName,
                   botLastReply: focus.lastBotReplyText.slice(0, 300),
                   groupContext: focus.transcript.join('\n'),
@@ -1526,10 +1634,23 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       // 无触发但带图的群消息：暂存图片引用（短窗），供后续 @bot 提问时并入模型输入。
       if (chatType === 'group' && baseImages.length && event.group_id) {
         const imageKey = `group:${String(event.group_id)}`;
-        const list = (recentImageMemory.get(imageKey) || []).filter((entry) => Date.now() - entry.at <= RECENT_IMAGE_WINDOW_MS);
-        for (const ref of baseImages) list.push({ ref, at: Date.now() });
+        const imageNow = Date.now();
+        // Sweep expired groups while adding new entries so a long-running bot does not retain
+        // one cache key for every group that has ever sent an image.
+        for (const [key, entries] of recentImageMemory) {
+          const fresh = entries.filter((entry) => imageNow - entry.at <= RECENT_IMAGE_WINDOW_MS);
+          if (fresh.length) recentImageMemory.set(key, fresh);
+          else recentImageMemory.delete(key);
+        }
+        const list = (recentImageMemory.get(imageKey) || []).filter((entry) => imageNow - entry.at <= RECENT_IMAGE_WINDOW_MS);
+        for (const ref of baseImages) list.push({ ref, at: imageNow });
         while (list.length > RECENT_IMAGE_MAX * 3) list.shift();
         recentImageMemory.set(imageKey, list);
+        while (recentImageMemory.size > RECENT_IMAGE_MAX_GROUPS) {
+          const oldestKey = recentImageMemory.keys().next().value;
+          if (oldestKey === undefined) break;
+          recentImageMemory.delete(oldestKey);
+        }
       }
       // 含合并转发的未触发消息不再需要暂存：内容已由观察闸门异步展开入记忆（见 observeForwardIntoMemory），
       // 后续触发时靠记忆检索（loadMemoryContext）自然命中。
@@ -1545,6 +1666,8 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     // 本会话的最新消息序号——迟到的 chat 回复发送前会核对，被更新消息取代则不发。
     const seq = ++messageSeq;
     recordSessionSeq(sessionId, seq);
+    const explicitClearSeq = decision.kind === 'command' && decision.command === 'clear' ? seq : undefined;
+    if (explicitClearSeq !== undefined) markSessionClear(sessionId, explicitClearSeq);
 
     // 转发富化:展开当前消息/引用消息里的合并转发(get_forward_msg),取文本 + 图片,
     // 连同引用消息的图片,合并进最终送模型的 images,避免引用图片与转发内容丢失。
@@ -1615,9 +1738,21 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     const enrichedAudios = Array.from(new Set([...baseAudios, ...(includeQuoted ? [...referencedAudios, ...forwardAudios] : [])].filter(Boolean))).slice(0, maxInputImages);
     const hasReferencedImage = includeQuoted && (referencedImages.length > 0 || forwardImages.length > 0);
     const hasReferencedVideo = includeQuoted && (referencedVideos.length > 0 || forwardVideos.length > 0);
-    const preparedImages = options.prepareInputImages && enrichedImages.length
-      ? await options.prepareInputImages(enrichedImages)
-      : enrichedImages;
+    let preparedImages = enrichedImages;
+    if (options.prepareInputImages && enrichedImages.length) {
+      try {
+        const prepared = await options.prepareInputImages(enrichedImages);
+        preparedImages = Array.isArray(prepared) ? prepared : [];
+      } catch (error) {
+        // 图片读取是可降级输入；准备器失败时继续走统一的用户提示分支，
+        // 不能让异常直接落到引擎错误并静默结束当前图片消息。
+        preparedImages = [];
+        log?.warn('图片输入准备失败，将按图片不可读处理', {
+          error: String((error as Error)?.message || error),
+          imageCount: enrichedImages.length,
+        });
+      }
+    }
     const sanitizedImages = sanitizeModelImageReferences(preparedImages.filter((image) => Boolean(String(image || '').trim())));
     const modelImages = sanitizedImages.images;
     const droppedImages = Math.max(0, enrichedImages.length - modelImages.length);
@@ -1637,11 +1772,13 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       hasReferencedImage,
       imageRefs: enrichedImages.slice(0, 3).map(describeImageReference),
     });
-    if (enrichedImages.length > 0 && modelImages.length === 0) {
+    const allInputImagesFailed = enrichedImages.length > 0 && modelImages.length === 0;
+    if (allInputImagesFailed) {
       await reportProblem('image-input-failed', '图片读取失败。QQ 图片 URL 可能已过期，Napcat 也没能返回可用的图片内容。', { imageCount: enrichedImages.length });
       // 转发文本仍在时不整条丢弃：图片降级为不可用，继续走文本链路（转发内容优先保住）。
-      if (!forwardText) return { handled: true, kind: 'image-input-failed' };
-      log?.info('转发图片全部不可读，保留转发文本继续处理', { droppedImages, forwardTextChars: forwardText.length });
+      if (forwardText) {
+        log?.info('转发图片全部不可读，保留转发文本继续处理', { droppedImages, forwardTextChars: forwardText.length });
+      }
     }
 
     const replyCtx: ReplyContext = {
@@ -1653,6 +1790,26 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       botName: options.botName || 'Miobot',
     };
     const engine = createReplyStrategyEngine(trackedReply, toReplyStrategyConfig(cfg));
+    if (allInputImagesFailed && !forwardText) {
+      const notice = '我收到了你发的图片，但这边暂时没能读取。请重新发送图片，或换一张图片后再试。';
+      try {
+        const dispatch = await engine.replyText(replyCtx, notice, 'quote');
+        if (dispatch.success || dispatch.uncertain) {
+          if (autoContinueRoundToCommit) autoContinueRoundToCommit.state.rounds = autoContinueRoundToCommit.round;
+          logTiming(dispatch.uncertain ? 'image-input-failed-notice-uncertain' : 'image-input-failed-notified');
+          return { handled: true, kind: 'image-input-failed' };
+        }
+        allowEventRetry();
+        await reportProblem('image-input-notice-send-failed', dispatch.error || '图片不可读提示发送失败', { imageCount: enrichedImages.length });
+        logTiming('image-input-notice-send-failed');
+        return { handled: false, kind: 'image-input-failed', reason: 'reply-send-failed' };
+      } catch (error) {
+        allowEventRetry();
+        await reportProblem('image-input-notice-send-error', error, { imageCount: enrichedImages.length });
+        logTiming('image-input-notice-send-error');
+        return { handled: false, kind: 'image-input-failed', reason: 'reply-send-error' };
+      }
+    }
 
     let result: BotEngineResult | null = null;
     let agentEnforceFailed = false;
@@ -1700,22 +1857,14 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     }
     if (!result && agentShouldRun && agentHasInput) {
       stageBegin('agent');
-      // R15/C-2：全局 turn 并发上限（跨群共享，超出排队先来先得；0=不限制）。
-      // 信号量在 buildChatContext 之前获取——上下文构造也在占用模型预算的窗口内。
-      const releaseTurnSlot = await acquireAgentTurnSlot(
-        () => Math.trunc(Number((cfg.agent as any)?.maxConcurrentTurns ?? 4)) || 4,
-        () => Math.trunc(Number((cfg.agent as any)?.turnQueueTimeoutMs ?? 0)) || 0,
-      );
-      // 注意：名额已到手，从这里到下面 try 之间只有同步赋值 + 一个不可能 reject 的
-      // `await sessionChainPrev.catch(() => {})`，所以不存在「占了名额却没进 finally」的泄漏窗口。
-      // R15/C-1：会话串行链——同一 session 的 turn 串行执行，防止并发读写同一
-      // AgentSessionState（历史/pendingJobs/偏好）。与出站队列 R11 同构。
-      const sessionChainPrev = agentTurnQueues.get(sessionId) || Promise.resolve();
-      let releaseSessionGate!: () => void;
-      const sessionGate = new Promise<void>((resolve) => { releaseSessionGate = resolve; });
-      const sessionChainTail = sessionChainPrev.catch(() => {}).then(() => sessionGate);
-      agentTurnQueues.set(sessionId, sessionChainTail);
-      await sessionChainPrev.catch(() => {});
+      // R15/C-1：先登记会话串行链，再等待全局 turn 名额。这样同一会话里排队的旧
+      // 消息会挡住 /clear，清理完成后不会又被旧消息从全局队列中取出并写回上下文。
+      const releaseSessionGate = await acquireSessionOperation(sessionId);
+      let releaseTurnSlot: (() => void) | undefined;
+      const supersededByClear = (): boolean => {
+        const clearSeq = sessionClearSeq.get(sessionId);
+        return clearSeq !== undefined && seq < clearSeq;
+      };
       // 方案 1/D（2026-11-06 拍板）：审核耗尽识别 + 登记钩子（原文补录 messageId，供下一轮起装配处剥离与记忆清理）。
       const extractRejectionNotice = (message: unknown): string | undefined => {
         const text = String(message || '');
@@ -1730,7 +1879,56 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         log?.info('content.rejection', { event: 'registered', chatType, messageId, groupId: event.group_id, userId });
       };
       try {
+        // /clear 可能已经在本回合排队后开始；在进入全局槽前先放弃旧回合，
+        // 让清理操作能够取得会话锁并完成。
+        if (supersededByClear()) {
+          log?.info('Agent 回合因会话清理而丢弃', { sessionId, seq, clearSeq: sessionClearSeq.get(sessionId) });
+          return { handled: false, kind: 'agent-cleared-before-turn' };
+        }
+        // R15/C-2：全局 turn 并发上限（跨群共享，超出排队先来先得；0=不限制）。
+        // 会话锁已先占住，因此 /clear 和同会话新消息不会越过正在等名额的旧回合。
+        const clearWait = watchSessionClear(sessionId, seq);
+        const slotPromise = acquireAgentTurnSlot(
+          () => {
+            const configured = (cfg.agent as any)?.maxConcurrentTurns;
+            return configured === undefined || configured === null
+              ? 4
+              : Math.max(0, Math.trunc(Number(configured) || 0));
+          },
+          () => Math.trunc(Number((cfg.agent as any)?.turnQueueTimeoutMs ?? 0)) || 0,
+          () => supersededByClear(),
+        );
+        try {
+          const acquired = await Promise.race([
+            slotPromise.then((release) => ({ kind: 'slot' as const, release })),
+            clearWait.promise.then(() => ({ kind: 'clear' as const })),
+          ]);
+          if (acquired.kind === 'clear') {
+            // The gate has no external remove operation. Its cancellation callback
+            // will reject this waiter when a slot is next dispatched; if a slot
+            // was already granted, release it without running the stale turn.
+            void slotPromise.then((release) => release(), () => undefined);
+            log?.info('等待全局 Agent 槽期间会话已清理，丢弃旧回合', { sessionId, seq, clearSeq: sessionClearSeq.get(sessionId) });
+            return { handled: false, kind: 'agent-cleared-before-turn' };
+          }
+          releaseTurnSlot = acquired.release;
+        } finally {
+          clearWait.cancel();
+        }
+        // 清理可能在等待全局槽期间开始；再次检查，不能让旧回合越过 /clear。
+        if (supersededByClear()) {
+          releaseTurnSlot?.();
+          releaseTurnSlot = undefined;
+          log?.info('等待全局 Agent 槽期间会话已清理，丢弃旧回合', { sessionId, seq, clearSeq: sessionClearSeq.get(sessionId) });
+          return { handled: false, kind: 'agent-cleared-before-turn' };
+        }
         const baseAgentContext = agentMode === 'enforce' ? (await buildChatContext()).context : undefined;
+        if (supersededByClear()) {
+          releaseTurnSlot?.();
+          releaseTurnSlot = undefined;
+          log?.info('构造 Agent 上下文期间会话已清理，丢弃旧回合', { sessionId, seq, clearSeq: sessionClearSeq.get(sessionId) });
+          return { handled: false, kind: 'agent-cleared-before-turn' };
+        }
         // R15/F-2：排队后复验群级 focus 窗口新鲜度——排队等待期间窗口过期/耗尽时
         // 不再注入续话上下文（该消息按独立新消息处理，避免拿过期窗口当续话）。
         let focusContextForAgent = focusContextForTurn;
@@ -1742,7 +1940,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           }
         }
         const agentGroupContext = [baseAgentContext, focusContextForAgent].filter(Boolean).join('\n\n') || undefined;
-        const agentOutcome = await options.agentRuntime!({
+        const agentOutcome = await runInSessionOperationContext(sessionId, () => options.agentRuntime!({
           text: agentPromptText,
           chatType,
           groupId: event.group_id,
@@ -1759,7 +1957,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           replyPreferenceSessionKey,
           ...(systemNotices.length ? { systemNotices } : {}),
           requestId: `agent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        });
+        }));
         if (agentOutcome.problem) {
           await reportProblem(agentOutcome.problem.kind, agentOutcome.problem.error, { intent: decision.kind, agentReason: agentOutcome.reason });
         }
@@ -1798,6 +1996,17 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           log?.info('Agent Runtime 未接管，回退旧链路', { mode: agentMode, reason: agentOutcome.reason });
         }
       } catch (error) {
+        // Agent 分支自身已经截住了异常，外层引擎 catch 不会再接到这里；
+        // 排队超时必须在此直接给用户可见提示，不能落入 enforce 失败分支后静默吸收。
+        if (error instanceof QueueGateTimeoutError) {
+          const errMsg = String((error as Error)?.message || error);
+          log?.warn('Agent turn 排队超时', { reason: errMsg, key: error.key, timeoutMs: error.timeoutMs, sessionId, chatType, groupId: event.group_id, userId });
+          options.metrics?.record('agent_queue_timeout', 1, metricsDims());
+          try {
+            await engine.replyText(replyCtx, '当前同时在处理的请求太多了，这条排队超时没能开始。稍等一会儿再发一次就行。', 'quote');
+          } catch { /* 发送失败不影响返回语义 */ }
+          return { handled: true, kind: 'agent-queue-timeout' };
+        }
         if (agentMode === 'enforce') agentEnforceFailed = true;
         await reportProblem('agent-runtime-error', error, { intent: decision.kind });
         const exhaustedNotice = extractRejectionNotice(String((error as Error)?.message || ''));
@@ -1811,9 +2020,8 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       } finally {
         // R15/C-1+C-2：无论成败都释放会话链与全局信号量；先放信号量再放会话链，
         // 排队的同 session 消息取出时能看到最新窗口状态（F-2 复验读的是此处释放后的链尾）。
+        releaseTurnSlot?.();
         releaseSessionGate();
-        if (agentTurnQueues.get(sessionId) === sessionChainTail) agentTurnQueues.delete(sessionId);
-        releaseTurnSlot();
         stageEnd('agent');
       }
     }
@@ -1854,6 +2062,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       }
     }
     if (decision.kind === 'command' && commandGatewayFailed) {
+      if (explicitClearSeq !== undefined) unmarkSessionClear(sessionId, explicitClearSeq);
       return { handled: false, reason: 'command-orchestration-failed' };
     }
     if (decision.kind === 'command' && !commandOrchestrated) {
@@ -1914,8 +2123,12 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         }
       }
       if (decision.command === 'clear') {
-        consolidateSessionTail();
-        options.app.sessions.clear(sessionId);
+        try {
+          await clearSessionContext();
+        } catch (error) {
+          if (explicitClearSeq !== undefined) unmarkSessionClear(sessionId, explicitClearSeq);
+          throw error;
+        }
         await engine.replyText(replyCtx, '已开启新对话，之前的上下文已清除。');
         return { handled: true, kind: 'clear' };
       }
@@ -2055,12 +2268,12 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
               }
               if (outcome.result) result = outcome.result;
             } else if (legacyIntent.intent === 'search.web') {
-              result = await options.app.engine.handleExplicit('chat', { text: legacyIntent.args, images: modelImages, ...(enrichedVideos.length ? { videos: enrichedVideos } : {}), hasReferencedImage, hasReferencedVideo, chatType, sessionId, ...(offContext.context ? { context: offContext.context } : {}), forceSearch: true }, { prompt: legacyIntent.args });
+              result = await options.app.engine.handleExplicit('chat', { text: legacyIntent.args, images: modelImages, ...(enrichedVideos.length ? { videos: enrichedVideos } : {}), hasReferencedImage, hasReferencedVideo, chatType, groupId: event.group_id, sessionId, ...(offContext.context ? { context: offContext.context } : {}), forceSearch: true }, { prompt: legacyIntent.args });
             } else if (legacyIntent.intent === 'image.generate' || legacyIntent.intent === 'image.edit' || legacyIntent.intent === 'image.interrogate' || legacyIntent.intent === 'video.generate') {
               const progressKind = imageProgressKindForIntent(legacyIntent.intent);
               const progress = progressKind ? startImageProgress(engine, replyCtx, options, progressKind, log, () => { progressMessagesSent += 1; }) : undefined;
               try {
-                result = await options.app.engine.handleExplicit(legacyIntent.intent as any, { text: legacyIntent.args, images: modelImages, ...(enrichedVideos.length ? { videos: enrichedVideos } : {}), hasReferencedImage, hasReferencedVideo, chatType, sessionId, ...(offContext.context ? { context: offContext.context } : {}) }, { prompt: legacyIntent.args });
+                result = await options.app.engine.handleExplicit(legacyIntent.intent as any, { text: legacyIntent.args, images: modelImages, ...(enrichedVideos.length ? { videos: enrichedVideos } : {}), hasReferencedImage, hasReferencedVideo, chatType, groupId: event.group_id, sessionId, ...(offContext.context ? { context: offContext.context } : {}) }, { prompt: legacyIntent.args });
               } finally { progress?.done(); }
             } else if (legacyIntent.intent === 'code.render') {
               const outcome = await handleCodeRenderRequest(options, legacyIntent.args, chatType, event.group_id, userId, sessionId);
@@ -2082,8 +2295,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
               await engine.replyText(replyCtx, buildHelpText(cfg), 'forward'); // R15/H-2：能力/帮助列表固定合并转发
               return { handled: true, kind: 'help' };
             } else if (legacyIntent.intent === 'clear') {
-              consolidateSessionTail();
-              options.app.sessions.clear(sessionId);
+              await clearSessionContext();
               await engine.replyText(replyCtx, '已开启新对话，之前的上下文已清除。');
               return { handled: true, kind: 'clear' };
             } else if (legacyIntent.intent === 'file.list') {
@@ -2097,7 +2309,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
             if (!result) {
               // chat 兜底：模型明确 chat 时走显式 chat 引擎（跳过 freeMode planner）；
               // 其余（正则兜底）交回 BotApp.handle（freeMode planner/信号路由，与旧链路一致）。
-              const engineInput = { text: legacyText, images: modelImages, ...(enrichedVideos.length ? { videos: enrichedVideos } : {}), hasReferencedImage, hasReferencedVideo, chatType, sessionId, ...(offContext.context ? { context: offContext.context } : {}), ...(referenceText ? { referenceText } : {}), ...(forwardText ? { forwardText } : {}), featureContext: { chatType, groupId: event.group_id, userId, promptChars: legacyText.length } };
+              const engineInput = { text: legacyText, images: modelImages, ...(enrichedVideos.length ? { videos: enrichedVideos } : {}), hasReferencedImage, hasReferencedVideo, chatType, groupId: event.group_id, sessionId, ...(offContext.context ? { context: offContext.context } : {}), ...(referenceText ? { referenceText } : {}), ...(forwardText ? { forwardText } : {}), featureContext: { chatType, groupId: event.group_id, userId, promptChars: legacyText.length } };
               result = legacyForceChat
                 ? await options.app.engine.handleExplicit('chat', engineInput, { prompt: legacyText })
                 : await options.app.handle(engineInput);
@@ -2127,7 +2339,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           try {
             result = await runCommand(options.app, decision, {
               text: stripNonTextCqSegments(decision.args), images: modelImages, videos: enrichedVideos,
-              hasReferencedImage, hasReferencedVideo, chatType, sessionId,
+              hasReferencedImage, hasReferencedVideo, chatType, groupId: event.group_id, sessionId,
               featureId: String(decision.metadata?.featureId || '') || undefined,
               featureContext: { chatType, groupId: event.group_id, userId, promptChars: stripNonTextCqSegments(decision.args).length },
             });
@@ -2268,10 +2480,40 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         });
     } catch (error) {
       stageEnd('send');
+      allowEventRetry();
       await reportProblem('reply-send-error', error, { kind: result.kind, textChars: result.text?.length || 0 });
       return { handled: false, reason: 'reply-send-error' };
     }
     stageEnd('send');
+    if (sent === null) {
+      // sendResult 没有任何可发送 output 时返回 null；不能把引擎的 handled 当成已送达。
+      // 释放去重键，让上层可以在补齐 output 后重试这条消息。
+      allowEventRetry();
+      await reportProblem('reply-send-empty', '回复没有可发送内容或发送结果', {
+        kind: result.kind,
+        textChars: result.text?.length || 0,
+      });
+      log?.warn('回复没有可发送结果', { kind: result.kind });
+      logTiming('reply-send-empty');
+      return { handled: false, kind: result.kind, reason: 'reply-send-empty' };
+    }
+    if (sent && sent.success === false && sent.uncertain !== true) {
+      // Napcat 已明确确认未送达：这条消息没有被处理成功，释放去重键供上层重试。
+      // uncertain 走另一条路径，避免网络回执丢失但消息实际已送达时发生双发。
+      allowEventRetry();
+      if (!result.replyPlan) {
+        await reportProblem('reply-send-failed', sent.error || '回复发送失败', {
+          kind: result.kind,
+          textChars: result.text?.length || 0,
+        });
+      }
+      log?.warn('回复确定发送失败', { kind: result.kind, error: sent.error });
+      logTiming('reply-send-failed');
+      return { handled: false, kind: result.kind, reason: 'reply-send-failed' };
+    }
+    if (sent && (sent.success || sent.uncertain) && autoContinueRoundToCommit) {
+      autoContinueRoundToCommit.state.rounds = autoContinueRoundToCommit.round;
+    }
     if (cfg.bot.autoRecallImages && result.images?.length && sent?.success && options.deleteMessage) {
       const ids = sent.messageIds?.length ? sent.messageIds : (sent.messageId !== undefined ? [sent.messageId] : []);
       if (ids.length) sentMessages.remove(sentChatKey(chatType, event.group_id, userId), ids);
@@ -2344,9 +2586,9 @@ armAutoContinue(chatType, event.group_id, userId, result.text || '', source !== 
     });
   }
 
-  /** T3.7：高危 owner 命令的待确认状态（userId → 命令+过期时间）。 */
+  /** T3.7：高危 owner 命令的待确认状态（聊天+用户 → 命令+过期时间）。 */
   const ownerConfirmPending = new Map<string, { oc: OwnerCommand; expiresAt: number }>();
-  /** 关键词触发每用户冷却（防同一人连环触发判断）。 */
+  /** 关键词触发每群每用户冷却（同用户在其他群的意图检查彼此独立）。 */
   const keywordTriggerCooldowns = new Map<string, number>();
   /** 对话延续状态（groupId:userId → bot 回复时间/轮数/摘要）。 */
   const autoContinueStates = new Map<string, { lastBotReplyAt: number; rounds: number; lastBotReplyText: string; windowId?: string }>();
@@ -2366,6 +2608,7 @@ armAutoContinue(chatType, event.group_id, userId, result.text || '', source !== 
   const agentUnavailableNotifyAt = new Map<string, number>();
   const RECENT_IMAGE_WINDOW_MS = 5 * 60 * 1000;
   const RECENT_IMAGE_MAX = 2;
+  const RECENT_IMAGE_MAX_GROUPS = 2000;
     /** 延续状态登记：bot 回复后记录该用户/群，窗口内下一条消息可自动延续。 */
     function armAutoContinue(chatType: 'group' | 'private', groupId: unknown, uid: unknown, replyText: string, hardTrigger: boolean, userText = '', windowId?: string): void {
       if (chatType !== 'group' || groupId === undefined || groupId === null || uid === undefined || uid === null) return;
@@ -2576,20 +2819,25 @@ armAutoContinue(chatType, event.group_id, userId, result.text || '', source !== 
     };
     const engine = createReplyStrategyEngine(trackedReply, toReplyStrategyConfig(cfg));
     try {
-      await sendResult(engine, replyCtx, result, options.voice, options.voiceEligible, trackedReply, reportForSend, cfg.orchestration.reply.maxMessages, options.materializeAudio, {
+      const dispatch = await sendResult(engine, replyCtx, result, options.voice, options.voiceEligible, trackedReply, reportForSend, cfg.orchestration.reply.maxMessages, options.materializeAudio, {
           syncImagesToGallery: options.syncImagesToGallery,
           compressImages: options.compressImages,
           materializeImages: options.materializeImages,
           materializeAudio: options.materializeAudio,
           downloadSunoAudio: options.downloadSunoAudio,
         });
+      // Napcat reports an uncertain send as possibly delivered; do not replay it.
+      // A definite dispatch failure stays retryable for the job recovery path.
+      if (dispatch && !dispatch.success && !dispatch.uncertain) {
+        return { handled: false, kind: 'chat', reason: 'approval-resume-send-failed' };
+      }
       return { handled: true, kind: 'chat' };
     } catch (error) {
       try { await options.reportProblem?.({ kind: 'approval-resume-send-error', error, chatType: input.chatType, groupId: input.groupId, userId: input.userId }); } catch { /* already returning send failure */ }
       return { handled: false, kind: 'chat', reason: 'approval-resume-send-error' };
     }
   }
-  return { handleMessageEvent, attach, handleNoticeEvent, handleRequestEvent, sendAgentOutcome };
+  return { handleMessageEvent, stopAcceptingMessages, attach, handleNoticeEvent, handleRequestEvent, sendAgentOutcome };
 }
 
 function imageProgressKindForIntent(intent: string): ImageProgressKind | undefined {
@@ -2667,7 +2915,7 @@ function startImageProgress(
 async function runCommand(
   app: BotApp,
   decision: Extract<BotRouteDecision, { kind: 'command' }>,
-  input: { text: string; images: string[]; videos?: string[]; hasReferencedImage?: boolean; hasReferencedVideo?: boolean; chatType: 'group' | 'private'; sessionId: string; featureId?: string; featureContext?: { chatType?: 'group' | 'private'; groupId?: string | number; userId?: string | number; promptChars?: number } },
+  input: { text: string; images: string[]; videos?: string[]; hasReferencedImage?: boolean; hasReferencedVideo?: boolean; chatType: 'group' | 'private'; groupId?: string | number; sessionId: string; featureId?: string; featureContext?: { chatType?: 'group' | 'private'; groupId?: string | number; userId?: string | number; promptChars?: number } },
 ): Promise<BotEngineResult | null> {
   switch (decision.command) {
     case 'genImage':
@@ -3034,8 +3282,6 @@ export function outboundSendBacklogSnapshot(): Array<{ key: string; running: num
 // ── R15/C-1 + C-2：Agent turn 并发控制（会话串行链 + 全局并发上限）──────────
 // C-1 会话串行链：同 sessionId 的 turn 串行（Map<sessionId, Promise> 链，与出站队列同构）。
 // C-2 全局信号量：跨群共享的同时执行 turn 上限，cfg.agent.maxConcurrentTurns（0=不限）。
-const agentTurnQueues = new Map<string, Promise<void>>();
-
 /**
  * 全局 turn 名额（跨群共享）。
  *
@@ -3043,10 +3289,52 @@ const agentTurnQueues = new Map<string, Promise<void>>();
  * 既没有排队超时（一个 turn 卡住，后面无限等），也没有可观测的队列长度。
  * 现在超时由 agent.turnQueueTimeoutMs 控制（0=无限等），快照进 runtime-queues.json。
  */
-async function acquireAgentTurnSlot(getMaxConcurrent: () => number, getQueueTimeoutMs: () => number): Promise<() => void> {
+async function acquireAgentTurnSlot(getMaxConcurrent: () => number, getQueueTimeoutMs: () => number, isCancelled?: () => boolean): Promise<() => void> {
   return await runtimeQueues.turns.acquire('agent.turn', Number(getMaxConcurrent()) || 0, {
     timeoutMs: Math.max(0, Math.trunc(Number(getQueueTimeoutMs()) || 0)),
+    ...(isCancelled ? { isCancelled } : {}),
   });
+}
+
+type RuntimeNapcatSendResult = import('../../../packages/napcat/src/index.js').NapcatSendResult;
+type RuntimeReplyDispatchResult = import('../../../packages/reply/src/index.js').ReplyDispatchResult;
+
+function runtimeDispatchFromSend(method: string, result: RuntimeNapcatSendResult): RuntimeReplyDispatchResult {
+  return {
+    ...result,
+    kind: 'mixed',
+    strategy: 'plain',
+    attempts: [{ kind: 'mixed', strategy: 'plain', method, success: result.success, error: result.error }],
+    messageCount: 1,
+  };
+}
+
+function runtimeFailedDispatch(method: string, error: unknown): RuntimeReplyDispatchResult {
+  const message = String((error as Error)?.message || error || '回复发送失败');
+  return {
+    success: false,
+    error: message,
+    kind: 'mixed',
+    strategy: 'plain',
+    attempts: [{ kind: 'mixed', strategy: 'plain', method, success: false, error: message }],
+    messageCount: 1,
+  };
+}
+
+function runtimeAggregateDispatch(dispatches: RuntimeReplyDispatchResult[]): RuntimeReplyDispatchResult {
+  const success = dispatches.length > 0 && dispatches.every((dispatch) => dispatch.success);
+  const uncertain = dispatches.some((dispatch) => dispatch.uncertain) || undefined;
+  const error = dispatches.find((dispatch) => !dispatch.success && !dispatch.uncertain)?.error
+    || dispatches.find((dispatch) => !dispatch.success)?.error;
+  return {
+    success,
+    ...(uncertain ? { uncertain } : {}),
+    ...(error ? { error } : {}),
+    kind: 'mixed',
+    strategy: 'plain',
+    attempts: dispatches.flatMap((dispatch) => dispatch.attempts || []),
+    messageCount: dispatches.reduce((count, dispatch) => count + Math.max(1, Number(dispatch.messageCount) || 1), 0),
+  };
 }
 
 export async function sendResult(
@@ -3190,7 +3478,7 @@ async function sendResultUnlocked(
       return planned;
     } catch (error) {
       await reportProblem?.('reply-plan-send-error', error, {});
-      return null;
+      return runtimeFailedDispatch('replyPlan-send-error', error);
     }
   }
   const files = (result.files || []).filter(Boolean) as Array<string | { file: string; name?: string }>;
@@ -3207,26 +3495,34 @@ async function sendResultUnlocked(
   if (audios.length) {
     if (!reply) {
       await reportProblem?.('audio-send-unavailable', '没有可用的语音发送通道', { count: audios.length });
-      return null;
+      return runtimeFailedDispatch('audio-send-unavailable', '没有可用的语音发送通道');
     }
+    const audioDispatches: RuntimeReplyDispatchResult[] = [];
     for (const file of audios) {
       try {
         if (ctx.chatType === 'group' && reply.sendGroupRecord && ctx.groupId !== undefined) {
           const rec = await reply.sendGroupRecord(ctx.groupId, file);
+          audioDispatches.push(runtimeDispatchFromSend('sendGroupRecord', rec));
           if (rec?.success || rec?.uncertain) continue;
           await reportProblem?.('audio-send-failed', rec?.error || 'record send failed', { chatType: ctx.chatType, groupId: ctx.groupId });
         } else if (ctx.chatType === 'private' && reply.sendPrivateRecord && ctx.userId !== undefined) {
           const rec = await reply.sendPrivateRecord(ctx.userId, file);
+          audioDispatches.push(runtimeDispatchFromSend('sendPrivateRecord', rec));
           if (rec?.success || rec?.uncertain) continue;
           await reportProblem?.('audio-send-failed', rec?.error || 'record send failed', { chatType: ctx.chatType, userId: ctx.userId });
         } else {
+          audioDispatches.push(runtimeFailedDispatch('sendRecord', '当前回复通道不支持 record'));
           await reportProblem?.('audio-send-unavailable', '当前回复通道不支持 record', { chatType: ctx.chatType });
         }
       } catch (error) {
+        audioDispatches.push(runtimeFailedDispatch('sendRecord', error));
         await reportProblem?.('audio-send-error', error, { chatType: ctx.chatType });
       }
     }
-    if (chatAudioCoversText) return null;
+    const audioDispatch = runtimeAggregateDispatch(audioDispatches);
+    if (!audioDispatch.success && !audioDispatch.uncertain) return audioDispatch;
+    if (chatAudioCoversText) return audioDispatch;
+    if (!files.length && !((result.videos || []).filter(Boolean).length) && !((result.images || []).filter(Boolean).length) && !textBeforeAudio) return audioDispatch;
   }
 
   const videos = (result.videos || []).filter(Boolean);
@@ -3244,14 +3540,11 @@ async function sendResultUnlocked(
       if (mixed.success) return mixed;
     } catch { /* fallback below */ }
   }
-  if (files.length) {
-    await engine.replyFiles(ctx, files);
-    return null;
-  }
+  if (files.length) return await engine.replyFiles(ctx, files);
   // 视频优先：单视频直发 type:video；多视频合并转发（见 ReplyStrategyEngine.replyVideos）。
   // QQ 注意：短视频有时长/大小/编码限制；超限时 Napcat 可能失败，可后续改发 file。
-  if (videos.length === 1) { await engine.replyVideo(ctx, videos[0]); return null; }
-  if (videos.length > 1) { await engine.replyVideos(ctx, videos); return null; }
+  if (videos.length === 1) return await engine.replyVideo(ctx, videos[0]);
+  if (videos.length > 1) return await engine.replyVideos(ctx, videos);
   if (images.length === 1) return engine.replyImage(ctx, images[0]);
   if (images.length > 1) return engine.replyImages(ctx, images);
   if (result.text && result.text.trim()) {
@@ -3266,36 +3559,36 @@ async function sendResultUnlocked(
         file = await voice(result.text, { chatType: ctx.chatType, groupId: ctx.groupId, userId: ctx.userId });
       } catch (error) {
         await reportProblem?.('auto-tts-synthesize-error', error, { textChars: result.text.length });
-        await engine.replyText(ctx, result.text);
-        return null;
+        return await engine.replyText(ctx, result.text);
       }
       if (!file) {
         if (voiceEligible) await reportProblem?.('auto-tts-synthesize-failed', '自动 TTS 返回空文件', { textChars: result.text.length });
-        await engine.replyText(ctx, result.text);
-        return null;
+        return await engine.replyText(ctx, result.text);
       }
       if (ctx.chatType === 'group' && reply?.sendGroupRecord && ctx.groupId !== undefined) {
         try {
           const rec = await reply.sendGroupRecord(ctx.groupId, file);
           if (!(rec?.success || rec?.uncertain)) await reportProblem?.('voice-send-failed', rec?.error || 'record send failed', { chatType: ctx.chatType, groupId: ctx.groupId });
+          return runtimeDispatchFromSend('sendGroupRecord', rec);
         } catch (error) {
           await reportProblem?.('voice-send-error', error, { chatType: ctx.chatType, groupId: ctx.groupId });
+          return runtimeFailedDispatch('sendGroupRecord', error);
         }
-        return null;
       }
       if (ctx.chatType === 'private' && reply?.sendPrivateRecord && ctx.userId !== undefined) {
         try {
           const rec = await reply.sendPrivateRecord(ctx.userId, file);
           if (!(rec?.success || rec?.uncertain)) await reportProblem?.('voice-send-failed', rec?.error || 'record send failed', { chatType: ctx.chatType, userId: ctx.userId });
+          return runtimeDispatchFromSend('sendPrivateRecord', rec);
         } catch (error) {
           await reportProblem?.('voice-send-error', error, { chatType: ctx.chatType, userId: ctx.userId });
+          return runtimeFailedDispatch('sendPrivateRecord', error);
         }
-        return null;
       }
       await reportProblem?.('audio-send-unavailable', '当前回复通道不支持 record', { chatType: ctx.chatType });
-      return null;
+      return runtimeFailedDispatch('sendRecord', '当前回复通道不支持 record');
     }
-    await engine.replyText(ctx, result.text);
+    return await engine.replyText(ctx, result.text);
   }
   return null;
 }

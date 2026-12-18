@@ -254,8 +254,15 @@ async function getFreePort() {
   return port;
 }
 
-test('E2E(v2 启动器)：指纹产物 immutable / index.html no-cache / ETag 304 全链路', async (t) => {
+test('E2E(v2 启动器)：静态缓存、路径边界、请求体上限、登录 Cookie 清理与 ETag', {
+  skip: fs.existsSync(path.join(projectRoot, 'apps', 'panel', 'static', 'admin', 'index.html'))
+    ? false
+    : '先构建 web-panel 前端后再执行静态资源 E2E',
+}, async (t) => {
   const runtime = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'miobot-v2-cache-e2e-'));
+  const adminRoot = path.join(projectRoot, 'apps', 'panel', 'static', 'admin');
+  const siblingRoot = await fs.promises.mkdtemp(path.join(path.dirname(adminRoot), 'admin-sibling-'));
+  await fs.promises.writeFile(path.join(siblingRoot, 'escape.txt'), 'outside-static-root');
   const port = await getFreePort();
   const stderrRef = { value: '' };
   const child = spawn(process.execPath, ['scripts/local-verify-server-v2.mjs'], {
@@ -268,6 +275,7 @@ test('E2E(v2 启动器)：指纹产物 immutable / index.html no-cache / ETag 30
     child.kill('SIGTERM');
     await new Promise((resolve) => setTimeout(resolve, 250));
     await fs.promises.rm(runtime, { recursive: true, force: true });
+    await fs.promises.rm(siblingRoot, { recursive: true, force: true });
   });
 
   const base = `http://127.0.0.1:${port}`;
@@ -288,6 +296,20 @@ test('E2E(v2 启动器)：指纹产物 immutable / index.html no-cache / ETag 30
   assert.match(String(html.headers.get('cache-control')), /no-cache/);
   assert.match(await html.text(), /<div id="app">/);
 
+  // URL-encoded traversal must not reach a sibling whose name shares the root prefix.
+  const escapedStatic = await fetch('http://127.0.0.1:' + port + '/admin/%2e%2e%2f' + path.basename(siblingRoot) + '/escape.txt');
+  assert.equal(escapedStatic.status, 403);
+  const malformedPath = await fetch('http://127.0.0.1:' + port + '/admin/%E0%A4%A');
+  assert.equal(malformedPath.status, 400);
+
+  // Oversized requests must receive a 413 response instead of a reset socket.
+  const oversized = await fetch('http://127.0.0.1:' + port + '/api/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.alloc(32 * 1024 * 1024 + 1, 0x20),
+  });
+  assert.equal(oversized.status, 413);
+
   // ① 指纹产物（vite: name-[hash].ext）：immutable 一年
   const assetName = fs.readdirSync(path.join(projectRoot, 'apps', 'panel', 'static', 'admin', 'assets'))
     .find((name) => /^index-[A-Za-z0-9_-]{8,}\.(js|css)$/.test(name));
@@ -303,7 +325,16 @@ test('E2E(v2 启动器)：指纹产物 immutable / index.html no-cache / ETag 30
     body: JSON.stringify({ password: 'change-me-on-first-login' }),
   });
   assert.equal(login.status, 200);
-  const token = (await login.json()).auth.token;
+  const loginPayload = await login.json();
+  const token = loginPayload.auth.token;
+  const sessionCookie = String(login.headers.get('set-cookie')).split(';')[0];
+  assert.match(String(login.headers.get('set-cookie')), /HttpOnly/);
+  const cookieAuthorized = await fetch('http://127.0.0.1:' + port + '/canvas-api/bot/gallery', {
+    method: 'POST',
+    headers: { cookie: sessionCookie, 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(cookieAuthorized.status, 400, 'cookie authenticates before payload validation');
 
   const first = await fetch(`${base}/api/orchestration/capabilities`, {
     headers: { authorization: `Bearer ${token}` },
@@ -327,4 +358,13 @@ test('E2E(v2 启动器)：指纹产物 immutable / index.html no-cache / ETag 30
   });
   assert.equal(again.status, 200);
   assert.deepEqual(await again.json(), firstBody);
+  const logout = await fetch('http://127.0.0.1:' + port + '/api/logout', { method: 'POST' });
+  assert.equal(logout.status, 200);
+  assert.match(String(logout.headers.get('set-cookie')), /Max-Age=0/);
+  const cookieUnauthenticated = await fetch('http://127.0.0.1:' + port + '/canvas-api/bot/gallery', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(cookieUnauthenticated.status, 401);
 });

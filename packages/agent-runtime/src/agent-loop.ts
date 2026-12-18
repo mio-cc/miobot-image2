@@ -257,7 +257,13 @@ export class AgentRuntime implements AgentLoop {
     try {
       return await Promise.race([task, abortRace]);
     } catch (error) {
-      if (timedOut) return await this.finalizeTimedOut(input, executionState, 'turn_timeout');
+      // Per-tool deadline timers can settle at the same instant as the turn timer.
+      // In that race, the tool result may trigger another rejected operation before
+      // the turn timer callback gets CPU time, so the wall-clock deadline is the
+      // authoritative timeout signal as well.
+      if (timedOut || Date.now() >= executionState.deadlineAt) {
+        return await this.finalizeTimedOut(input, executionState, 'turn_timeout');
+      }
       if (error instanceof AgentAbortError || controller.signal.aborted || input.signal?.aborted) return this.cancelledResult(input, 'turn_cancelled');
       return this.persistFailedTurn(input, executionState.session, executionState.persistedMessages, {
         ...this.failedResult(input, 'agent_runtime_error', error instanceof Error ? error.message : String(error), {
@@ -341,6 +347,7 @@ export class AgentRuntime implements AgentLoop {
       let remainingApprovals = [...pendingApprovals];
       let remainingCalls = [...(session.pendingToolCalls || [])];
       for (const pendingApproval of pendingApprovals) {
+        this.throwIfStopped(input, signal);
         const callIndex = remainingCalls.findIndex((call) => !pendingApproval.callId || call.id === pendingApproval.callId);
         if (callIndex < 0) {
           remainingApprovals = remainingApprovals.filter((item) => item.approvalId !== pendingApproval.approvalId);
@@ -348,14 +355,17 @@ export class AgentRuntime implements AgentLoop {
         }
         const pendingCall = remainingCalls[callIndex];
         const resolved = await this.deps.resolveApproval(pendingApproval);
+        this.throwIfStopped(input, signal);
         if (resolved.status === 'pending') {
-          session.pendingApprovals = remainingApprovals.length ? remainingApprovals : undefined;
-          session.pendingToolCalls = remainingCalls.length ? remainingCalls : undefined;
+          const saved = this.saveSession(session, input, session.messages, {
+            pendingApprovals: remainingApprovals.length ? remainingApprovals : undefined,
+            pendingToolCalls: remainingCalls.length ? remainingCalls : undefined,
+          });
           return {
             sessionKey: input.sessionKey,
             turnId: input.turnId,
             status: 'suspended',
-            messages: structuredClone(session.messages),
+            messages: saved.messages,
             usage: { modelRounds: 0, toolRounds: 0 },
             pendingApproval: { ...pendingApproval, status: 'pending' },
             meta: { reason: 'approval_pending_resume' },
@@ -367,10 +377,13 @@ export class AgentRuntime implements AgentLoop {
           && (!resolved.payloadHash || resolved.payloadHash === pendingApproval.payloadHash)
           && callHash === pendingApproval.payloadHash;
         if (approved && this.deps.toolExecutor) {
+          this.throwIfStopped(input, signal);
           result = await this.deps.toolExecutor.execute(pendingCall, {
             turnId: input.turnId,
             operationId: pendingApproval.approvalId,
             sessionKey: input.sessionKey,
+            signal,
+            deadlineAt: executionState.deadlineAt,
             ...(typeof input.metadata?.requestId === 'string' ? { requestId: input.metadata.requestId } : {}),
             ...(input.metadata ? { metadata: input.metadata } : {}),
           });
@@ -414,7 +427,13 @@ export class AgentRuntime implements AgentLoop {
     // 普通新消息可以正常回答，但绝不能结算旧 pending job；旧产物只在
     // resumeJob=true 的完成回调里注入。同工具重复请求由工具层 per-session FIFO 队列承接。
     const resumeJobId = typeof input.metadata?.resumeJobId === 'string' ? input.metadata.resumeJobId : '';
-    const pendingJobs = input.metadata?.resumeJob === true
+    const isResumeTurn = input.metadata?.resumeJob === true;
+    // Approval resumes reuse the resumeJob metadata contract, but they do not
+    // represent a ToolJobRuntime record. Without this namespace check an
+    // approval decision could accidentally settle the first unrelated pending
+    // async job in the same session.
+    const isApprovalResume = isResumeTurn && resumeJobId.startsWith('approval:');
+    const pendingJobs = isResumeTurn && !isApprovalResume
       ? existingPendingJobs.filter((job) => !resumeJobId || job.jobId === resumeJobId).slice(0, 1)
       : [];
     if (pendingJobs.length) {
@@ -433,13 +452,15 @@ export class AgentRuntime implements AgentLoop {
       const pendingCalls = [...(session.pendingToolCalls || [])];
       const callIndex = pendingCalls.findIndex((call) => call.id === pendingJob.callId);
       if (callIndex < 0) {
-        session.pendingJobs = existingPendingJobs.filter((item) => item.jobId !== pendingJob.jobId);
-        if (!session.pendingJobs.length) session.pendingJobs = undefined;
+        const remainingJobs = existingPendingJobs.filter((item) => item.jobId !== pendingJob.jobId);
+        const saved = this.saveSession(session, input, session.messages, {
+          pendingJobs: remainingJobs.length ? remainingJobs : undefined,
+        });
         return {
           sessionKey: input.sessionKey,
           turnId: input.turnId,
           status: 'suspended',
-          messages: structuredClone(session.messages),
+          messages: saved.messages,
           usage: { modelRounds: 0, toolRounds: 0 },
           meta: { reason: 'async_job_pending_missing_call' },
         };
@@ -492,8 +513,11 @@ export class AgentRuntime implements AgentLoop {
       session.pendingToolCalls = remainingCalls.length ? remainingCalls : undefined;
     }
     let contextUserText = input.userText;
-    // 异步任务续跑时原用户消息已经在 session.messages；不要把续跑通知伪装成新用户请求。
-    if (input.metadata?.resumeJob === true && resumedToolResults.length > 0) contextUserText = '';
+    // Resume turns carry an internal notification from the dispatcher. The
+    // original request is already in session.messages, so never append the
+    // notification as a new applicant/user message. System notices remain
+    // available to the model through the system section when needed.
+    if (isResumeTurn) contextUserText = '';
     const pendingQuestion = session.pendingQuestion;
     if (pendingQuestion) {
       const pendingCall = (session.pendingToolCalls || []).find((call) => call.name === ASK_USER_TOOL_NAME);
@@ -1383,9 +1407,9 @@ export class AgentRuntime implements AgentLoop {
     const context = this.partialToolText(toolResults);
     if (!context) {
       // 超时且无可用工具结果：同样落库本轮 user 消息（否则超时轮次整段从会话消失）。
-      const timedOutSession = this.deps.sessions.load(input.sessionKey) || undefined;
+      const timedOutSession = state.session || this.deps.sessions.load(input.sessionKey) || undefined;
       return {
-        ...this.persistFailedTurn(input, timedOutSession, undefined, this.failedResult(input, reason, 'Agent turn timed out before any usable tool result was produced.', { usage, toolResults })),
+        ...this.persistFailedTurn(input, timedOutSession, state.persistedMessages, this.failedResult(input, reason, 'Agent turn timed out before any usable tool result was produced.', { usage, toolResults })),
         usage,
         toolResults,
       };
@@ -1419,14 +1443,13 @@ export class AgentRuntime implements AgentLoop {
       });
       const text = String(response.assistant.text || '').trim();
       if (text && !response.truncated && !response.assistant.toolCalls?.length) {
-        const session = this.deps.sessions.load(input.sessionKey);
-        const messages = session?.messages ? [...session.messages, { role: 'assistant' as const, content: text }] : undefined;
-        if (session && messages) this.saveSession(session, input, messages, {});
+        const messages = this.persistTimedOutReply(input, state, text);
         return {
           sessionKey: input.sessionKey,
           turnId: input.turnId,
           status: 'completed',
           text,
+          ...(messages ? { messages } : {}),
           toolResults,
           usage,
           meta: { reason: 'timeout_partial', timedOut: true, partial: true, safeTextFallback: false },
@@ -1438,15 +1461,41 @@ export class AgentRuntime implements AgentLoop {
       clearTimeout(timer);
     }
     const fallback = '时间限制前没能整理成完整回答。已经查到的内容：\n\n' + context;
+    const messages = this.persistTimedOutReply(input, state, fallback.slice(0, 12_000));
     return {
       sessionKey: input.sessionKey,
       turnId: input.turnId,
       status: 'completed',
       text: fallback.slice(0, 12_000),
+      ...(messages ? { messages } : {}),
       toolResults,
       usage,
       meta: { reason: 'timeout_partial_deterministic', timedOut: true, partial: true, safeTextFallback: false },
     };
+  }
+
+  private persistTimedOutReply(input: AgentTurnInput, state: TurnExecutionState, text: string): AgentMessage[] | undefined {
+    const session = state.session || this.deps.sessions.load(input.sessionKey);
+    if (!session) return undefined;
+    const baseMessages = state.persistedMessages?.length
+      ? state.persistedMessages
+      : [
+        ...(session.messages || []),
+        ...(input.metadata?.resumeJob === true
+          ? []
+          : (stripAsyncSystemStatus(input.userText)
+            ? [{ role: 'user' as const, content: stripAsyncSystemStatus(input.userText) }]
+            : [])),
+      ];
+    try {
+      const saved = this.saveSession(session, input, [
+        ...baseMessages,
+        { role: 'assistant', content: text },
+      ], {});
+      return saved.messages;
+    } catch {
+      return undefined;
+    }
   }
 
   private failedResult(input: AgentTurnInput, code: string, message: string, extra: Partial<AgentTurnResult> = {}): AgentTurnResult {

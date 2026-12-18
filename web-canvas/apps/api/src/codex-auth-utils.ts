@@ -300,11 +300,11 @@ function parsePositiveInteger(value: unknown): number | undefined {
   const parsed =
     typeof value === "number"
       ? value
-      : typeof value === "string"
-        ? Number.parseInt(value.trim(), 10)
+      : typeof value === "string" && /^\d+$/u.test(value.trim())
+        ? Number(value.trim())
         : Number.NaN;
 
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function stringValue(value: unknown): string | undefined {

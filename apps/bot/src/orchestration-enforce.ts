@@ -43,6 +43,7 @@ import { SunoHistoryCapabilityHandler, SunoReplayCapabilityHandler, SunoReplaceS
 import { HelpCapabilityHandler, ModelCapabilitySetCapabilityHandler, ModelCatalogCapabilityHandler, PromptCapabilityHandler, SearchCapabilityHandler, TemplateListCapabilityHandler, TtsCapabilityHandler } from './capability-basic.js';
 import type { ApprovalRuntime } from './approval-runtime.js';
 import { pendingSessionKey, type PendingJobRecord, type PendingJobStore } from './pending-job-store.js';
+import { withSessionOperation } from './session-operation-queue.js';
 
 export interface OrchestrationProgressEvent {
   type: 'plan';
@@ -155,6 +156,7 @@ export class OrchestrationEnforcer {
      * 尽力而为：抛错由调用方吞掉，不影响清屏。
      */
     onSessionClear?: (input: { sessionId: string; chatType: 'group' | 'private'; groupId?: string; userId: string }) => void | Promise<void>;
+    clearAgentSession?: (sessionId: string) => void | Promise<void>;
     /**
      * 模型能力描述（2026-11-16）：model.catalog.list 输出带能力标注，主脑据此决定用哪个模型，
      * 而不是靠猜。由 start.ts 注入 registry.resolve 结果（含来源：override/learned/builtin/unknown）。
@@ -226,16 +228,19 @@ export class OrchestrationEnforcer {
         const sessionId = chatType === 'group'
           ? 'group:' + String(invocation.request.chat.groupId ?? '') + ':' + invocation.request.user.qq
           : 'private:' + invocation.request.user.qq;
-        // Harness Memory Layer：清屏前把会话尾巴交给记忆层收尾固化（尽力而为，失败不影响清屏）。
-        try {
-          await Promise.resolve(this.options.onSessionClear?.({
-            sessionId,
-            chatType,
-            ...(chatType === 'group' ? { groupId: String(invocation.request.chat.groupId ?? '') } : {}),
-            userId: invocation.request.user.qq,
-          }));
-        } catch { /* 尽力而为 */ }
-        this.options.app.sessions?.clear?.(sessionId);
+        await withSessionOperation(sessionId, async () => {
+          // Agent turn 会话保存与清除共用同一把按会话锁，避免清理后旧回合重新写入。
+          try {
+            await Promise.resolve(this.options.onSessionClear?.({
+              sessionId,
+              chatType,
+              ...(chatType === 'group' ? { groupId: String(invocation.request.chat.groupId ?? '') } : {}),
+              userId: invocation.request.user.qq,
+            }));
+          } catch { /* 尽力而为 */ }
+          this.options.app.sessions?.clear?.(sessionId);
+          await this.options.clearAgentSession?.(sessionId);
+        });
         return {
           jobId: invocation.plan.planId,
           stepId: invocation.step.id,

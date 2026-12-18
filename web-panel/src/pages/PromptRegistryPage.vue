@@ -70,25 +70,28 @@ async function refresh() {
 }
 
 function startEdit(entry: PromptEntry) {
-    if (!entry.editable) return;
+    if (!entry.editable || saving.value) return;
     editingId.value = entry.id;
     editingContent.value = entry.content;
     flash.value = '';
 }
 
 function cancelEdit() {
+    if (saving.value) return;
     editingId.value = null;
     editingContent.value = '';
 }
 
 async function saveEdit() {
-    if (!editingId.value) return;
+    if (!editingId.value || saving.value) return;
+    const id = editingId.value;
+    const content = editingContent.value;
     saving.value = true;
     error.value = '';
     // 面板里若有其他页面的未保存改动，回刷后会被服务端最新配置替换——如实提示。
     const hadUnsaved = configStore.dirty;
     try {
-        const res = await client.post('/prompts/update', { id: editingId.value, content: editingContent.value });
+        const res = await client.post('/prompts/update', { id, content });
         await configStore.fetchConfig();
         flash.value = `已保存 · r${res.data.revision} · ${res.data.hotReload === 'next_turn' ? '下一轮对话自动生效' : '需重启'}`
             + (hadUnsaved ? '；面板其他页面的未保存改动已按服务端最新配置刷新' : '');
@@ -103,7 +106,7 @@ async function saveEdit() {
 }
 
 async function resetEntry(entry: PromptEntry) {
-    if (!entry.editable || !window.confirm(`确定还原「${entry.title}」为出厂默认？`)) return;
+    if (!entry.editable || saving.value || !window.confirm(`确定还原「${entry.title}」为出厂默认？`)) return;
     saving.value = true;
     const hadUnsaved = configStore.dirty;
     try {
@@ -119,9 +122,28 @@ async function resetEntry(entry: PromptEntry) {
     }
 }
 
-function copyContent(text: string) {
-    void navigator.clipboard.writeText(text);
-    flash.value = '已复制到剪贴板';
+async function copyContent(text: string) {
+    try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else {
+            const textarea = document.createElement('textarea');
+            textarea.value = text;
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            try {
+                textarea.select();
+                if (!document.execCommand('copy')) throw new Error('浏览器拒绝复制');
+            } finally {
+                document.body.removeChild(textarea);
+            }
+        }
+        error.value = '';
+        flash.value = '已复制到剪贴板';
+    } catch (e: any) {
+        flash.value = '';
+        error.value = '复制失败：' + (e?.message || e || '浏览器未授权剪贴板');
+    }
 }
 
 onMounted(() => {
@@ -149,7 +171,7 @@ onMounted(() => {
           @click="filterCategory = cat">{{ cat }}</button>
       </div>
       <span class="text-xs text-[color:var(--ink-3)] ml-auto">{{ filtered.length }} 项</span>
-      <button class="btn-outline text-xs" @click="refresh" :disabled="loading">{{ loading ? '刷新中…' : '刷新' }}</button>
+      <button class="btn-outline text-xs" @click="refresh" :disabled="loading || saving">{{ loading ? '刷新中…' : '刷新' }}</button>
     </div>
 
     <p v-if="flash" class="mb-3 text-xs status-good rounded-lg px-3 py-2" style="background: var(--good-soft);">
@@ -178,8 +200,8 @@ onMounted(() => {
               {{ entry.hotReload === 'next_turn' ? '↻ 热重载' : '⚠ 需重启' }}
             </span>
             <div class="flex gap-1.5 justify-end">
-              <button v-if="entry.editable && editingId !== entry.id" class="btn-outline text-xs" @click="startEdit(entry)">编辑</button>
-              <button v-if="entry.editable" class="btn-outline text-xs opacity-50" @click="resetEntry(entry)">还原</button>
+              <button v-if="entry.editable && editingId !== entry.id" class="btn-outline text-xs" :disabled="saving" @click="startEdit(entry)">编辑</button>
+              <button v-if="entry.editable" class="btn-outline text-xs opacity-50" :disabled="saving" @click="resetEntry(entry)">还原</button>
               <button class="btn-outline text-xs opacity-50" @click="copyContent(entry.content)">复制</button>
             </div>
           </div>
@@ -205,7 +227,7 @@ onMounted(() => {
             <button class="btn-primary text-xs" @click="saveEdit" :disabled="saving">
               {{ saving ? '保存中…' : '保存（热重载）' }}
             </button>
-            <button class="btn-outline text-xs" @click="cancelEdit">取消</button>
+            <button class="btn-outline text-xs" :disabled="saving" @click="cancelEdit">取消</button>
             <span class="text-xs text-[color:var(--ink-3)] ml-auto">{{ editingContent.length }} 字符</span>
           </div>
         </div>

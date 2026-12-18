@@ -53,5 +53,13 @@
   },
   "optionalDependencies": {
     "sharp": "^0.35.3"
+  },
+  "overrides": {
+    "exceljs": {
+      "unzipper": "^0.12.5"
+    },
+    "pptxgenjs": {
+      "image-size": "^2.4.0"
+    }
   }
 }

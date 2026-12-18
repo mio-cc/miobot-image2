@@ -215,3 +215,29 @@ test('image module: artifactsToSendableImages preserves order and kind conversio
   ]);
   assert.deepEqual(images, ['base64://a', 'https://example.test/b.png', 'base64://c']);
 });
+
+for (const operation of ['generate', 'edit']) {
+  test(`image module: ${operation} rejects empty or malformed upstream artifacts before replying`, async () => {
+    for (const images of [[], undefined, [{ kind: 'url', data: '   ', index: 0 }], [{ kind: 'base64', data: '', index: 0 }], [null]]) {
+      const llm = new FakeLlm();
+      const reply = new FakeReply();
+      llm.generateResponse = llm.editResponse = { images, status: 200, raw: {} };
+      const module = new ImageModule({ llm, reply, imageModel: 'gpt-image-2' });
+      await assert.rejects(
+        module[operation]({ rawPrompt: '画猫', images: ['base64://input'], context: { chatType: 'private', senderId: 42 } }),
+        (error) => error.operation === operation && error.normalized.code === 'invalid_image_response' && error.normalized.retryable === false,
+      );
+      assert.equal(llm.calls.length, 1, 'an unusable response must not trigger another paid generation');
+      assert.equal(reply.calls.length, 0);
+    }
+  });
+
+  test(`image module: ${operation} normalizes invalid timeout overrides`, async () => {
+    const llm = new FakeLlm();
+    const module = new ImageModule({ llm, imageModel: 'gpt-image-2', imageTimeoutMs: 1200, editTimeoutMs: 2300 });
+    for (const timeoutMs of [-1, NaN, Infinity, 0.5]) {
+      await module[operation]({ rawPrompt: '画猫', images: ['base64://input'], timeoutMs });
+      assert.equal(llm.calls.at(-1).request.timeoutMs, operation === 'generate' ? 1200 : 2300);
+    }
+  });
+}

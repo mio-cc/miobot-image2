@@ -120,6 +120,165 @@ export interface RunningBot {
 }
 
 /**
+ * A terminal tool job is safe to remove from the session checkpoint only after
+ * the result has been handed to the outbound delivery path. In particular,
+ * succeeded describes the tool, not the delivery of its follow-up reply.
+ */
+export function hasConfirmedAgentJobDelivery(job: Pick<ToolJobRecord, 'deliveredAt'> | undefined): boolean {
+  return Boolean(job?.deliveredAt);
+}
+
+/** Keep an unconfirmed terminal job attached to its session for a later restart. */
+export function shouldRetainAgentJobForRecovery(job: Pick<ToolJobRecord, 'status' | 'deliveredAt'> | undefined): boolean {
+  return Boolean(job && !hasConfirmedAgentJobDelivery(job) && job.status !== 'cancelled');
+}
+
+export type AgentJobResumeAttemptOutcome = 'delivered' | 'uncertain' | 'cancelled' | 'retryable' | 'waiting';
+
+export interface AgentJobResumeRetrySnapshot {
+  attempts: number;
+  inFlight: boolean;
+  retryScheduled: boolean;
+  exhausted: boolean;
+  uncertain: boolean;
+}
+
+export interface AgentJobResumeRetryControllerOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  setTimeout?: (callback: () => void, delayMs: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+  onExhausted?: (input: { jobId: string; attempts: number }) => void;
+}
+
+/**
+ * A small in-memory retry gate for post-completion delivery. The gate is keyed
+ * by jobId, releases after a definite failure, and stops after a finite number
+ * of attempts. `waiting` does not consume an attempt, which lets a later
+ * adapter open event resume work after a delayed connection.
+ */
+export function createAgentJobResumeRetryController(options: AgentJobResumeRetryControllerOptions = {}) {
+  type State = AgentJobResumeRetrySnapshot & {
+    operation?: () => AgentJobResumeAttemptOutcome | Promise<AgentJobResumeAttemptOutcome>;
+    retryTimer?: unknown;
+  };
+  const maxAttempts = Math.max(1, Math.trunc(Number(options.maxAttempts) || 5));
+  const baseDelayMs = Math.max(0, Math.trunc(Number(options.baseDelayMs) || 5000));
+  const maxDelayMs = Math.max(baseDelayMs, Math.trunc(Number(options.maxDelayMs) || 60_000));
+  const schedule = options.setTimeout || ((callback: () => void, delayMs: number) => {
+    const timer = setTimeout(callback, delayMs);
+    timer.unref?.();
+    return timer;
+  });
+  const cancel = options.clearTimeout || ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const states = new Map<string, State>();
+
+  const clearTimer = (state: State): void => {
+    if (!state.retryScheduled) return;
+    if (state.retryTimer !== undefined) cancel(state.retryTimer);
+    state.retryTimer = undefined;
+    state.retryScheduled = false;
+  };
+  const markExhausted = (jobId: string, state: State): void => {
+    if (state.exhausted) return;
+    state.exhausted = true;
+    clearTimer(state);
+    try { options.onExhausted?.({ jobId, attempts: state.attempts }); } catch { /* logging must not affect recovery */ }
+  };
+
+  const finish = (jobId: string, state: State, outcome: AgentJobResumeAttemptOutcome): void => {
+    const current = states.get(jobId);
+    if (current !== state) return;
+    state.inFlight = false;
+    if (outcome === 'delivered' || outcome === 'cancelled') {
+      clearTimer(state);
+      states.delete(jobId);
+      return;
+    }
+    if (outcome === 'uncertain') {
+      // An uncertain transport result may already have reached QQ. Keep a
+      // terminal in-memory lock until the durable deliveredAt check clears it.
+      state.uncertain = true;
+      state.exhausted = true;
+      clearTimer(state);
+      return;
+    }
+    if (outcome === 'waiting') {
+      // The attempt never reached the model or transport, so it must not use
+      // the finite retry budget. The next adapter open will call run again.
+      state.attempts = Math.max(0, state.attempts - 1);
+      return;
+    }
+    if (state.attempts >= maxAttempts) {
+      markExhausted(jobId, state);
+      return;
+    }
+    const delayMs = getAgentJobResumeRetryDelay(state.attempts, baseDelayMs, maxDelayMs);
+    state.retryScheduled = true;
+    state.retryTimer = schedule(() => {
+      const currentState = states.get(jobId);
+      if (currentState !== state || state.uncertain || state.exhausted) return;
+      state.retryScheduled = false;
+      state.retryTimer = undefined;
+      const operation = state.operation;
+      if (operation) void run(jobId, operation);
+    }, delayMs);
+  };
+
+  const run = (jobIdInput: string, operation: () => AgentJobResumeAttemptOutcome | Promise<AgentJobResumeAttemptOutcome>): boolean => {
+    const jobId = String(jobIdInput);
+    let state = states.get(jobId);
+    if (!state) {
+      state = { attempts: 0, inFlight: false, retryScheduled: false, exhausted: false, uncertain: false };
+      states.set(jobId, state);
+    }
+    if (state.inFlight || state.retryScheduled || state.exhausted || state.uncertain) return false;
+    if (state.attempts >= maxAttempts) {
+      markExhausted(jobId, state);
+      return false;
+    }
+    state.operation = operation;
+    state.attempts += 1;
+    state.inFlight = true;
+    void (async () => {
+      let outcome: AgentJobResumeAttemptOutcome = 'retryable';
+      try { outcome = await operation(); } catch { /* definite model/transport failure */ }
+      finish(jobId, state!, outcome);
+    })();
+    return true;
+  };
+
+  return {
+    run,
+    has: (jobIdInput: string): boolean => states.has(String(jobIdInput)),
+    clear: (jobIdInput: string): void => {
+      const jobId = String(jobIdInput);
+      const state = states.get(jobId);
+      if (!state) return;
+      clearTimer(state);
+      states.delete(jobId);
+    },
+    clearAll: (): void => {
+      for (const state of states.values()) clearTimer(state);
+      states.clear();
+    },
+    snapshot: (jobIdInput: string): AgentJobResumeRetrySnapshot | undefined => {
+      const state = states.get(String(jobIdInput));
+      if (!state) return undefined;
+      return { attempts: state.attempts, inFlight: state.inFlight, retryScheduled: state.retryScheduled, exhausted: state.exhausted, uncertain: state.uncertain };
+    },
+  };
+}
+
+export function getAgentJobResumeRetryDelay(attempt: number, baseDelayMs = 5000, maxDelayMs = 60_000): number {
+  const normalizedAttempt = Math.max(1, Math.trunc(Number(attempt) || 1));
+  const base = Math.max(0, Math.trunc(Number(baseDelayMs) || 0));
+  const cap = Math.max(base, Math.trunc(Number(maxDelayMs) || base));
+  return Math.min(cap, base * (2 ** (normalizedAttempt - 1)));
+}
+
+/**
  * 启动 bot(v2 新架构):配置 → ModelClient(已加固方言/能力/规整) → AgentRuntime → runtime → 连 Napcat。
  * 与旧 scripts/bot-runtime.mjs 并行,互不影响;验证通过后再让 miobot-service 指向它。
  */
@@ -757,7 +916,6 @@ const memoryService = memoryBackend === 'qdrant'
   let jobRecoveryService: JobRecoveryService | undefined;
   let resumeAgentApproval: ((approval: { approvalId: string; status: string }) => Promise<void>) | undefined;
   let resumeAgentJob: ((job: ToolJobRecord) => Promise<void>) | undefined;
-  const resumedAgentJobs = new Set<string>();
   const resumedAgentApprovals = new Set<string>();
   let approvalPersistQueue: Promise<void> = Promise.resolve();
   const approvalFile = process.env.MIOBOT_APPROVAL_FILE || path.join(dataDir, 'orchestration-approvals.json');
@@ -1386,9 +1544,19 @@ const memoryService = memoryBackend === 'qdrant'
       logger?.warn('会话收尾固化异常（不影响清屏）', { error: String((error as Error)?.message || error) });
     }
   };
+  // 清理回调默认直接删除；Agent host 创建后替换为会等待 Shadow 回合收尾的版本。
+  // orchestrationEnforcer 在 agentHost 之前装配，所以这里用可更新闭包避免初始化顺序问题。
+  let waitAgentSession = async (_sessionId: string): Promise<void> => undefined;
+  let clearAgentSession = async (sessionId: string): Promise<void> => {
+    agentSessions.delete(sessionId);
+  };
 
   const orchestrationEnforcer = new OrchestrationEnforcer({
-    onSessionClear: (input) => consolidateSessionMemory(input),
+    onSessionClear: async (input) => {
+      await waitAgentSession(input.sessionId);
+      await consolidateSessionMemory(input);
+    },
+    clearAgentSession: (sessionId) => clearAgentSession(sessionId),
     // 目录能力标注：主脑看目录就知道每个模型「能干什么、结论从哪来」，不用靠猜名字。
     describeModelCapability: (model, nodeIndex) => {
       const node = getConfig().llm.apiKeys?.[nodeIndex];
@@ -1743,24 +1911,28 @@ const memoryService = memoryBackend === 'qdrant'
       logger.warn('agent job dead-letter write failed', { jobId: job.jobId, error: String((error as Error)?.message || error) });
     }
   };
+  const resumedAgentJobs = createAgentJobResumeRetryController({
+    maxAttempts: Math.max(1, Math.trunc(Number(process.env.MIOBOT_AGENT_JOB_RESUME_MAX_ATTEMPTS) || 5)),
+    baseDelayMs: Math.max(0, Math.trunc(Number(process.env.MIOBOT_AGENT_JOB_RESUME_RETRY_DELAY_MS) || 5000)),
+    maxDelayMs: Math.max(1000, Math.trunc(Number(process.env.MIOBOT_AGENT_JOB_RESUME_RETRY_MAX_DELAY_MS) || 60_000)),
+    onExhausted: ({ jobId, attempts }) => {
+      const job = toolJobRuntime.get(jobId);
+      if (job && !job.deliveredAt && job.status !== 'cancelled') recordAgentJobDeadLetter(job, `resume_retry_exhausted:${attempts}`);
+      logger.warn('agent tool job resume retries exhausted', { jobId, attempts });
+    },
+  });
+  // Assigned after resumeAgentJob is assembled; ToolJobRuntime may complete a
+  // fast job before the adapter has opened, so keep the callback replaceable.
+  let queueAgentJobResume: (job: ToolJobRecord, onSettled?: () => void) => void = () => undefined;
   toolJobRuntime = new ToolJobRuntime({
     filePath: process.env.MIOBOT_TOOL_JOB_FILE || path.join(dataDir, 'agent-tool-jobs.json'),
     maxRecords: 2000,
     onComplete: (job) => {
-      if (job.status === 'queued' || resumedAgentJobs.has(job.jobId)) return;
-      resumedAgentJobs.add(job.jobId);
+      if (job.status === 'queued') return;
       const queueKey = agentToolQueueKey(job.sessionKey, job.toolName);
       const state = agentToolQueues.get(queueKey);
       if (state?.activeJobId === job.jobId) state.activeJobId = undefined;
-      void (async () => {
-        try {
-          await resumeAgentJob?.(job);
-        } catch (error) {
-          logger.warn('agent tool job resume failed', { jobId: job.jobId, error: String((error as Error)?.message || error) });
-        } finally {
-          startQueuedAgentToolJob(queueKey);
-        }
-      })();
+      queueAgentJobResume(job, () => startQueuedAgentToolJob(queueKey));
     },
     onError: (error) => logger.warn('tool job persistence failed', { error: String((error as Error)?.message || error) }),
   });
@@ -2000,6 +2172,8 @@ const memoryService = memoryBackend === 'qdrant'
       logger,
     },
   });
+  waitAgentSession = (sessionId) => agentHost.waitForSession(sessionId);
+  clearAgentSession = (sessionId) => agentHost.clearSession(sessionId);
 
   // 记忆命中组装（从 runtime 注入回调里抽出，供正常回合与续跑回合共用）。
   const buildMemoryContext = async (input: {
@@ -2179,7 +2353,9 @@ const memoryService = memoryBackend === 'qdrant'
         .filter(Boolean);
     },
     // 会话收尾固化：委托共享实现（真身在 agentSessions，编排 session.clear 与旧命令路径共用）。
-    consolidateSession: (input) => consolidateSessionMemory({ ...input }),
+    consolidateSession: (input) => consolidateSessionMemory({ ...input, legacyTurns: input.turns }),
+    waitAgentSession: (sessionId) => waitAgentSession(sessionId),
+    clearAgentSession: (sessionId) => clearAgentSession(sessionId),
     agentRuntime: async (input) => {
       const cfg = getConfig();
       const mode = cfg.agent?.enabled ? cfg.agent.mode : 'off';
@@ -2501,6 +2677,13 @@ const memoryService = memoryBackend === 'qdrant'
     const userRole = agentUserRole(cfg, userId);
     const outcome = await agentHost({
       text: '审批结果已确定，请根据工具结果继续完成原操作。',
+      // Approval continuation is an internal resume turn. The marker keeps it
+      // from consuming an unrelated pending async job, while agent-loop uses
+      // the existing resumeJob metadata to keep the notification out of the
+      // applicant's ordinary user history.
+      resumeJob: true,
+      resumeJobId: 'approval:' + approval.approvalId,
+      systemNotices: ['审批结果已确定，请根据工具结果继续完成原操作。'],
       chatType,
       ...(groupId !== undefined ? { groupId } : {}),
       userId,
@@ -2649,20 +2832,20 @@ const memoryService = memoryBackend === 'qdrant'
     });
     if (!outcome.handled) {
       recordAgentJobDeadLetter(job, 'resume_not_handled:' + String(outcome.reason || 'unknown'));
-      toolJobRuntime.markDelivered(job.jobId);
       logger.warn('agent tool job resume not handled', { jobId: job.jobId, reason: outcome.reason });
       if (jobFailed) {
-        await runtime.sendAgentOutcome({
+        const fallbackDelivery = await runtime.sendAgentOutcome({
           chatType,
           ...(groupId !== undefined ? { groupId } : {}),
           userId,
           text: '这次生成任务没有完成，请稍后再试。',
           reason: 'agent_job_failed',
         });
+        if (fallbackDelivery.handled) toolJobRuntime.markDelivered(job.jobId);
       }
       return;
     }
-    await runtime.sendAgentOutcome({
+    const delivery = await runtime.sendAgentOutcome({
       chatType,
       ...(groupId !== undefined ? { groupId } : {}),
       userId,
@@ -2670,58 +2853,137 @@ const memoryService = memoryBackend === 'qdrant'
       ...(outcome.replyPlan ? { replyPlan: outcome.replyPlan } : {}),
       ...(outcome.reason ? { reason: outcome.reason } : {}),
     });
+    if (!delivery.handled) {
+      recordAgentJobDeadLetter(job, 'resume_delivery_failed:' + String(delivery.reason || 'unknown'));
+      logger.warn('agent tool job delivery failed; leaving it recoverable', { jobId: job.jobId, reason: delivery.reason });
+      return;
+    }
     toolJobRuntime.markDelivered(job.jobId);
   };
-  const recoverInterruptedToolJob = async (job: ToolJobRecord, attempt = 0): Promise<void> => {
+  queueAgentJobResume = (job, onSettled) => {
+    const jobId = String(job.jobId);
+    const current = toolJobRuntime.get(jobId);
+    const notifySettled = (() => {
+      let called = false;
+      return () => {
+        if (called) return;
+        called = true;
+        try { onSettled?.(); } catch { /* queue bookkeeping must not affect recovery */ }
+      };
+    })();
+    if (!current || current.deliveredAt || current.status === 'cancelled') {
+      resumedAgentJobs.clear(jobId);
+      notifySettled();
+      return;
+    }
+    // A completed job can wait in memory while Napcat is offline. Do not
+    // consume retry budget until a later adapter open starts a real attempt.
+    if (!adapter.getConnectionSnapshot().connected) {
+      notifySettled();
+      return;
+    }
+    const accepted = resumedAgentJobs.run(jobId, async () => {
+      try {
+        const latest = toolJobRuntime.get(jobId);
+        if (!latest || latest.deliveredAt) return 'delivered';
+        if (latest.status === 'cancelled') return 'cancelled';
+        if (!adapter.getConnectionSnapshot().connected) return 'waiting';
+        if (!resumeAgentJob) return 'retryable';
+        await resumeAgentJob(latest);
+      } catch (error) {
+        logger.warn('agent tool job resume failed', { jobId, error: String((error as Error)?.message || error) });
+        return 'retryable';
+      } finally {
+        notifySettled();
+      }
+      const after = toolJobRuntime.get(jobId);
+      if (!after || after.deliveredAt) return after ? 'delivered' : 'cancelled';
+      if (after.status === 'cancelled') return 'cancelled';
+      // resumeAgentJob returns normally for a definite model or send failure;
+      // let the controller release the lock and apply bounded backoff.
+      return 'retryable';
+    });
+    if (!accepted) notifySettled();
+  };
+
+  const interruptedProbeInFlight = new Set<string>();
+  const interruptedProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const clearInterruptedProbeState = (jobId: string): void => {
+    const timer = interruptedProbeTimers.get(jobId);
+    if (timer) clearTimeout(timer);
+    interruptedProbeTimers.delete(jobId);
+    interruptedProbeInFlight.delete(jobId);
+  };
+  const recoverInterruptedToolJob = async (job: ToolJobRecord, attempt = 0, forceProbe = false): Promise<void> => {
+    const jobId = String(job.jobId);
     attempt = Math.max(attempt, Math.max(0, Math.trunc(Number(job.probeAttempts) || 0)));
     // R15/V-2②：恢复通道投递幂等与取消前置——已投递/已取消的 job 不再进入恢复投递
     //（与 suno 迟到投递轮询器通过 deliveredAt 互斥，防双投递）。
-    const currentJob = toolJobRuntime.snapshot().find((record) => record.jobId === job.jobId);
-    if (currentJob?.deliveredAt || currentJob?.status === 'cancelled') {
-      logger.info('agent tool job resume skipped (delivered or cancelled)', { jobId: job.jobId, status: currentJob?.status, delivered: Boolean(currentJob?.deliveredAt) });
+    const currentJob = toolJobRuntime.get(jobId);
+    if (!currentJob || currentJob.deliveredAt || currentJob.status === 'cancelled') {
+      clearInterruptedProbeState(jobId);
+      logger.info('agent tool job resume skipped (delivered or cancelled)', { jobId, status: currentJob?.status, delivered: Boolean(currentJob?.deliveredAt) });
       return;
     }
-    const finish = async (record: ToolJobRecord | undefined) => {
-      if (!record || resumedAgentJobs.has(record.jobId)) return;
-      resumedAgentJobs.add(record.jobId);
-      await resumeAgentJob?.(record);
+    if (interruptedProbeInFlight.has(jobId)) return;
+    const pendingProbeTimer = interruptedProbeTimers.get(jobId);
+    if (pendingProbeTimer) {
+      if (!forceProbe) return;
+      clearTimeout(pendingProbeTimer);
+      interruptedProbeTimers.delete(jobId);
+    }
+    const finish = (record: ToolJobRecord | undefined): void => {
+      if (record) queueAgentJobResume(record);
     };
     if (job.error?.code !== 'tool_job_interrupted' || !job.externalTaskIds.length || !orchestrationEnforcer.probeExternalTask) {
-      await finish(job);
+      finish(currentJob);
       return;
     }
-    let probe;
-    for (const taskId of job.externalTaskIds) {
-      probe = await orchestrationEnforcer.probeExternalTask(job.toolName, taskId);
-      if (probe) break;
+    interruptedProbeInFlight.add(jobId);
+    try {
+      let probe;
+      try {
+        for (const taskId of job.externalTaskIds) {
+          probe = await orchestrationEnforcer.probeExternalTask(job.toolName, taskId);
+          if (probe) break;
+        }
+      } catch (error) {
+        logger.warn('agent tool job probe failed', { jobId, error: String((error as Error)?.message || error) });
+        finish(currentJob);
+        return;
+      }
+      if (probe?.status === 'running' && attempt < 20) {
+        const nextAttempt = toolJobRuntime.recordProbeAttempt(jobId);
+        const timer = setTimeout(() => {
+          interruptedProbeTimers.delete(jobId);
+          void recoverInterruptedToolJob(job, nextAttempt).catch((error) => logger.warn('agent tool job probe failed', { jobId, error: String((error as Error)?.message || error) }));
+        }, 30_000);
+        timer.unref?.();
+        interruptedProbeTimers.set(jobId, timer);
+        return;
+      }
+      if (probe?.status === 'success') {
+        const result = toolSuccess(job.callId, job.toolName, {
+          jobId,
+          outputs: (probe.outputs || []) as any,
+        });
+        finish(toolJobRuntime.reconcileInterrupted(jobId, result));
+        return;
+      }
+      if (probe?.status === 'failed') {
+        const result = toolFailure(job.callId, makeToolError({
+          code: 'tool_execution_failed',
+          message: probe.error || '异步任务执行失败。',
+          callId: job.callId,
+          toolName: job.toolName,
+        }), { toolName: job.toolName });
+        finish(toolJobRuntime.reconcileInterrupted(jobId, result));
+        return;
+      }
+      finish(currentJob);
+    } finally {
+      interruptedProbeInFlight.delete(jobId);
     }
-    if (probe?.status === 'running' && attempt < 20) {
-      const nextAttempt = toolJobRuntime.recordProbeAttempt(job.jobId);
-      const timer = setTimeout(() => {
-        void recoverInterruptedToolJob(job, nextAttempt).catch((error) => logger.warn('agent tool job probe failed', { jobId: job.jobId, error: String((error as Error)?.message || error) }));
-      }, 30_000);
-      timer.unref?.();
-      return;
-    }
-    if (probe?.status === 'success') {
-      const result = toolSuccess(job.callId, job.toolName, {
-        jobId: job.jobId,
-        outputs: (probe.outputs || []) as any,
-      });
-      await finish(toolJobRuntime.reconcileInterrupted(job.jobId, result));
-      return;
-    }
-    if (probe?.status === 'failed') {
-      const result = toolFailure(job.callId, makeToolError({
-        code: 'tool_execution_failed',
-        message: probe.error || '异步任务执行失败。',
-        callId: job.callId,
-        toolName: job.toolName,
-      }), { toolName: job.toolName });
-      await finish(toolJobRuntime.reconcileInterrupted(job.jobId, result));
-      return;
-    }
-    await finish(job);
   };
   const waitForAdapterConnected = async (timeoutMs = 60000): Promise<void> => {
     const deadline = Date.now() + timeoutMs;
@@ -2730,9 +2992,9 @@ const memoryService = memoryBackend === 'qdrant'
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   };
-  void (async () => {
-    try {
-      await waitForAdapterConnected();
+  const scanAgentJobRecovery = async (waitForConnection: boolean, forceProbe = false): Promise<void> => {
+      if (waitForConnection) await waitForAdapterConnected();
+      else if (!adapter.getConnectionSnapshot().connected) return;
       const broker = approvalRuntime.getBroker();
       broker.expire();
       for (const session of agentSessions.snapshot()) {
@@ -2744,37 +3006,46 @@ const memoryService = memoryBackend === 'qdrant'
           await resumeAgentApproval?.(current);
         }
       }
+      const sessions = agentSessions.snapshot();
       for (const job of toolJobRuntime.snapshot()) {
-        if (job.deliveredAt || job.status === 'running' || job.status === 'queued' || resumedAgentJobs.has(job.jobId)) continue;
-        const hasPendingSession = agentSessions.snapshot().some((session) =>
+        if (job.deliveredAt || job.status === 'cancelled') {
+          resumedAgentJobs.clear(job.jobId);
+          clearInterruptedProbeState(job.jobId);
+          continue;
+        }
+        if (job.status === 'running' || job.status === 'queued') continue;
+        const hasPendingSession = sessions.some((session) =>
           session.pendingJobs?.some((pending) => pending.jobId === job.jobId),
         );
         if (!hasPendingSession) continue;
-        // 旧版本没有 deliveredAt。已成功的 job 不能因为 session 里还残留 pending 记录就再次发送；
-        // failed job 需要一次用户说明，交给 resumeAgentJob 的 jobFailed 分支处理，避免静默消失。
+        // deliveredAt 是投递确认账本；未确认的成功 job 也要尝试续跑，避免进程
+        // 在渲染完成和消息送达之间退出时丢掉结果。
         if (job.status === 'succeeded') {
-          recordAgentJobDeadLetter(job, 'terminal_job_not_replayed_after_restart');
-          toolJobRuntime.markDelivered(job.jobId);
-          logger.warn('terminal agent job not replayed after restart', { jobId: job.jobId, toolName: job.toolName, status: job.status });
+          if (!resumedAgentJobs.has(job.jobId)) logger.info('retrying unconfirmed terminal agent job after restart', { jobId: job.jobId, toolName: job.toolName, status: job.status });
+          queueAgentJobResume(job);
           continue;
         }
         if (job.status === 'failed' && job.error?.code !== 'tool_job_interrupted') {
-          recordAgentJobDeadLetter(job, 'terminal_failed_job_notify_after_restart');
-          logger.warn('terminal failed agent job notify after restart', { jobId: job.jobId, toolName: job.toolName, status: job.status });
-          await resumeAgentJob?.(job);
+          if (!resumedAgentJobs.has(job.jobId)) recordAgentJobDeadLetter(job, 'terminal_failed_job_notify_after_restart');
+          if (!resumedAgentJobs.has(job.jobId)) logger.warn('terminal failed agent job notify after restart', { jobId: job.jobId, toolName: job.toolName, status: job.status });
+          queueAgentJobResume(job);
           continue;
         }
-        await recoverInterruptedToolJob(job);
+        await recoverInterruptedToolJob(job, 0, forceProbe);
       }
       // 清理旧版本/已投递 job 留在 session.pendingJobs 里的死记录，防止下一次重启或 resume 再次拾取。
       const jobRecords = new Map(toolJobRuntime.snapshot().map((job) => [job.jobId, job]));
       let cleanedSessions = 0;
-      for (const session of agentSessions.snapshot()) {
+      for (const session of sessions) {
         const pendingJobs = session.pendingJobs || [];
         if (!pendingJobs.length) continue;
         const stale = pendingJobs.filter((pending) => {
           const record = jobRecords.get(pending.jobId);
-          return Boolean(record && (record.deliveredAt || record.status === 'succeeded' || record.status === 'failed' || record.status === 'cancelled' || record.status === 'expired'));
+          // A terminal tool status says that execution finished. It does not
+          // confirm that the follow-up message reached the user. Keep every
+          // unconfirmed record recoverable; an explicit cancellation is the
+          // only terminal state that is safe to discard without delivery.
+          return Boolean(record && !shouldRetainAgentJobForRecovery(record));
         });
         if (!stale.length) continue;
         const staleIds = new Set(stale.map((job) => job.jobId));
@@ -2789,10 +3060,16 @@ const memoryService = memoryBackend === 'qdrant'
         cleanedSessions += 1;
       }
       if (cleanedSessions) logger.info('agent stale pending jobs cleaned', { sessions: cleanedSessions });
-    } catch (error) {
+  };
+  let activeAgentRecoveryScan: Promise<void> | undefined;
+  const requestAgentJobRecoveryScan = (waitForConnection: boolean, forceProbe = false): void => {
+    if (activeAgentRecoveryScan) return;
+    const scan = scanAgentJobRecovery(waitForConnection, forceProbe).catch((error) => {
       logger.warn('persisted agent recovery failed', { error: String((error as Error)?.message || error) });
-    }
-  })();
+    });
+    activeAgentRecoveryScan = scan.finally(() => { activeAgentRecoveryScan = undefined; });
+  };
+  requestAgentJobRecoveryScan(true);
   // 运行期队列快照（2026-11-19）：每 5s 写一次 data/runtime-queues.json，面板读它。
   // 用 unref 定时器，不阻止进程退出；单次采样失败不影响主链路。
   {
@@ -2869,6 +3146,10 @@ const memoryService = memoryBackend === 'qdrant'
   adapter.on('open', () => {
     logger.info('bot connected to napcat', { wsUrl: nap.wsUrl });
     jobRecoveryService?.start();
+    // Initial recovery may have timed out while Napcat was still offline.
+    // Every later open, including an automatic reconnect, re-scans terminal
+    // ToolJobRuntime records; the retry controller makes this jobId-idempotent.
+    requestAgentJobRecoveryScan(false, true);
   });
   adapter.on('close', (data) => { logger.warn('napcat connection closed', data as Record<string, unknown>); });
   adapter.on('error', (error) => {
@@ -2901,35 +3182,50 @@ const memoryService = memoryBackend === 'qdrant'
 
   // T2.5：stop 改为异步——退出前 flush 审批/待办持久化队列（最多等 3s），
   // 避免进程退出杀死排队中的原子写（重动后丢最后一条审批/任务状态）。
-  const stop = async (): Promise<void> => {
-    if (cleanupTimer) clearInterval(cleanupTimer);
-    clearInterval(retentionTimer);
-    clearInterval(fileCleanupTimer);
-    clearInterval(sessionPersistTimer);
-    scheduler.stop();
-    auditService.stop();
-    approvalActionConsumer.stop();
-    capabilityTestConsumer.stop();
-    memoryActionConsumer.stop();
-    // P2/P3-MCP：停机清理——关目录级 watch 句柄与 30s 巡检定时器，再断开全部 MCP 客户端
-    // （stdio 子进程 kill / HTTP 通知流 abort / 根能力注销），防止句柄与子进程泄漏。
-    clearInterval(mcpPollTimer);
-    try { mcpWatchCloser(); } catch { /* best effort */ }
-    try { await mcpManager.close(); } catch { /* best effort */ }
-    // Harness Memory Layer：先停观察队列并冲刷，再落盘记忆索引。
-    try { await memoryObserver.dispose(); } catch { /* best effort */ }
-    // T3.4：记忆防抖落盘的优雅退出 flush。
-    try { await memoryService.flush(); } catch { /* best effort */ }
-    if (agentSessionsPersistTimer) clearTimeout(agentSessionsPersistTimer);
-    agentSessionsPersistTimer = undefined;
-    persistLatestAgentSessions();
-    // T2.3：会话快照退出 flush。
-    await writeSessionsSnapshot();
-    adapter.disconnect();
-    await Promise.race([
-      Promise.all([approvalPersistQueue, pendingJobPersistQueue]),
-      new Promise((resolve) => setTimeout(resolve, 3000).unref?.()),
-    ]);
+  let stopPromise: Promise<void> | undefined;
+  const stop = (): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async (): Promise<void> => {
+      // Close the inbound boundary first and drain messages already dispatched.
+      // In particular, a /clear must finish before the final session snapshot.
+      const messageDrain = runtime.stopAcceptingMessages();
+      adapter.disconnect();
+      resumedAgentJobs.clearAll();
+      for (const timer of interruptedProbeTimers.values()) clearTimeout(timer);
+      interruptedProbeTimers.clear();
+      await messageDrain;
+      // 先禁止新的 Agent turn，并等待当前 turn 把最后一次 session.save 完成，
+      // 再写 agent-sessions 快照；否则进程退出会丢掉正在模型调用中的最后一轮。
+      await agentHost.close();
+      if (cleanupTimer) clearInterval(cleanupTimer);
+      clearInterval(retentionTimer);
+      clearInterval(fileCleanupTimer);
+      clearInterval(sessionPersistTimer);
+      scheduler.stop();
+      auditService.stop();
+      approvalActionConsumer.stop();
+      capabilityTestConsumer.stop();
+      memoryActionConsumer.stop();
+      // P2/P3-MCP：停机清理——关目录级 watch 句柄与 30s 巡检定时器，再断开全部 MCP 客户端
+      // （stdio 子进程 kill / HTTP 通知流 abort / 根能力注销），防止句柄与子进程泄漏。
+      clearInterval(mcpPollTimer);
+      try { mcpWatchCloser(); } catch { /* best effort */ }
+      try { await mcpManager.close(); } catch { /* best effort */ }
+      // Harness Memory Layer：先停观察队列并冲刷，再落盘记忆索引。
+      try { await memoryObserver.dispose(); } catch { /* best effort */ }
+      // T3.4：记忆防抖落盘的优雅退出 flush。
+      try { await memoryService.flush(); } catch { /* best effort */ }
+      if (agentSessionsPersistTimer) clearTimeout(agentSessionsPersistTimer);
+      agentSessionsPersistTimer = undefined;
+      persistLatestAgentSessions();
+      // T2.3：会话快照退出 flush。
+      await writeSessionsSnapshot();
+      await Promise.race([
+        Promise.all([approvalPersistQueue, pendingJobPersistQueue]),
+        new Promise((resolve) => setTimeout(resolve, 3000).unref?.()),
+      ]);
+    })();
+    return stopPromise;
   };
   return { adapter, getConfig, stop };
 }

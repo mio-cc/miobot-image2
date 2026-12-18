@@ -13,8 +13,8 @@ export interface ToolNameMap {
 }
 
 export function createToolNameMap(names: string[]): ToolNameMap {
-  const canonicalToWire: Record<string, string> = {};
-  const wireToCanonical: Record<string, string> = {};
+  const canonicalToWire: Record<string, string> = Object.create(null);
+  const wireToCanonical: Record<string, string> = Object.create(null);
   for (const raw of names) {
     const canonical = String(raw || '').trim();
     if (!canonical || canonicalToWire[canonical]) continue;
@@ -110,7 +110,8 @@ export function normalizeToolCall(
   if (!name) {
     issues.push({ code: 'invalid_envelope', message: 'Provider tool call is missing a tool name.', callId: id, path: '$.name' });
   }
-  const argsValue = explicit?.arguments ?? record.arguments ?? record.args ?? record.input ?? {};
+  // Preserve explicit null so malformed arguments cannot become a valid empty call.
+  const argsValue = [explicit?.arguments, record.arguments, record.args, record.input].find((value) => value !== undefined);
   const parsed = parseArguments(argsValue, id, name);
   if (parsed.issue) issues.push(parsed.issue);
   return {

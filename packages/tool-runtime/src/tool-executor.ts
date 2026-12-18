@@ -107,6 +107,15 @@ export class ToolExecutor {
         toolName: call.name,
       }), { toolName: call.name });
     }
+    if (context.signal?.aborted) {
+      return toolFailure(call.id, makeToolError({
+        code: 'cancelled',
+        message: 'Tool execution was cancelled before it started.',
+        callId: call.id,
+        toolName: call.name,
+        retryable: false,
+      }), { toolName: call.name, meta: { cancelledBeforeExecution: true } });
+    }
     const spec = this.registry.get(call.name);
     if (!spec) {
       return toolFailure(call.id, makeToolError({
@@ -169,6 +178,26 @@ export class ToolExecutor {
         retryable: true,
       }), { toolName: call.name });
     }
+    const scopeIssue = validateScopeBoundArguments(spec, call.arguments, context);
+    if (scopeIssue) {
+      return toolFailure(call.id, scopeIssue, { toolName: call.name });
+    }
+    const requestedTimeoutMs = Math.max(0, Math.trunc(Number(spec.timeoutMs ?? this.defaultTimeoutMs) || 0));
+    const deadlineAt = typeof context.deadlineAt === 'number' && Number.isFinite(context.deadlineAt)
+      ? context.deadlineAt
+      : undefined;
+    const remainingDeadlineMs = deadlineAt !== undefined
+      ? Math.max(0, deadlineAt - Date.now())
+      : undefined;
+    if (remainingDeadlineMs !== undefined && remainingDeadlineMs <= 0) {
+      return toolFailure(call.id, makeToolError({
+        code: 'timeout',
+        message: 'Turn deadline expired before tool execution.',
+        callId: call.id,
+        toolName: call.name,
+        retryable: false,
+      }), { toolName: call.name, meta: { deadlineExpired: true } });
+    }
     const idempotencyKey = this.idempotencyKeyFor(call, spec, context);
     if (idempotencyKey) {
       const existing = this.idempotencyStore.get(idempotencyKey);
@@ -198,37 +227,31 @@ export class ToolExecutor {
         reportExternalTask: (taskId: string) => this.onExternalTask?.(call, taskId, context),
       }),
     };
-    const requestedTimeoutMs = Math.max(0, Math.trunc(Number(spec.timeoutMs ?? this.defaultTimeoutMs) || 0));
-    const remainingDeadlineMs = context.deadlineAt !== undefined
-      ? Math.max(0, context.deadlineAt - Date.now())
-      : undefined;
-    if (remainingDeadlineMs !== undefined && remainingDeadlineMs <= 0) {
-      return toolFailure(call.id, makeToolError({
-        code: 'timeout',
-        message: 'Turn deadline expired before tool execution.',
-        callId: call.id,
-        toolName: call.name,
-        retryable: false,
-      }), { toolName: call.name, meta: { deadlineExpired: true } });
-    }
-    const timeoutMs = remainingDeadlineMs !== undefined
-      ? (requestedTimeoutMs > 0 ? Math.min(requestedTimeoutMs, remainingDeadlineMs) : remainingDeadlineMs)
-      : requestedTimeoutMs;
     const maxRetries = Math.max(0, Math.trunc(Number(spec.maxRetries ?? this.defaultMaxRetries) || 0));
     const retrySafe = !spec.sideEffects?.length || spec.idempotency === 'payload' || spec.idempotency === 'turn';
     let attempt = 0;
+    let handlerStarted = false;
     try {
       let output: ToolHandlerSuccess | ToolHandlerFailure;
       for (;;) {
+        const attemptRemainingMs = deadlineAt !== undefined
+          ? Math.max(0, deadlineAt - Date.now())
+          : undefined;
+        if (attemptRemainingMs !== undefined && attemptRemainingMs <= 0) {
+          throw createToolTimeoutError('Turn deadline expired before tool attempt.');
+        }
+        const timeoutMs = attemptRemainingMs !== undefined
+          ? (requestedTimeoutMs > 0 ? Math.min(requestedTimeoutMs, attemptRemainingMs) : attemptRemainingMs)
+          : requestedTimeoutMs;
         try {
-          output = await this.invokeHandler(handler, call, spec, enrichedContext, timeoutMs);
-          if (output.ok === false && output.error?.retryable === true && retrySafe && attempt < maxRetries) {
+          output = await this.invokeHandler(handler, call, spec, enrichedContext, timeoutMs, deadlineAt, () => { handlerStarted = true; });
+          if (output.ok === false && shouldRetryToolFailure(output.error, retrySafe, attempt, maxRetries)) {
             attempt += 1;
             continue;
           }
           break;
         } catch (error) {
-          if (retrySafe && attempt < maxRetries && isRetryable(error)) {
+          if (shouldRetryThrownError(error, retrySafe, attempt, maxRetries)) {
             attempt += 1;
             continue;
           }
@@ -256,19 +279,40 @@ export class ToolExecutor {
           pending: output.pending,
           meta,
         });
-      this.recordIdempotentResult(idempotencyKey, result);
-      return result;
+      const timeoutAfterHandlerStart = handlerStarted && output.ok === false && output.error?.code === 'timeout';
+      const terminalResult = timeoutAfterHandlerStart && result.error
+        ? {
+          ...result,
+          error: {
+            ...result.error,
+            retryable: false,
+            details: { ...(result.error.details || {}), uncertain: true },
+          },
+        }
+        : result;
+      this.recordIdempotentResult(idempotencyKey, terminalResult, { terminal: timeoutAfterHandlerStart });
+      return terminalResult;
     } catch (error) {
       const meta = { startedAt, completedAt: new Date().toISOString(), durationMs: Date.now() - startedMs, attempts: attempt + 1 };
+      const errorCode = String((error as any)?.code || '');
+      const cancelled = errorCode === 'cancelled' || (error as any)?.name === 'AbortError' || context.signal?.aborted === true;
+      const timedOutAfterHandlerStart = handlerStarted && errorCode === 'timeout';
       const result = toolFailure(call.id, makeToolError({
-        code: (error as any)?.code === 'timeout' ? 'timeout' : (error as any)?.code === 'cancelled' ? 'cancelled' : 'tool_execution_failed',
+        code: errorCode === 'timeout' ? 'timeout' : cancelled ? 'cancelled' : 'tool_execution_failed',
         message: safeErrorMessage(error),
         callId: call.id,
         toolName: call.name,
-        retryable: isRetryable(error),
-        details: { name: error instanceof Error ? error.name : 'Error' },
+        retryable: timedOutAfterHandlerStart ? false : isRetryable(error),
+        details: {
+          name: error instanceof Error ? error.name : 'Error',
+          ...(timedOutAfterHandlerStart ? { uncertain: true } : {}),
+        },
       }), { toolName: call.name, meta });
-      this.recordIdempotentResult(idempotencyKey, result);
+      if (!handlerStarted && (errorCode === 'cancelled' || errorCode === 'timeout')) {
+        try { if (idempotencyKey) this.idempotencyStore.delete(idempotencyKey); } catch { /* retain the started marker if storage is unavailable */ }
+      } else {
+        this.recordIdempotentResult(idempotencyKey, result, { terminal: timedOutAfterHandlerStart });
+      }
       return result;
     }
   }
@@ -278,27 +322,45 @@ export class ToolExecutor {
     spec: ToolSpec,
     context: ToolExecutionContext,
     timeoutMs: number,
+    deadlineAt: number | undefined,
+    onHandlerStart: () => void,
   ): Promise<ToolHandlerSuccess | ToolHandlerFailure> {
     const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
-    if (context.signal?.aborted) controller.abort();
+    let rejectAbort: ((reason?: unknown) => void) | undefined;
+    const abortPromise = context.signal
+      ? new Promise<never>((_resolve, reject) => { rejectAbort = reject; })
+      : undefined;
+    const onExternalAbort = () => {
+      controller.abort();
+      rejectAbort?.(createToolCancelledError());
+    };
+    if (context.signal?.aborted) onExternalAbort();
     else context.signal?.addEventListener('abort', onExternalAbort, { once: true });
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const handlerPromise = Promise.resolve().then(() => handler(call, spec, { ...context, signal: controller.signal }));
-    if (!timeoutMs) {
-      try { return await handlerPromise; }
-      finally { context.signal?.removeEventListener('abort', onExternalAbort); }
-    }
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        const error = Object.assign(new Error(`Tool timed out after ${timeoutMs}ms: ${call.name}`), { retryable: true, code: 'timeout' });
-        reject(error);
-      }, timeoutMs);
-      timer.unref?.();
+    const handlerPromise = Promise.resolve().then(() => {
+      if (controller.signal.aborted) {
+        throw createToolCancelledError('Tool execution was cancelled before the handler started.');
+      }
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw createToolTimeoutError('Turn deadline expired before the handler started.');
+      }
+      onHandlerStart();
+      return handler(call, spec, { ...context, signal: controller.signal });
     });
+    const races: Array<Promise<ToolHandlerSuccess | ToolHandlerFailure>> = [handlerPromise];
+    if (abortPromise) races.push(abortPromise);
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(createToolTimeoutError('Tool timed out after ' + timeoutMs + 'ms: ' + call.name, true));
+        }, timeoutMs);
+        timer.unref?.();
+      });
+      races.push(timeoutPromise);
+    }
     try {
-      return await Promise.race([handlerPromise, timeoutPromise]);
+      return await Promise.race(races);
     } finally {
       if (timer) clearTimeout(timer);
       context.signal?.removeEventListener('abort', onExternalAbort);
@@ -317,9 +379,9 @@ export class ToolExecutor {
 
   }
 
-  private recordIdempotentResult(key: string | undefined, result: ToolResult): void {
+  private recordIdempotentResult(key: string | undefined, result: ToolResult, options: { terminal?: boolean } = {}): void {
     if (!key) return;
-    const status = result.ok || result.pending || result.error?.retryable !== true ? 'completed' : 'failed';
+    const status = options.terminal || result.ok || result.pending || result.error?.retryable !== true ? 'completed' : 'failed';
     this.idempotencyStore.set({
       key,
       status,
@@ -366,22 +428,43 @@ export class ToolExecutor {
       return results;
     }
     const concurrency = Math.max(1, Math.min(runnable.length, Math.trunc(options.maxConcurrency || this.defaultMaxConcurrency || 1)));
-    if (concurrency === 1) {
-      const results: ToolResult[] = [];
-      for (const call of runnable) results.push(await this.execute(call, context));
-      return results;
-    }
     const results = new Array<ToolResult>(runnable.length);
-    let cursor = 0;
-    const worker = async () => {
-      for (;;) {
-        const index = cursor;
-        cursor += 1;
-        if (index >= runnable.length) return;
-        results[index] = await this.execute(runnable[index], context);
-      }
+    const scheduled = new Set<number>();
+    const activeByTool = new Map<string, number>();
+    const active = new Set<Promise<void>>();
+    const limitFor = (call: ToolCall): number => {
+      const configured = this.registry.get(call.name)?.maxConcurrency;
+      return Math.max(1, Math.min(concurrency, Math.trunc(Number(configured) || concurrency)));
     };
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    while (scheduled.size < runnable.length || active.size) {
+      while (active.size < concurrency) {
+        let candidate = -1;
+        for (let index = 0; index < runnable.length; index += 1) {
+          if (scheduled.has(index)) continue;
+          const name = runnable[index].name;
+          if ((activeByTool.get(name) || 0) < limitFor(runnable[index])) {
+            candidate = index;
+            break;
+          }
+        }
+        if (candidate < 0) break;
+        scheduled.add(candidate);
+        const call = runnable[candidate];
+        activeByTool.set(call.name, (activeByTool.get(call.name) || 0) + 1);
+        let task!: Promise<void>;
+        task = this.execute(call, context).then((result) => {
+          results[candidate] = result;
+        }).finally(() => {
+          active.delete(task);
+          const remaining = (activeByTool.get(call.name) || 1) - 1;
+          if (remaining > 0) activeByTool.set(call.name, remaining);
+          else activeByTool.delete(call.name);
+        });
+        active.add(task);
+      }
+      if (active.size) await Promise.race(active);
+      else if (scheduled.size < runnable.length) break;
+    }
     return results;
   }
 }
@@ -407,9 +490,46 @@ function safeErrorMessage(error: unknown): string {
   return String(error || 'tool execution failed').slice(0, 1000);
 }
 
+function createToolCancelledError(message = 'Tool execution was cancelled.'): Error & { code: 'cancelled'; retryable: false } {
+  return Object.assign(new Error(message), { code: 'cancelled' as const, retryable: false as const });
+}
+
+function createToolTimeoutError(message: string, retryable = false): Error & { code: 'timeout'; retryable: boolean } {
+  return Object.assign(new Error(message), { code: 'timeout' as const, retryable });
+}
+
 function isRetryable(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   return (error as Record<string, unknown>).retryable === true;
+}
+
+function shouldRetryToolFailure(error: ToolError | undefined, retrySafe: boolean, attempt: number, maxRetries: number): boolean {
+  if (!retrySafe || attempt >= maxRetries || error?.retryable !== true) return false;
+  return error.code !== 'timeout' && error.code !== 'cancelled';
+}
+
+function shouldRetryThrownError(error: unknown, retrySafe: boolean, attempt: number, maxRetries: number): boolean {
+  if (!retrySafe || attempt >= maxRetries || !isRetryable(error)) return false;
+  const code = String((error as Record<string, unknown>)?.code || '');
+  return code !== 'timeout' && code !== 'cancelled' && (error as Record<string, unknown>)?.name !== 'AbortError';
+}
+
+function validateScopeBoundArguments(spec: ToolSpec, args: unknown, context: ToolExecutionContext): ToolError | undefined {
+  if (!spec.metadata?.scopeBound || !isRecord(args)) return undefined;
+  for (const field of ['groupId', 'userId'] as const) {
+    if (!(field in args)) continue;
+    const expected = context.metadata?.[field];
+    if (expected === undefined || expected === null || String(args[field]) !== String(expected)) {
+      return makeToolError({
+        code: 'permission_denied',
+        message: 'A scope-bound tool argument does not match the authenticated execution scope.',
+        toolName: spec.name,
+        path: '$.' + field,
+        details: { scopeBound: true, field },
+      });
+    }
+  }
+  return undefined;
 }
 
 export function createToolExecutor(options: ToolExecutorOptions): ToolExecutor {

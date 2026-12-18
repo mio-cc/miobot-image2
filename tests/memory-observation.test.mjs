@@ -389,3 +389,57 @@ test('合并窗口: observer 爆发缓冲收集相邻消息（排除触发消息
   assert.equal(observer.collectBurst({ botId: '10000', chatType: 'group', groupId: 'g2', userId: 'u1' }).length, 0, '跨会话不可见');
   await observer.dispose();
 });
+
+test('observer: retryPending 与新的失败追加串行，不能覆盖 pending 记录', async () => {
+  const root = tmpRoot('pending-race');
+  const cfg = memoryConfig(root);
+  cfg.orchestration.memory.observation.coalesceWindowMs = 0;
+  let calls = 0;
+  let retryStartedResolve;
+  const retryStarted = new Promise((resolve) => { retryStartedResolve = resolve; });
+  let releaseRetry;
+  const retryGate = new Promise((resolve) => { releaseRetry = resolve; });
+  const observer = new MemoryObserver({
+    getConfig: () => cfg,
+    rootDir: root,
+    batchSize: 100,
+    flushIntervalMs: 60_000,
+    ingestBatch: async (items) => {
+      calls += 1;
+      if (calls === 2) {
+        retryStartedResolve();
+        await retryGate;
+      }
+      return items.map(() => ({ ok: false, indexed: 0, error: 'embedding_down' }));
+    },
+  });
+  observer.observe({ botId: 'bot', chatType: 'private', userId: 'u1', role: 'user', text: 'first', messageId: 'first' });
+  await observer.flush();
+  const retry = observer.retryPending();
+  await retryStarted;
+  observer.observe({ botId: 'bot', chatType: 'private', userId: 'u1', role: 'user', text: 'second', messageId: 'second' });
+  const secondFlush = observer.flush();
+  releaseRetry();
+  await Promise.all([retry, secondFlush]);
+  const pending = fs.readFileSync(path.join(root, 'pending.jsonl'), 'utf8')
+    .trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(pending.map((item) => item.messageId).sort(), ['first', 'second']);
+  await observer.dispose();
+});
+
+test('observer: batchFlushes 每次冲刷只计一次', async () => {
+  const root = tmpRoot('batch-flush-stats');
+  const cfg = memoryConfig(root);
+  cfg.orchestration.memory.observation.coalesceWindowMs = 0;
+  const observer = new MemoryObserver({
+    getConfig: () => cfg,
+    rootDir: root,
+    batchSize: 1,
+    flushIntervalMs: 60_000,
+    ingestBatch: async (items) => items.map(() => ({ ok: true, indexed: 1 })),
+  });
+  observer.observe({ botId: 'bot', chatType: 'private', userId: 'u1', role: 'user', text: 'one', messageId: 'one' });
+  await observer.flush();
+  assert.equal(observer.statsSnapshot().batchFlushes, 1);
+  await observer.dispose();
+});

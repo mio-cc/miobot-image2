@@ -99,8 +99,8 @@ export const jsonToolAdapter: ProviderToolAdapter = {
         truncated: forcedTruncated || issues.some((issue) => issue.code === 'truncated_output'),
       };
     }
-    const rawCallsValue = envelope.toolCalls ?? envelope.tool_calls;
-    const looksLikeToolEnvelope = envelope.type === 'tool_calls' || Array.isArray(rawCallsValue);
+    const rawCallsValue = Object.hasOwn(envelope, 'toolCalls') ? envelope.toolCalls : envelope.tool_calls;
+    const looksLikeToolEnvelope = envelope.type === 'tool_calls' || Object.hasOwn(envelope, 'toolCalls') || Object.hasOwn(envelope, 'tool_calls');
     if (!looksLikeToolEnvelope) {
       return {
         toolCalls: [],

@@ -37,6 +37,32 @@ test('SessionStore: clear removes a session', () => {
   assert.equal(s.get('k').length, 0);
 });
 
+test('SessionStore: reading a missing key does not create a phantom TTL entry', () => {
+  let now = 1000;
+  const s = new SessionStore({ ttlMs: 60_000, clock: () => now });
+  assert.deepEqual(s.get('never-created'), []);
+  now += 61_000;
+  assert.equal(s.cleanup(), 0, 'cleanup counts stored sessions, not keys that were only read');
+});
+
+test('SessionStore: restore preserves multimodal content and rejects invalid roles', () => {
+  const s = new SessionStore();
+  const imageMessage = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'What is in this picture?' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+    ],
+  };
+  const assistantMessage = { role: 'assistant', content: { text: 'A cat.' } };
+  const restored = s.restore({
+    vision: [imageMessage, assistantMessage, { role: 'tool', content: 'not a supported session role' }],
+  });
+
+  assert.equal(restored, 1);
+  assert.deepEqual(s.get('vision'), [imageMessage, assistantMessage]);
+});
+
 test('deps.chat: with sessions carries history + system prompt across turns', async () => {
   const sessions = createSessionStore({ maxRounds: 8, maxChars: 100000 });
   const captured = [];

@@ -28,6 +28,32 @@ test('logger: writes structured records and redacts secrets', () => {
   assert.deepEqual(record.data, { token: '[REDACTED]', nested: { apiKey: '[REDACTED]', visible: 'ok' } });
 });
 
+test('logger: redacts snake-case credentials and private key blocks', () => {
+  const sink = new MemoryLogSink(10);
+  const logger = createLogger({ scope: 'test', level: 'debug', sinks: [sink] });
+  logger.info('credential payload', {
+    access_token: 'access-sentinel',
+    refresh_token: 'refresh-sentinel',
+    client_secret: 'client-sentinel',
+    private_key: 'private-sentinel',
+    monkey: 'visible-key-shaped-word',
+    visible: 'safe',
+  });
+  logger.warn('key material', { detail: '-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-block-sentinel\n-----END OPENSSH PRIVATE KEY-----' });
+
+  const [credentials, keyMaterial] = sink.all();
+  assert.deepEqual(credentials.data, {
+    access_token: '[REDACTED]',
+    refresh_token: '[REDACTED]',
+    client_secret: '[REDACTED]',
+    private_key: '[REDACTED]',
+    monkey: 'visible-key-shaped-word',
+    visible: 'safe',
+  });
+  assert.doesNotMatch(JSON.stringify(keyMaterial), /private-block-sentinel/);
+  assert.match(JSON.stringify(keyMaterial), /REDACTED PRIVATE KEY/);
+});
+
 test('logger: supports child scopes, level filtering, memory query, and bounds', () => {
   const sink = new MemoryLogSink(2);
   const logger = createLogger({ scope: 'root', level: 'info', sinks: [sink] });

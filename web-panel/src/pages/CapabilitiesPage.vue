@@ -66,6 +66,14 @@ const DEDICATED: Record<string, string> = {
   'template.list': '/templates',
 };
 
+function hasOwn(record: object | null | undefined, key: string): boolean {
+  return record != null && Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function dedicatedPath(id: string): string {
+  return hasOwn(DEDICATED, id) ? DEDICATED[id] : '';
+}
+
 /* ── 主视图：注册表描述符卡（R16 契约数据源） ── */
 
 interface RegItem {
@@ -96,9 +104,9 @@ const BIND_TO_DESC: Record<string, string> = {
 };
 
 const descBinding = computed(() => {
-  const map: Record<string, { node: string; model: string; ok: boolean; reason?: string; enabled: boolean }> = {};
+  const map: Record<string, { node: string; model: string; ok: boolean; reason?: string; enabled: boolean }> = Object.create(null);
   for (const b of store.bindings) {
-    const descId = BIND_TO_DESC[b.key];
+    const descId = hasOwn(BIND_TO_DESC, b.key) ? BIND_TO_DESC[b.key] : '';
     if (descId) map[descId] = { node: b.nodeName, model: b.model, ok: b.ok, reason: b.reason, enabled: b.enabled };
   }
   return map;
@@ -121,7 +129,7 @@ const registryCards = computed<Card[]>(() => {
     .filter((item) => category.value === '全部' ? true : categoryOf(item.id) === category.value)
     .filter((item) => !kw || `${item.id} ${item.name}`.toLowerCase().includes(kw))
     .map((item) => {
-      const bound = descBinding.value[item.id];
+      const bound = hasOwn(descBinding.value, item.id) ? descBinding.value[item.id] : undefined;
       const status = String(item.health?.status || '');
       // P4-MCP 重做：MCP 根走与同分类其他能力一致的卡片——仅数据分支不同（sub/ok/reason/href）。
       // 三态：已停用（health disabled）/ 未连接·待授权（unconfigured）/ 已连接（ok）；
@@ -149,7 +157,7 @@ const registryCards = computed<Card[]>(() => {
         ok: status !== 'disabled' && status !== 'unconfigured',
         enabled: status !== 'disabled',
         reason: item.health?.detail || status || '',
-        href: DEDICATED[item.id] || `/capabilities/${encodeURIComponent(item.id)}`,
+        href: dedicatedPath(item.id) || `/capabilities/${encodeURIComponent(item.id)}`,
       };
     });
 });
@@ -180,7 +188,7 @@ const healthCards = computed<Card[]>(() => {
       ok: b.ok,
       enabled: b.enabled,
       reason: b.reason || '',
-      href: DEDICATED[BIND_TO_DESC[b.key] || ''] || `/capabilities/${encodeURIComponent(b.key)}`,
+      href: dedicatedPath(hasOwn(BIND_TO_DESC, b.key) ? BIND_TO_DESC[b.key] : '') || `/capabilities/${encodeURIComponent(b.key)}`,
     }));
 });
 

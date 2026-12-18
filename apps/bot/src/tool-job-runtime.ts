@@ -111,16 +111,17 @@ export class ToolJobRuntime {
     const noTimeout = requestedTimeout === 0;
     const timeout = noTimeout ? 0 : Math.max(1000, Number.isFinite(requestedTimeout) ? Math.trunc(requestedTimeout) : 15 * 60 * 1000);
     let timedOut = false;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     const taskPromise = typeof task === 'function' ? Promise.resolve().then(() => task(controller.signal)) : task;
     const guarded = noTimeout ? taskPromise : Promise.race([
       taskPromise,
       new Promise<ToolResult>((_, reject) => {
-        const timer = setTimeout(() => {
+        timeoutTimer = setTimeout(() => {
           timedOut = true;
           controller.abort();
           reject(new Error('tool_job_timeout'));
         }, timeout);
-        timer.unref?.();
+        timeoutTimer.unref?.();
       }),
     ]);
     const running = guarded
@@ -131,6 +132,7 @@ export class ToolJobRuntime {
         this.fail(key, timedOut ? 'tool_job_timeout' : controller.signal.aborted ? 'tool_job_cancelled' : 'tool_job_failed', error instanceof Error ? error.message : String(error));
       })
       .finally(() => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         this.active.delete(key);
         this.controllers.delete(key);
       });

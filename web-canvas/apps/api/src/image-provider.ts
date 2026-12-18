@@ -36,9 +36,13 @@ export interface ProviderResult {
   images: ProviderImage[];
 }
 
+export interface ImageInterrogationInput { image: string; prompt: string }
+export interface ImageInterrogationResult { text: string }
+
 export interface ImageProvider {
   generate(input: ImageProviderInput, signal?: AbortSignal): Promise<ProviderResult>;
   edit(input: EditImageProviderInput, signal?: AbortSignal): Promise<ProviderResult>;
+  interrogate?(input: ImageInterrogationInput, signal?: AbortSignal): Promise<ImageInterrogationResult>;
 }
 
 export type ProviderErrorCode = "missing_api_key" | "missing_provider" | "unsupported_provider_behavior" | "upstream_failure";
@@ -163,6 +167,36 @@ class OpenAIImageProvider implements ImageProvider {
       );
 
       return await normalizeProviderResponse(response, input.sizeApiValue, this.config.model, signal);
+    } catch (error) {
+      throw toProviderError(error);
+    }
+  }
+
+  async interrogate(input: ImageInterrogationInput, signal?: AbortSignal): Promise<ImageInterrogationResult> {
+    const model = process.env.OPENAI_INTERROGATE_MODEL?.trim() || "gpt-4o-mini";
+    try {
+      const response = await this.client.chat.completions.create({
+        model,
+        max_tokens: 2048,
+        messages: [{
+          role: "user",
+          content: [
+            { type: "text", text: input.prompt },
+            { type: "image_url", image_url: { url: input.image } }
+          ]
+        }]
+      }, { signal });
+      // The OpenAI SDK currently types chat content as a string here, while
+      // compatible providers may return the standard multipart text array.
+      const content: unknown = response.choices[0]?.message?.content;
+      const text = typeof content === "string"
+        ? content
+        : Array.isArray(content) ? content.map((part: unknown) => {
+          if (!part || typeof part !== "object") return "";
+          const item = part as { type?: unknown; text?: unknown };
+          return item.type === "text" && typeof item.text === "string" ? item.text : "";
+        }).join("\n") : "";
+      return { text: String(text || "").trim() };
     } catch (error) {
       throw toProviderError(error);
     }

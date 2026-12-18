@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import nodePath from 'node:path';
+import { redactSensitiveText, redactValue } from '../../logger/src/index.js';
 import {
   builtinComfyUiProfile,
   CONFIG_MIGRATION_TABLE,
@@ -44,7 +45,7 @@ export const WEB_API_PACKAGE: PackageDescriptor = {
 
 export type WebApiMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 export type WebApiHeaders = Record<string, string | undefined>;
-export type WebApiStatus = 200 | 201 | 302 | 304 | 400 | 401 | 404 | 405 | 409 | 429 | 500; // 304 协商缓存；R15/N-20: 429 登录限速；409 配置版本冲突；302 P3-MCP OAuth 回调跳面板页
+export type WebApiStatus = 200 | 201 | 302 | 304 | 400 | 401 | 404 | 405 | 409 | 429 | 500 | 502; // 304 协商缓存；R15/N-20: 429 登录限速；409 配置版本冲突；302 P3-MCP OAuth 回调跳面板页
 
 export interface PanelAuthSnapshot {
   token: string;
@@ -567,12 +568,14 @@ export class WebApi {
     if (requested.includes('\0') || nodePath.isAbsolute(requested) || nodePath.basename(requested) !== requested) {
       throw new WebApiError(400, '日志文件名必须是 dataDir 下的 basename');
     }
-    if (!/.(jsonl|log)$/i.test(requested)) throw new WebApiError(400, '只允许读取 .jsonl 或 .log 日志');
+    if (requested.length > 255 || !/\.(jsonl|log)$/i.test(requested)) throw new WebApiError(400, '只允许读取 .jsonl 或 .log 日志');
     const resolved = nodePath.resolve(dataDir, requested);
     if (nodePath.dirname(resolved) !== dataDir) throw new WebApiError(400, '日志路径越界');
     try {
+      const realDir = realpathSync(dataDir);
       const real = realpathSync(resolved);
-      if (nodePath.dirname(real) !== dataDir) throw new WebApiError(400, '日志路径越界');
+      const relative = nodePath.relative(realDir, real);
+      if (relative.startsWith('..' + nodePath.sep) || nodePath.isAbsolute(relative) || nodePath.dirname(real) !== realDir) throw new WebApiError(400, '日志路径越界');
     } catch (error) {
       if (error instanceof WebApiError) throw error;
       // 文件尚不存在时允许返回空日志；存在时的软链由上面 realpath 拦截。
@@ -589,7 +592,7 @@ export class WebApi {
       }
 
       if (method === 'POST' && path.startsWith('/api/orchestration/suno/callback/')) {
-        const token = decodeURIComponent(path.slice('/api/orchestration/suno/callback/'.length));
+        const token = decodePathSegment(path.slice('/api/orchestration/suno/callback/'.length));
         const cfg = this.repository.getConfig();
         const secret = String(cfg.orchestration?.suno?.callbackSecret || '').trim();
         if (!secret) return json(500, { code: 503, msg: 'suno_callback_not_configured' });
@@ -665,22 +668,47 @@ export class WebApi {
       if (method === 'POST' && path === '/api/mcp/connect') {
         const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
         const serverId = String(body.serverId || '').trim();
+        if (!isSafeIdentifier(serverId, 100)) return json(400, { success: false, error: 'mcp_server_id_invalid' });
         const cfg = this.repository.getConfig();
         const server = (cfg.orchestration?.mcpServers || []).find((item) => String(item.id) === serverId);
-        if (!server || server.transport !== 'http' || !server.url) {
-          return json(400, { success: false, error: `mcp_server_not_found:${serverId || '(empty)'}` });
-        }
+        const serverUrl = server && server.transport === 'http' && server.url ? parseHttpUrl(server.url) : undefined;
+        // serverId 是客户端提交的配置引用；未知引用属于请求参数错误，
+        // 与 reconnect 接口保持一致，避免面板把它误判成路由不存在。
+        if (!server) return json(400, { success: false, error: 'mcp_server_not_found' });
+        if (!serverUrl) return json(400, { success: false, error: 'mcp_server_url_invalid' });
         // 无凭据探测 MCP 端点：401 的 WWW-Authenticate → RFC 9728 资源元数据 → RFC 8414 AS 元数据。
-        const probe = await fetch(String(server.url), { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+        let probe: Response;
+        try {
+          probe = await fetch(serverUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(10_000) });
+        } catch {
+          return json(502, { success: false, error: 'mcp_probe_failed' });
+        }
+        if (probe.status !== 401 && !probe.ok) return json(502, { success: false, error: 'mcp_probe_failed' });
         const wwwAuthenticate = probe.headers.get('www-authenticate');
-        const resourceMetadataUrl = parseResourceMetadataUrl(wwwAuthenticate);
+        const resourceMetadataUrl = parseHttpUrl(parseResourceMetadataUrl(wwwAuthenticate));
         if (!resourceMetadataUrl) {
           return json(400, { success: false, error: 'mcp_no_resource_metadata（服务器未声明 OAuth 资源元数据；若是免鉴权服务器请去掉 auth:"oauth" 配置）' });
         }
         const challengeScope = parseScopeFromWwwAuthenticate(wwwAuthenticate);
-        const resourceMetadata = await discoverProtectedResourceMetadata(resourceMetadataUrl);
-        const metadata = await fetchAuthorizationServerMetadata(resourceMetadata.authorizationServers[0]);
-        if (!metadata.registrationEndpoint) {
+        let resourceMetadata: Awaited<ReturnType<typeof discoverProtectedResourceMetadata>>;
+        try {
+          resourceMetadata = await discoverProtectedResourceMetadata(resourceMetadataUrl);
+        } catch {
+          return json(502, { success: false, error: 'mcp_oauth_discovery_failed' });
+        }
+        const authorizationServerUrl = parseHttpUrl(resourceMetadata.authorizationServers?.[0]);
+        if (!authorizationServerUrl) return json(400, { success: false, error: 'mcp_oauth_authorization_server_invalid' });
+        let metadata: Awaited<ReturnType<typeof fetchAuthorizationServerMetadata>>;
+        try {
+          metadata = await fetchAuthorizationServerMetadata(authorizationServerUrl);
+        } catch {
+          return json(502, { success: false, error: 'mcp_oauth_discovery_failed' });
+        }
+        const registrationEndpoint = parseHttpUrl(metadata.registrationEndpoint);
+        const authorizationEndpoint = parseHttpUrl(metadata.authorizationEndpoint);
+        const tokenEndpoint = parseHttpUrl(metadata.tokenEndpoint);
+        if (!authorizationEndpoint || !tokenEndpoint) return json(400, { success: false, error: 'mcp_oauth_endpoint_invalid' });
+        if (!registrationEndpoint) {
           return json(400, { success: false, error: 'mcp_dcr_unsupported（授权服务器不支持动态注册，需人工预注册 client_id）' });
         }
         // RFC 9728 的 resource scopes 是这个 MCP resource 实际接受的 scope 集。
@@ -698,7 +726,7 @@ export class WebApi {
         // scope 变更后旧 client 可能被服务端绑定到旧权限集，必须重新注册。
         const registered = cachedClient && cachedClient.redirectUri === redirectUri && (cachedClient.scope || '') === requestedScope
           ? cachedClient
-          : await registerClient(metadata.registrationEndpoint, {
+          : await registerClient(registrationEndpoint, {
               clientName: `miobot-${serverId}`,
               redirectUris: [redirectUri],
               ...(requestedScope ? { scope: requestedScope } : {}),
@@ -711,18 +739,18 @@ export class WebApi {
           clientId: registered.clientId,
           redirectUri,
           codeVerifier: pkce.verifier,
-          tokenEndpoint: metadata.tokenEndpoint,
-          resource: String(server.url),
+          tokenEndpoint,
+          resource: serverUrl,
           createdAt: Date.now(),
         });
         const authorizationUrl = buildAuthorizationUrl({
-          authorizationEndpoint: metadata.authorizationEndpoint,
+          authorizationEndpoint,
           clientId: registered.clientId,
           redirectUri,
           ...(requestedScope ? { scope: requestedScope } : {}),
           state,
           codeChallenge: pkce.challenge,
-          resource: String(server.url),
+          resource: serverUrl,
         });
         return ok({ success: true, authorizationUrl, state });
       }
@@ -731,7 +759,7 @@ export class WebApi {
       if (method === 'POST' && path === '/api/mcp/disconnect') {
         const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
         const serverId = String(body.serverId || '').trim();
-        if (!serverId) return json(400, { success: false, error: 'serverId is required' });
+        if (!isSafeIdentifier(serverId, 100)) return json(400, { success: false, error: 'mcp_server_id_invalid' });
         mcpCredentialStore().clear(serverId);
         touchMcpTrigger(`disconnect:${serverId}`);
         return ok({ success: true });
@@ -743,7 +771,7 @@ export class WebApi {
       if (method === 'POST' && path === '/api/mcp/reconnect') {
         const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
         const serverId = String(body.serverId || '').trim();
-        if (!serverId) return json(400, { success: false, error: 'serverId is required' });
+        if (!isSafeIdentifier(serverId, 100)) return json(400, { success: false, error: 'mcp_server_id_invalid' });
         const cfg = this.repository.getConfig();
         const server = (cfg.orchestration?.mcpServers || []).find((item) => String(item.id) === serverId);
         if (!server) return json(400, { success: false, error: `mcp_server_not_found:${serverId}` });
@@ -789,7 +817,7 @@ export class WebApi {
       if (method === 'GET' && path.startsWith('/api/orchestration/comfyui/workflows/')) {
         const parts = path.slice('/api/orchestration/comfyui/workflows/'.length).split('/').filter(Boolean);
         const nodeIndex = Number(parts[0]);
-        const profileId = decodeURIComponent(parts[1] || '');
+        const profileId = decodePathSegment(parts[1] || '');
         const cfg = this.repository.getConfig();
         const node = cfg.llm.apiKeys[nodeIndex];
         if (!node || node.kind !== 'comfyui' || !node.comfyui) return json(404, { success: false, error: 'comfyui_node_not_found' });
@@ -800,7 +828,7 @@ export class WebApi {
       if (method === 'PUT' && path.startsWith('/api/orchestration/comfyui/workflows/')) {
         const parts = path.slice('/api/orchestration/comfyui/workflows/'.length).split('/').filter(Boolean);
         const nodeIndex = Number(parts[0]);
-        const profileId = decodeURIComponent(parts[1] || '');
+        const profileId = decodePathSegment(parts[1] || '');
         if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || !profileId) return json(400, { success: false, error: 'comfyui_route_invalid' });
         const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
         const cfg = this.repository.getConfig();
@@ -870,7 +898,7 @@ export class WebApi {
       if (method === 'DELETE' && path.startsWith('/api/orchestration/comfyui/workflows/')) {
         const parts = path.slice('/api/orchestration/comfyui/workflows/'.length).split('/').filter(Boolean);
         const nodeIndex = Number(parts[0]);
-        const profileId = decodeURIComponent(parts[1] || '');
+        const profileId = decodePathSegment(parts[1] || '');
         const cfg = this.repository.getConfig();
         const node = cfg.llm.apiKeys[nodeIndex];
         if (!node || node.kind !== 'comfyui' || !node.comfyui) return json(404, { success: false, error: 'comfyui_node_not_found' });
@@ -914,7 +942,7 @@ export class WebApi {
         return ok({ success: true, capability: { ...capability, health: capabilityHealth(cfg, capability) } });
       }
       if (method === 'GET' && path.startsWith('/api/orchestration/capabilities/test/')) {
-        const testId = decodeURIComponent(path.slice('/api/orchestration/capabilities/test/'.length));
+        const testId = decodePathSegment(path.slice('/api/orchestration/capabilities/test/'.length));
         const resultFile = process.env.MIOBOT_CAPABILITY_TEST_RESULT_FILE || nodePath.join(miobotDataDir(), 'orchestration-capability-test-results.json');
         const content = await fs.readFile(resultFile, 'utf8').catch(() => '');
         let results: unknown[] = [];
@@ -931,7 +959,7 @@ export class WebApi {
         return ok({ success: true, queued: true, testId, status: 'queued' });
       }
       if (method === 'GET' && path.startsWith('/api/nodes/latency-test/')) {
-        const testId = decodeURIComponent(path.slice('/api/nodes/latency-test/'.length));
+        const testId = decodePathSegment(path.slice('/api/nodes/latency-test/'.length));
         const resultFile = process.env.MIOBOT_NODE_LATENCY_RESULT_FILE || nodePath.join(miobotDataDir(), 'node-latency-results.json');
         const content = await fs.readFile(resultFile, 'utf8').catch(() => '');
         let results: unknown[] = [];
@@ -1120,7 +1148,7 @@ export class WebApi {
           } catch {}
         }
         backups.sort((a, b) => String(b.modifiedAt).localeCompare(String(a.modifiedAt)));
-        return ok({ success: true, directory: backupDir, backups, totalBytes: backups.reduce((sum, item) => sum + item.size, 0) });
+        return ok({ success: true, directory: 'backups', backups, totalBytes: backups.reduce((sum, item) => sum + item.size, 0) });
       }
       if (method === 'POST' && path === '/api/system/backups') {
         const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
@@ -1150,11 +1178,12 @@ export class WebApi {
         if (want.canvasAssets && existsSync(canvasAssetDir)) {
           const name = `canvas-assets.${stamp}.tar.gz`; const target = nodePath.join(backupDir, name);
           const result = spawnSync('tar', ['-C', nodePath.dirname(canvasAssetDir), '-czf', target, nodePath.basename(canvasAssetDir)], { encoding: 'utf8' });
-          if (result.status !== 0) return json(500, { success: false, error: 'backup_tar_failed', detail: String(result.stderr || result.error?.message || '').slice(-500) });
+          if (result.status !== 0) return json(500, { success: false, error: 'backup_tar_failed' });
+          try { await fs.chmod(target, 0o600); } catch { /* best effort */ }
           created.push({ name, size: statSync(target).size });
         }
         if (!created.length) return json(400, { success: false, error: 'backup_no_source_files' });
-        return ok({ success: true, directory: backupDir, backups: created });
+        return ok({ success: true, directory: 'backups', backups: created });
       }
       if (method === 'DELETE' && (path === '/api/system/backups' || path.startsWith('/api/system/backups/'))) {
         const backupDir = nodePath.join(miobotDataDir(), 'backups');
@@ -1164,7 +1193,8 @@ export class WebApi {
         const search = String(request.path || '').split('?')[1] || '';
         for (const [key, value] of new URLSearchParams(search)) backupQuery[key] = value;
         const all = (path === '/api/system/backups' || path.startsWith('/api/system/backups?')) && String(backupQuery.all || '') === '1';
-        const rawName = all ? '' : (() => { try { return decodeURIComponent(path.slice('/api/system/backups/'.length)); } catch { return ''; } })();
+        let rawName = '';
+        if (!all) rawName = decodePathSegment(path.slice('/api/system/backups/'.length));
         const entries = await fs.readdir(backupDir, { withFileTypes: true }).catch(() => []);
         const names = entries.filter((entry) => entry.isFile() && allowed.test(entry.name)).map((entry) => entry.name);
         const targets = all ? names : names.filter((name) => name === rawName);
@@ -1180,11 +1210,14 @@ export class WebApi {
         const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
         const backend = String(body.backend || 'orama').trim().toLowerCase();
         if (!['orama', 'qdrant'].includes(backend)) return json(400, { success: false, error: 'memory_backend_invalid' });
-        const qdrantUrl = String(body.qdrantUrl || '').trim().replace(/\/+$/, '');
+        // Qdrant treats its endpoint as a base URL. Store it without the
+        // parser-added root slash so generated collection URLs do not contain
+        // a double slash and existing env files remain stable.
+        const qdrantUrl = (parseHttpUrl(body.qdrantUrl) || '').replace(/\/+$/, '');
         const collection = String(body.collection || 'miobot_memory').trim();
         const incomingKey = String(body.apiKey || '').trim();
         if (!/^[A-Za-z0-9_-]{1,80}$/.test(collection)) return json(400, { success: false, error: 'qdrant_collection_invalid' });
-        if (backend === 'qdrant' && !/^https?:\/\//i.test(qdrantUrl)) return json(400, { success: false, error: 'qdrant_url_invalid' });
+        if (backend === 'qdrant' && !qdrantUrl) return json(400, { success: false, error: 'qdrant_url_invalid' });
         const envFile = process.env.MIOBOT_ENV_FILE || '/etc/miobot-v2.env';
         let lines: string[] = [];
         try { lines = (await fs.readFile(envFile, 'utf8')).split(/\r?\n/); } catch { lines = []; }
@@ -1195,7 +1228,8 @@ export class WebApi {
           const eq = trimmed.indexOf('=');
           if (eq > 0) current.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
         }
-        const key = incomingKey || current.get('QDRANT_API_KEY') || '';
+        if (/[\r\n\0]/.test(incomingKey)) return json(400, { success: false, error: 'qdrant_api_key_invalid' });
+        const key = incomingKey || decodeEnvironmentValue(current.get('QDRANT_API_KEY') || '');
         if (backend === 'qdrant' && !key) return json(400, { success: false, error: 'qdrant_api_key_required' });
         const updates: Record<string, string> = {
           MIOBOT_MEMORY_BACKEND: backend,
@@ -1211,19 +1245,19 @@ export class WebApi {
           return eq < 1 || !keys.has(trimmed.slice(0, eq));
         });
         while (kept.length && !kept[kept.length - 1]) kept.pop();
-        for (const [name, value] of Object.entries(updates)) kept.push(name + '=' + value);
+        for (const [name, value] of Object.entries(updates)) kept.push(name + '=' + encodeEnvironmentValue(value));
         await fs.mkdir(nodePath.dirname(envFile), { recursive: true });
         const temp = envFile + '.qdrant-' + process.pid + '.tmp';
         await fs.writeFile(temp, kept.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
         await fs.rename(temp, envFile);
         try { await fs.chmod(envFile, 0o600); } catch {}
-        return ok({ success: true, restartRequired: true, backend, configured: Boolean(qdrantUrl && key), collection, qdrantUrl });
+        return ok({ success: true, restartRequired: true, backend, configured: Boolean(qdrantUrl && key), collection, qdrantUrl: redactUrl(qdrantUrl) });
       }      if (method === 'GET' && path === '/api/orchestration/memory/backend') {
         const backend = String(process.env.MIOBOT_MEMORY_BACKEND || 'orama').toLowerCase();
-        const qdrantUrl = String(process.env.QDRANT_URL || '').replace(/\/+$/, '');
+        const qdrantUrl = (parseHttpUrl(process.env.QDRANT_URL) || '').replace(/\/+$/, '');
         const qdrantKey = String(process.env.QDRANT_API_KEY || '');
         const collection = String(process.env.QDRANT_COLLECTION || 'miobot_memory');
-        const result: Record<string, unknown> = { backend, configured: Boolean(qdrantUrl && qdrantKey), collection, qdrantUrl, reachable: false };
+        const result: Record<string, unknown> = { backend, configured: Boolean(qdrantUrl && qdrantKey), collection, qdrantUrl: redactUrl(qdrantUrl), reachable: false };
         if (qdrantUrl && qdrantKey) {
           try {
             const headers = { 'api-key': qdrantKey, 'content-type': 'application/json' };
@@ -1235,7 +1269,7 @@ export class WebApi {
               const count = await fetch(qdrantUrl + '/collections/' + encodeURIComponent(collection) + '/points/count', { method: 'POST', headers, body: JSON.stringify({ exact: true }), signal: AbortSignal.timeout(5000) });
               if (count.ok) result.points = Number((await count.json() as any)?.result?.count || 0);
             } else result.error = 'qdrant_http_' + response.status;
-          } catch (error) { result.error = String((error as Error)?.message || error); }
+          } catch { result.error = 'qdrant_unavailable'; }
         }
         return ok({ success: true, ...result });
       }      if (method === 'POST' && path === '/api/orchestration/memory/actions') {
@@ -1260,7 +1294,7 @@ export class WebApi {
         return ok({ success: true, queued: true, actionId, status: 'queued' });
       }
       if (method === 'GET' && path.startsWith('/api/orchestration/memory/actions/')) {
-        const actionId = decodeURIComponent(path.slice('/api/orchestration/memory/actions/'.length));
+        const actionId = decodePathSegment(path.slice('/api/orchestration/memory/actions/'.length));
         const resultFile = process.env.MIOBOT_MEMORY_RESULT_FILE || nodePath.join(miobotDataDir(), 'orchestration-memory-results.json');
         const content = await fs.readFile(resultFile, 'utf8').catch(() => '');
         let results: unknown[] = [];
@@ -1291,7 +1325,7 @@ export class WebApi {
         return ok({ success: true, traces });
       }
       if (method === 'GET' && path.startsWith('/api/orchestration/traces/')) {
-        const requestId = decodeURIComponent(path.slice('/api/orchestration/traces/'.length));
+        const requestId = decodePathSegment(path.slice('/api/orchestration/traces/'.length));
         const traceFile = process.env.MIOBOT_TRACE_FILE || nodePath.join(miobotDataDir(), 'orchestration-traces.jsonl');
         const content = await fs.readFile(traceFile, 'utf8').catch(() => '');
         const all = content.trim() ? content.trim().split('\n').slice(-500).map((line) => {
@@ -1469,7 +1503,7 @@ export class WebApi {
       if (method === 'GET' && path === '/api/logs') {
         const query = request.query || {};
         const level = String(query.level || '').trim().toLowerCase() || undefined;
-        const contains = String(query.contains || '').trim() || undefined;
+        const contains = String(query.contains || '').trim().slice(0, 500).toLowerCase() || undefined;
         const limit = Math.min(500, Math.max(1, Number(query.limit) || 100));
         const logPath = this.resolveLogPath(query.file);
         const entries: unknown[] = [];
@@ -1481,19 +1515,20 @@ export class WebApi {
             try {
               const record = JSON.parse(line);
               if (level && record.level !== level) continue;
-              if (contains && !JSON.stringify(record).toLowerCase().includes(contains.toLowerCase())) continue;
-              entries.push(record);
+              const safeRecord = redactValue(record);
+              if (contains && !JSON.stringify(safeRecord).toLowerCase().includes(contains)) continue;
+              entries.push(safeRecord);
               if (entries.length >= limit) break;
             } catch { /* skip malformed */ }
           }
         } catch { /* file may not exist yet */ }
-        return ok({ success: true, logs: entries, total: entries.length, file: logPath });
+        return ok({ success: true, logs: entries, total: entries.length, file: nodePath.basename(logPath) });
       }
       // ── R18/日志原始文本：GET /api/logs/raw（面板"复制"按钮用，返回可复制的纯文本）──
       if (method === 'GET' && path === '/api/logs/raw') {
         const query = request.query || {};
         const level = String(query.level || '').trim().toLowerCase() || undefined;
-        const contains = String(query.contains || '').trim() || undefined;
+        const contains = String(query.contains || '').trim().slice(0, 500).toLowerCase() || undefined;
         const limit = Math.min(2000, Math.max(1, Number(query.limit) || 200));
         const logPath = this.resolveLogPath(query.file);
         const lines: string[] = [];
@@ -1504,14 +1539,16 @@ export class WebApi {
             try {
               const record = JSON.parse(line);
               if (level && record.level !== level) continue;
-              if (contains && !JSON.stringify(record).toLowerCase().includes(contains.toLowerCase())) continue;
+              const safeRecord = redactValue(record) as Record<string, unknown>;
+              if (contains && !JSON.stringify(safeRecord).toLowerCase().includes(contains)) continue;
+              Object.assign(record, safeRecord);
               const ts = String(record.timestamp || '');
               const lv = String(record.level || '').toUpperCase().padEnd(5);
               const scope = String(record.scope || '');
               const msg = String(record.message || '');
               const data = record.data ? ' ' + JSON.stringify(record.data) : '';
               const err = record.error ? ' ERROR=' + JSON.stringify(record.error) : '';
-              lines.push(`${ts} [${lv}] ${scope}: ${msg}${data}${err}`);
+              lines.push(redactSensitiveText(`${ts} [${lv}] ${scope}: ${msg}${data}${err}`));
               if (lines.length >= limit) break;
             } catch { /* skip */ }
           }
@@ -1575,8 +1612,7 @@ export class WebApi {
       return json(404, { success: false, error: 'Not Found' });
     } catch (error) {
       if (error instanceof WebApiError) return json(error.status, { success: false, error: error.message });
-      const message = error instanceof Error ? error.message : String(error);
-      return json(500, { success: false, error: message });
+      return json(500, { success: false, error: 'internal_error' });
     }
   }
 }
@@ -1657,6 +1693,74 @@ function json<T>(status: WebApiStatus, body: T): WebApiResponse<T> {
 function normalizePath(path: string): string {
   const raw = String(path || '/').split('?')[0] || '/';
   return raw.endsWith('/') && raw.length > 1 ? raw.slice(0, -1) : raw;
+}
+
+/** Decode one route component without allowing an encoded path separator to
+ * change the route shape. Malformed requests are client errors rather than
+ * internal server errors. */
+function decodePathSegment(raw: unknown): string {
+  const encoded = String(raw ?? '');
+  if (!encoded || encoded.length > 2048) throw new WebApiError(400, '路径参数无效');
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(encoded);
+  } catch {
+    throw new WebApiError(400, '路径参数编码无效');
+  }
+  if (/[\/\\\0]/.test(decoded) || /[\u0000-\u001f\u007f]/.test(decoded)) {
+    throw new WebApiError(400, '路径参数包含非法字符');
+  }
+  return decoded;
+}
+
+/** Route and fetch validation for user-configured MCP endpoints. */
+function parseHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const raw = value.trim();
+  if (!raw || raw.length > 2048) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.hash) return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+/** MCP IDs become JSON object keys and file/URL path components. */
+function isSafeIdentifier(value: unknown, maxLength: number): value is string {
+  if (typeof value !== 'string' || value.length < 1 || value.length > maxLength) return false;
+  if (value === '__proto__' || value === 'constructor' || value === 'prototype') return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._:@-]*$/.test(value);
+}
+
+function decodeEnvironmentValue(raw: string): string {
+  const value = String(raw ?? '').trim();
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    // EnvironmentFile follows POSIX double-quote backslash rules, without
+    // expanding dollar signs or backticks. Preserve other escape sequences.
+    return value.slice(1, -1).replace(/\\([\\"$`])/g, '$1');
+  }
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1);
+  return value;
+}
+
+function encodeEnvironmentValue(value: string): string {
+  const text = String(value ?? '');
+  if (/[\r\n\0]/.test(text)) throw new WebApiError(400, '环境变量值包含非法字符');
+  // systemd EnvironmentFile keeps dollar signs and backticks literal. Only
+  // backslashes and double quotes need escaping inside the quoted value.
+  if (/^[A-Za-z0-9_./:@%+?&=,-]+$/.test(text)) return text;
+  return '"' + text.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+function redactUrl(value: string): string {
+  try {
+    const parsed = new URL(value);
+    parsed.username = ''; parsed.password = ''; parsed.search = ''; parsed.hash = '';
+    return parsed.toString();
+  } catch { return ''; }
 }
 
 function isCompactRequest(path: string): boolean {

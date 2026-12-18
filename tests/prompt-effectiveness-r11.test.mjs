@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 
 import { createDefaultConfig } from '../dist/packages/config/src/index.js';
-import { buildAgentSystemPrompt } from '../dist/apps/bot/src/agent-host.js';
+import { buildAgentSystemPrompt, buildAgentSystemPromptForGroup } from '../dist/apps/bot/src/agent-host.js';
 import { buildSunoComposerPrompt, SunoPromptComposer } from '../dist/apps/bot/src/suno-composer.js';
 import { SunoClient } from '../dist/packages/orchestration/src/index.js';
 import { createImagePromptPipeline } from '../dist/apps/bot/src/image-pipeline.js';
@@ -26,6 +26,21 @@ test('prompt audit: Agent persona and generic tool topology are injected', () =>
   assert.match(prompt, /工具可以组合使用/);
   assert.match(prompt, /tool result 回填/);
   assert.match(prompt, /外部事实/);
+});
+
+test('prompt audit: group persona replaces global instructions and can disable them', () => {
+  const cfg = createDefaultConfig();
+  cfg.bot.persona = { enabled: true, name: '全局名字', systemPrompt: 'GLOBAL_PERSONA_SENTINEL' };
+  cfg.bot.groupOverrides['3000'] = { persona: { name: '群内名字', systemPrompt: 'GROUP_PERSONA_SENTINEL' } };
+  const groupPrompt = buildAgentSystemPromptForGroup(cfg, '3000');
+  assert.match(groupPrompt, /^你是 群内名字，/);
+  assert.match(groupPrompt, /GROUP_PERSONA_SENTINEL/);
+  assert.doesNotMatch(groupPrompt, /GLOBAL_PERSONA_SENTINEL|全局名字/);
+
+  cfg.bot.groupOverrides['3000'] = { persona: { enabled: false } };
+  const disabledPrompt = buildAgentSystemPromptForGroup(cfg, '3000');
+  assert.match(disabledPrompt, /^你是 Miobot，/);
+  assert.doesNotMatch(disabledPrompt, /GLOBAL_PERSONA_SENTINEL|全局名字/);
 });
 
 test('prompt audit: prompt registry only emits active sections in order', () => {

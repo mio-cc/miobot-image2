@@ -85,6 +85,7 @@ function harness(options = {}) {
         return options.preflightToolCall(input);
       },
     } : {}),
+    ...(options.resolveJob ? { resolveJob: options.resolveJob } : {}),
   });
   return {
     runtime, model, sessions, registry, executor,
@@ -492,6 +493,87 @@ test('agent-loop R3: turn timeout preserves completed tool results and runs a sh
   assert.equal(result.toolResults?.length, 1);
   assert.match(String(result.toolResults?.[0]?.content), /已完成的搜索结果/);
   assert.equal(h.model.requests.length, 3);
+});
+
+test('agent-loop R3: timeout finalization persists the completed tool exchange', async () => {
+  const h = harness({
+    responses: [
+      toolResponse([{ id: 'c_timeout', name: 'echo', arguments: { value: '已完成' } }]),
+      () => new Promise(() => {}),
+      { assistant: { text: '已根据查到的结果给出部分回答。' } },
+    ],
+    limits: { turnTimeoutMs: 100, maxModelRounds: 4 },
+  });
+  const input = turnInput({ userText: '查一下并总结' });
+  const result = await h.runtime.runTurn(input);
+  assert.equal(result.status, 'completed');
+
+  const saved = h.sessions.load(input.sessionKey);
+  assert.ok(saved.messages.some((message) => message.role === 'user' && message.content === '查一下并总结'));
+  assert.ok(saved.messages.some((message) => message.role === 'assistant' && message.toolCalls?.some((call) => call.id === 'c_timeout')));
+  assert.ok(saved.messages.some((message) => message.role === 'tool' && message.toolCallId === 'c_timeout'));
+  assert.ok(saved.messages.some((message) => message.role === 'assistant' && message.content === '已根据查到的结果给出部分回答。'));
+});
+
+test('agent-loop R3: timeout without usable results persists failed tool exchanges', async () => {
+  const h = harness({
+    responses: [
+      toolResponse([{ id: 'c_failed_timeout', name: 'echo', arguments: { value: 'x' } }]),
+      () => new Promise(() => {}),
+    ],
+    handler: async () => ({
+      ok: false,
+      error: makeToolError({
+        code: 'permission_denied',
+        message: '拒绝执行',
+        callId: 'c_failed_timeout',
+        toolName: 'echo',
+        retryable: false,
+      }),
+    }),
+    limits: { turnTimeoutMs: 100, maxModelRounds: 4 },
+  });
+  const input = turnInput({ userText: '执行后总结' });
+  const result = await h.runtime.runTurn(input);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'turn_timeout');
+
+  const saved = h.sessions.load(input.sessionKey);
+  assert.ok(saved.messages.some((message) => message.role === 'user' && message.content === '执行后总结'));
+  assert.ok(saved.messages.some((message) => message.role === 'assistant' && message.toolCalls?.some((call) => call.id === 'c_failed_timeout')));
+  assert.ok(saved.messages.some((message) => message.role === 'tool' && message.toolCallId === 'c_failed_timeout' && message.isError));
+});
+
+test('agent-loop R3: orphaned pending job is removed from persisted session state', async () => {
+  const h = harness({
+    responses: [],
+    resolveJob: () => ({ jobId: 'job-orphan', status: 'succeeded' }),
+  });
+  const input = turnInput({
+    metadata: { resumeJob: true, resumeJobId: 'job-orphan' },
+  });
+  h.sessions.save({
+    sessionKey: input.sessionKey,
+    turnId: 'previous-turn',
+    messages: [{ role: 'user', content: '生成文件' }],
+    pendingJobs: [{
+      jobId: 'job-orphan',
+      status: 'running',
+      toolName: 'echo',
+      callId: 'missing-call',
+      createdAt: '2026-10-26T12:00:00.000Z',
+    }],
+    pinnedFacts: {},
+    artifacts: [],
+    configRevision: 'rev-1',
+    runtimeVersion: 'r3',
+  });
+
+  const result = await h.runtime.runTurn(input);
+  assert.equal(result.status, 'suspended');
+  assert.equal(result.meta?.reason, 'async_job_pending_missing_call');
+  assert.equal(h.sessions.load(input.sessionKey).pendingJobs, undefined);
+  assert.equal(h.model.requests.length, 0);
 });
 
 test('tool executor: parent deadline clamps and rejects expired tool execution', async () => {

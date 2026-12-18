@@ -41,6 +41,16 @@ test('buildGroupContext: 排除 bot 自己 + 触发消息', () => {
   assert.ok(out.includes('U2 [QQ:2]: 在的'));
 });
 
+test('buildGroupContext: sender.user_id 也用于排除 bot 自己', () => {
+  const msgs = [
+    { message_id: 70, sender: { user_id: '10000', nickname: 'bot' }, message: [{ type: 'text', data: { text: 'bot reply' } }] },
+    { message_id: 71, sender: { user_id: '2', nickname: 'user' }, message: [{ type: 'text', data: { text: 'hello' } }] },
+  ];
+  const out = buildGroupContext({ messages: msgs, anchorMessageId: 999, selfId: '10000', options: OPTS }).context;
+  assert.equal(out.includes('bot reply'), false);
+  assert.equal(out.includes('hello'), true);
+});
+
 test('buildGroupContext: 图片 URL 保留/占位', () => {
   const msgs = [
     mkMsg(1, 1, '', [{ type: 'text', data: { text: '看图' } }, { type: 'image', data: { url: 'http://x/a.png' } }]),

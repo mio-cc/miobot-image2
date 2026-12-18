@@ -23,18 +23,42 @@ const groupOverrides = computed(() => (config.value as any)?.bot?.groupOverrides
 
 const overrideEntries = computed(() => Object.entries(groupOverrides.value) as Array<[string, any]>);
 
+function hasOwn(record: object | null | undefined, key: string): boolean {
+    return record != null && Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function ownGroupOverride(gid: string): any {
+    const overrides = groupOverrides.value;
+    return hasOwn(overrides, gid) ? (overrides as any)[gid] : undefined;
+}
+
 function addGroupOverride() {
     const bot = (config.value as any)?.bot;
     if (!bot) return;
-    if (!bot.groupOverrides) bot.groupOverrides = {};
     const gid = prompt('输入群号：');
     if (!gid || !gid.trim()) return;
-    bot.groupOverrides[gid.trim()] = { replyMode: 'auto', voice: 'auto' };
+    const id = gid.trim();
+    const current = bot.groupOverrides && typeof bot.groupOverrides === 'object' && !Array.isArray(bot.groupOverrides)
+        ? bot.groupOverrides : {};
+    // 计算属性写入会把 __proto__ 当作普通自有键，不触发 Object.prototype setter。
+    bot.groupOverrides = { ...current, [id]: { replyMode: 'auto', voice: 'auto' } };
+}
+function updateGroupPersonaName(gid: string, event: Event) {
+    const entry = ownGroupOverride(gid);
+    if (!entry || typeof entry !== 'object') return;
+    const name = (event.target as HTMLInputElement | null)?.value || '';
+    const persona = entry.persona && typeof entry.persona === 'object' ? entry.persona : {};
+    if (name) persona.name = name;
+    else delete persona.name;
+    if (Object.keys(persona).length) entry.persona = persona;
+    else delete entry.persona;
 }
 function removeGroupOverride(gid: string) {
     const bot = (config.value as any)?.bot;
     if (!bot?.groupOverrides) return;
-    delete bot.groupOverrides[gid];
+    const next = { ...bot.groupOverrides };
+    delete next[gid];
+    bot.groupOverrides = next;
 }
 
 const strategyOptions = [
@@ -270,7 +294,7 @@ const groupVoiceOptions = [
               <AppSelect v-model="entry.voice" :options="groupVoiceOptions" />
             </FormField>
             <FormField label="群人设名" hint="留空=用全局人设">
-              <input v-model="entry.personaName" class="input-field" placeholder="如：群A专属" />
+              <input :value="entry.persona?.name || ''" class="input-field" placeholder="如：群A专属" @input="updateGroupPersonaName(gid, $event)" />
             </FormField>
           </div>
           <button class="btn-danger !px-2 !py-0.5" title="删除此群覆盖" @click="removeGroupOverride(gid)">×</button>

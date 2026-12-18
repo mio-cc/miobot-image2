@@ -8,7 +8,7 @@ import { shapeEditRequest, shapeGenerationRequest, type ShapeProfileHints } from
 import { applyFix, applyLearned, diagnose, healingKey, rememberFix, type HealingFix } from './capability/healing.js';
 import { imageEditTransportsFor } from './capability/params.js';
 import { NodeConcurrencyGate } from './gate.js';
-import { buildMultipartImageEdit, resolveImageBytes } from './dialects/multipart.js';
+import { buildMultipartImageEdit, resolveImageBytes, type ResolvedImage } from './dialects/multipart.js';
 import { anthropicDialect } from './dialects/anthropic.js';
 import { customDialect } from './dialects/custom.js';
 import { falDialect } from './dialects/fal.js';
@@ -171,13 +171,13 @@ export class ModelClient {
     };
   }
   async vision(nodeIndex: number, req: VisionRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.imageUrls);
+    const resolved = await this.resolveImageUrls(nodeIndex, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('vision', nodeIndex, r.model, r.timeoutMs,
       (d, n) => requireBuilder(d, 'buildVision', n, r), ModelClient.withUsage((d, data) => d.parseChat(data)));
   }
   async interrogate(nodeIndex: number, req: InterrogateRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.imageUrls);
+    const resolved = await this.resolveImageUrls(nodeIndex, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('interrogate', nodeIndex, r.model, r.timeoutMs,
       (d, n) => requireBuilder(d, 'buildVision', n, { model: r.model, prompt: r.prompt || DEFAULT_INTERROGATE_PROMPT, imageUrls: r.imageUrls, maxTokens: r.maxTokens, timeoutMs: r.timeoutMs }),
@@ -234,8 +234,24 @@ export class ModelClient {
     if (!this.registry.shouldAttempt(req.model, 'image.edit', node)) {
       throw new ModelError(`模型 "${req.model}" 不具备能力 image.edit`, { category: 'validation', retryable: false, code: 'capability_unsupported' });
     }
-    const images = await Promise.all(req.images.map((ref) => resolveImageBytes(ref)));
-    const mask = req.mask ? await resolveImageBytes(req.mask) : undefined;
+    const downloadTimeoutMs = Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs));
+    const downloadController = new AbortController();
+    let images: ResolvedImage[];
+    let mask: ResolvedImage | undefined;
+    try {
+      images = await Promise.all(req.images.map((ref) => resolveImageBytes(ref, globalThis.fetch, {
+        timeoutMs: downloadTimeoutMs,
+        signal: downloadController.signal,
+      })));
+      mask = req.mask ? await resolveImageBytes(req.mask, globalThis.fetch, {
+        timeoutMs: downloadTimeoutMs,
+        signal: downloadController.signal,
+      }) : undefined;
+    } catch (error) {
+      // 一个参考图失败时，停止同一批次中仍在进行的其它下载，避免悬挂连接继续占用资源。
+      downloadController.abort();
+      throw error;
+    }
     const plan = buildMultipartImageEdit(node, req, images, mask);
 
     const response = await this.gated(nodeIndex, () => this.transport({ ...plan, timeoutMs: Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs)) }));
@@ -597,7 +613,7 @@ export class ModelClient {
    * 其它方言(OpenAI/Anthropic/custom)直接收 http URL,无需下载。
    * 下载失败时保留原 URL(让上游报错,至少有明确错误信息)。
    */
-  private async resolveImageUrls(nodeIndex: number, imageUrls: string[] | undefined): Promise<string[]> {
+  private async resolveImageUrls(nodeIndex: number, imageUrls: string[] | undefined, timeoutMs?: number): Promise<string[]> {
     if (!Array.isArray(imageUrls) || !imageUrls.length) return imageUrls || [];
     const idx = this.resolveIndex(nodeIndex);
     const node = this.nodes[idx];
@@ -613,12 +629,10 @@ export class ModelClient {
       if (!u) continue;
       if (!/^https?:\/\//i.test(u)) { resolved.push(u); continue; }
       try {
-        const res = await fetch(u);
-        if (!res.ok) { resolved.push(u); continue; }
-        const buf = Buffer.from(await res.arrayBuffer());
-        const mime = res.headers.get('content-type') || 'image/png';
-        resolved.push(`data:${mime};base64,${buf.toString('base64')}`);
-      } catch {
+        const image = await resolveImageBytes(u, globalThis.fetch, { timeoutMs });
+        resolved.push(`data:${image.mimeType};base64,${Buffer.from(image.bytes).toString('base64')}`);
+      } catch (error) {
+        if (error instanceof ModelError && error.category === 'timeout') throw error;
         // 下载失败保留原 URL,上游会报错(比静默丢图好)
         resolved.push(u);
       }

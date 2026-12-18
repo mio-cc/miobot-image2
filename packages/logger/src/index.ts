@@ -40,7 +40,23 @@ export interface LogQuery {
 }
 
 const LEVEL_WEIGHT: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-const DEFAULT_REDACT_KEYS = ['password', 'passwordSeed', 'token', 'authorization', 'apiKey', 'key', 'secret'];
+const DEFAULT_REDACT_KEYS = [
+  'password',
+  'passwordSeed',
+  'token',
+  'accessToken',
+  'refreshToken',
+  'authorization',
+  'apiKey',
+  'api_key',
+  'x-api-key',
+  'clientSecret',
+  'client_secret',
+  'cookie',
+  'set-cookie',
+  'key',
+  'secret',
+];
 
 export class MemoryLogSink implements LoggerSink {
   readonly maxEntries: number;
@@ -96,9 +112,12 @@ export class JsonFileLogSink implements LoggerSink {
 
   write(record: LogRecord): void {
     try {
-      fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      const directory = path.dirname(this.filePath);
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(directory, 0o700); } catch { /* best effort */ }
       rotateIfNeeded(this.filePath, this.maxBytes);
-      fs.appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, 'utf8');
+      fs.appendFileSync(this.filePath, JSON.stringify(record) + '\n', 'utf8');
+      try { fs.chmodSync(this.filePath, 0o600); } catch { /* best effort */ }
     } catch {
       // Logging must never break runtime behavior.
     }
@@ -141,7 +160,7 @@ export class StructuredLogger {
       timestamp: this.clock().toISOString(),
       level,
       scope: this.scope,
-      message,
+      message: redactSensitiveText(message),
     };
     const redacted = redactValue(data, new Set(this.redactKeys.map((key) => key.toLowerCase())));
     if (redacted !== undefined) {
@@ -159,12 +178,37 @@ export function createLogger(options: LoggerOptions = {}): StructuredLogger {
 
 export function redactValue(value: unknown, redactKeys: Set<string> = new Set(DEFAULT_REDACT_KEYS.map((key) => key.toLowerCase()))): unknown {
   if (Array.isArray(value)) return value.map((item) => redactValue(item, redactKeys));
+  if (typeof value === 'string') return redactSensitiveText(value);
   if (!isRecord(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
-    out[key] = redactKeys.has(key.toLowerCase()) ? '[REDACTED]' : redactValue(item, redactKeys);
+    out[key] = isSensitiveLogKey(key, redactKeys) ? '[REDACTED]' : redactValue(item, redactKeys);
   }
   return out;
+}
+
+/**
+ * 脱敏日志中的非结构化文本。对象字段名只能覆盖一部分泄露路径，
+ * 例如完整 URL、错误信息或 message 里的 Bearer/API token。
+ */
+export function redactSensitiveText(value: string): string {
+  let output = String(value ?? '');
+  output = output.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, '[REDACTED PRIVATE KEY]');
+  output = output.replace(/(https?:\/\/)([^\s/@]+):([^\s/@]+)@/gi, '$1[REDACTED]@');
+  output = output.replace(/(\b(?:bearer|basic)\s+)[^\s,;]+/gi, '$1[REDACTED]');
+  output = output.replace(/([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|authorization|password|secret|token|key)=)[^&#\s"'<>]*/gi, '$1[REDACTED]');
+  output = output.replace(/(\b(?:sk|sess|xox[baprs]|gh[pousr])[-_])[A-Za-z0-9_-]{8,}/gi, '$1[REDACTED]');
+  return output;
+}
+
+function isSensitiveLogKey(key: string, redactKeys: Set<string>): boolean {
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (redactKeys.has(key.toLowerCase()) || redactKeys.has(normalized)) return true;
+  return /(?:access|refresh|id)?token$/.test(normalized)
+    || normalized === 'key'
+    || /(?:api|client|private|secret|signing|encryption|ssh|deploy)key$/.test(normalized)
+    || /(?:client)?secret$/.test(normalized)
+    || /(?:password|passwd|authorization|cookie|credential)s?$/.test(normalized);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -179,6 +223,7 @@ function rotateIfNeeded(filePath: string, maxBytes: number): void {
     const rotated = `${filePath}.1`;
     fs.rmSync(rotated, { force: true });
     fs.renameSync(filePath, rotated);
+    try { fs.chmodSync(rotated, 0o600); } catch { /* best effort */ }
   } catch {
     // Best-effort rotation.
   }

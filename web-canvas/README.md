@@ -102,7 +102,7 @@ For UI changes, have Codex run `pnpm dev` and verify the Vite app in a browser a
 `pnpm dev` starts both services:
 
 - API: Hono on `http://localhost:8787` by default.
-- Web: Vite on `http://localhost:5173`, proxying `/api` to the API service. The dev server uses a strict port so a stale app on `5173` cannot hide that this project failed to start.
+- Web: Vite on `http://localhost:5173`, proxying `/canvas-api` to the API service (the API also accepts its native `/api` routes). The dev server uses a strict port so a stale app on `5173` cannot hide that this project failed to start.
 
 Use the right-side AI panel to enter a prompt, choose a scene size, and generate. When one image shape is selected on the canvas, the generate button switches to reference-image generation. The canvas autosaves to the local API after edits, and recent generation history provides locate, rerun, and download actions for stored outputs.
 

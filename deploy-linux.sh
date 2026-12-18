@@ -17,12 +17,15 @@ set -Eeuo pipefail
 # Existing systemd installs: git-update/rebuild auto-detect the service
 # WorkingDirectory and EnvironmentFile, and preserve existing env values that
 # the caller did not explicitly override.
+umask 077
 
 # Track whether a value came from the caller. git-update/rebuild must not
 # overwrite an existing service layout or env file with generic defaults.
 flag_set() { local name="$1"; [[ -v "$name" ]] && printf '1' || printf '0'; }
 APP_DIR_SET="$(flag_set APP_DIR)"
 SERVICE_NAME_SET="$(flag_set SERVICE_NAME)"
+SERVICE_USER_SET="$(flag_set SERVICE_USER)"
+SERVICE_GROUP_SET="$(flag_set SERVICE_GROUP)"
 ENV_FILE_SET="$(flag_set ENV_FILE)"
 HOST_SET="$(flag_set HOST)"
 PORT_SET="$(flag_set PORT)"
@@ -42,6 +45,8 @@ LOG_DIR_SET="$(flag_set LOG_DIR)"
 
 APP_NAME="${APP_NAME:-miobot-v2}"
 SERVICE_NAME="${SERVICE_NAME:-miobot-v2}"
+SERVICE_USER="${SERVICE_USER-${APP_NAME}}"
+SERVICE_GROUP="${SERVICE_GROUP-${SERVICE_USER}}"
 APP_DIR="${APP_DIR:-/opt/${APP_NAME}}"
 PORT="${PORT:-3018}"
 HOST="${HOST:-0.0.0.0}"
@@ -75,6 +80,9 @@ PROJECT_SOURCE="${PROJECT_SOURCE:-$(cd -- "${SCRIPT_DIR}" && pwd)}"
 NODE_BIN="${NODE_BIN:-}"
 NPM_BIN="${NPM_BIN:-}"
 PNPM_BIN="${PNPM_BIN:-}"
+SERVICE_MIGRATION_NEEDED=0
+EXISTING_SERVICE_USER=""
+EXISTING_SERVICE_GROUP=""
 
 log() { printf '\033[1;34m[miobot]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[miobot]\033[0m %s\n' "$*"; }
@@ -84,8 +92,71 @@ have_cmd() { command -v "$1" >/dev/null 2>&1; }
 env_file_value() {
   local key="$1" value=""
   [ -f "$ENV_FILE" ] || return 1
-  value="$(sed -n "s/^${key}=//p" "$ENV_FILE" | tail -n 1)"
+  value="$(awk -v key="$key" 'index($0, key "=") == 1 { value=substr($0, length(key) + 2) } END { printf "%s", value }' "$ENV_FILE")"
+  case "$value" in
+    \"*\") value="$(printf '%s' "$value" | sed -e 's/^\"//' -e 's/\"$//' -e 's/\\\"/\"/g' -e 's/\\\\/\\/g')" ;;
+    \'*\') value="$(printf '%s' "$value" | sed -e "s/^'//" -e "s/'$//")" ;;
+  esac
   [ -n "$value" ] && printf '%s' "$value"
+}
+
+env_file_quote() {
+  local value="$1"
+  case "$value" in
+    *$'\r'*|*$'\n'*) fail "EnvironmentFile 值不能包含换行。" ;;
+  esac
+  value="$(printf '%s' "$value" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  printf '"%s"' "$value"
+}
+
+write_env_line() {
+  printf '%s=%s\n' "$1" "$(env_file_quote "$2")"
+}
+
+normalize_path_value() {
+  local name="$1" value="$2" normalized
+  [ -n "$value" ] || fail "${name} 不能为空。"
+  [[ "$value" = /* ]] || fail "${name} 必须是绝对路径：$value"
+  [[ "$value" != *[[:space:]]* ]] || fail "${name} 不能包含空白字符。"
+  [[ "$value" != *$'\r'* && "$value" != *$'\n'* ]] || fail "${name} 不能包含换行。"
+  normalized="$(realpath -m -- "$value" 2>/dev/null)" || fail "${name} 不是有效路径：$value"
+  case "$normalized" in
+    /|/etc|/usr|/usr/local|/var|/var/lib|/var/log|/home|/root|/opt|/tmp|/bin|/sbin|/lib|/lib64|/boot|/dev|/proc|/sys|/run|/srv|/mnt|/media)
+      fail "${name} 指向受保护的系统目录：$normalized" ;;
+  esac
+  printf '%s' "$normalized"
+}
+
+validate_identifier() {
+  local name="$1" value="$2"
+  [[ "$value" =~ ^[A-Za-z_][A-Za-z0-9_.@-]{0,62}$ ]] || fail "${name} 含有非法字符：$value"
+}
+
+validate_account_name() {
+  local name="$1" value="$2"
+  [[ "$value" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] || fail "${name} 必须是有效的 Linux 用户/组名：$value"
+  [ "$value" != root ] || fail "${name} 不能是 root；root 仅用于执行部署脚本。"
+}
+
+validate_configuration() {
+  validate_identifier APP_NAME "$APP_NAME"
+  validate_identifier SERVICE_NAME "$SERVICE_NAME"
+  validate_account_name SERVICE_USER "$SERVICE_USER"
+  validate_account_name SERVICE_GROUP "$SERVICE_GROUP"
+  [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || fail "PORT 必须是 1-65535 的整数。"
+  [ -n "$HOST" ] && [ "$(printf '%s' "$HOST" | wc -c)" -le 253 ] || fail "HOST 无效。"
+  [[ "$HOST" != *[[:space:]]* && "$HOST" != *$'\r'* && "$HOST" != *$'\n'* ]] || fail "HOST 含有非法字符。"
+  APP_DIR="$(normalize_path_value APP_DIR "$APP_DIR")"
+  DATA_DIR="$(normalize_path_value DATA_DIR "$DATA_DIR")"
+  RUNTIME_DIR="$(normalize_path_value RUNTIME_DIR "$RUNTIME_DIR")"
+  CONFIG_PATH="$(normalize_path_value CONFIG_PATH "$CONFIG_PATH")"
+  CANVAS_STATE_PATH="$(normalize_path_value CANVAS_STATE_PATH "$CANVAS_STATE_PATH")"
+  CANVAS_ASSET_DIR="$(normalize_path_value CANVAS_ASSET_DIR "$CANVAS_ASSET_DIR")"
+  LOG_DIR="$(normalize_path_value LOG_DIR "$LOG_DIR")"
+  ENV_FILE="$(normalize_path_value ENV_FILE "$ENV_FILE")"
+  if [ "$APP_DIR" = "$DATA_DIR" ] || [ "$APP_DIR" = "$RUNTIME_DIR" ] || [ "$DATA_DIR" = "$LOG_DIR" ]; then
+    fail "APP_DIR、DATA_DIR、RUNTIME_DIR、LOG_DIR 不能指向同一目录。"
+  fi
 }
 
 resolved_env_value() {
@@ -98,6 +169,9 @@ resolved_env_value() {
 # git-update/rebuild must operate on the directory and env file of the
 # already-installed service rather than the generic /opt/miobot-v2 defaults.
 detect_runtime_layout() {
+  SERVICE_MIGRATION_NEEDED=0
+  EXISTING_SERVICE_USER=""
+  EXISTING_SERVICE_GROUP=""
   command -v systemctl >/dev/null 2>&1 || return 0
   if ! systemctl cat "$SERVICE_NAME" >/dev/null 2>&1; then
     # No installed service yet. For source-checkout rebuilds, use the script
@@ -123,6 +197,29 @@ detect_runtime_layout() {
     ef="${ef#-}"
     ef="${ef#\"}"; ef="${ef%\"}"
     [ -n "$ef" ] && ENV_FILE="$ef"
+  fi
+
+  # A previous release ran the unit as root. Preserve an existing non-root
+  # account when it is already configured, but migrate root/default units to
+  # the dedicated account selected above. Explicit SERVICE_USER/GROUP values
+  # always win.
+  local unit_user unit_group
+  unit_user="$(systemctl cat "$SERVICE_NAME" 2>/dev/null | sed -n 's/^[[:space:]]*User=//p' | tail -n 1)"
+  unit_group="$(systemctl cat "$SERVICE_NAME" 2>/dev/null | sed -n 's/^[[:space:]]*Group=//p' | tail -n 1)"
+  EXISTING_SERVICE_USER="$unit_user"
+  EXISTING_SERVICE_GROUP="$unit_group"
+  if [ "$SERVICE_USER_SET" = 0 ] && [ -n "$unit_user" ] && [ "$unit_user" != root ]; then
+    SERVICE_USER="$unit_user"
+  fi
+  if [ "$SERVICE_GROUP_SET" = 0 ] && [ -n "$unit_group" ] && [ "$unit_group" != root ]; then
+    SERVICE_GROUP="$unit_group"
+  fi
+  if [ "$SERVICE_GROUP_SET" = 0 ] && [ -z "$unit_group" ] && [ -n "$unit_user" ] && [ "$unit_user" != root ]; then
+    SERVICE_GROUP="$SERVICE_USER"
+  fi
+  if [ -z "$unit_user" ] || [ "$unit_user" = root ] || [ "$unit_user" != "$SERVICE_USER" ] || { [ -n "$unit_group" ] && [ "$unit_group" != "$SERVICE_GROUP" ]; }; then
+    SERVICE_MIGRATION_NEEDED=1
+    warn "现有服务账户为 ${unit_user:-root}:${unit_group:-默认组}，本次部署将迁移到 ${SERVICE_USER}:${SERVICE_GROUP}。"
   fi
 
   if [ -f "$ENV_FILE" ]; then
@@ -157,11 +254,98 @@ detect_runtime_layout() {
   fi
 
   log "运行布局：APP_DIR=${APP_DIR} ENV_FILE=${ENV_FILE}"
+  validate_configuration
 }
 
 
 require_root() {
   [ "$(id -u)" -eq 0 ] || fail "请用 root 执行：sudo bash deploy-linux.sh $ACTION"
+}
+
+group_exists() {
+  local group="$1"
+  if have_cmd getent; then
+    getent group "$group" >/dev/null 2>&1
+  else
+    grep -q -- "^${group}:" /etc/group
+  fi
+}
+
+user_exists() {
+  id -u "$1" >/dev/null 2>&1
+}
+
+group_gid() {
+  local group="$1"
+  if have_cmd getent; then
+    getent group "$group" | awk -F: 'NR == 1 { print $3; exit }'
+  else
+    awk -F: -v group="$group" '$1 == group { print $3; exit }' /etc/group
+  fi
+}
+
+ensure_service_account() {
+  validate_account_name SERVICE_USER "$SERVICE_USER"
+  validate_account_name SERVICE_GROUP "$SERVICE_GROUP"
+
+  if ! group_exists "$SERVICE_GROUP"; then
+    log "创建 systemd 组：$SERVICE_GROUP"
+    if have_cmd groupadd; then
+      groupadd --system "$SERVICE_GROUP"
+    elif have_cmd addgroup; then
+      addgroup --system "$SERVICE_GROUP" 2>/dev/null || addgroup -S "$SERVICE_GROUP"
+    else
+      fail "找不到 groupadd/addgroup，无法创建服务组：$SERVICE_GROUP"
+    fi
+  fi
+
+  if ! user_exists "$SERVICE_USER"; then
+    local nologin
+    nologin="$(command -v nologin 2>/dev/null || true)"
+    [ -n "$nologin" ] || nologin=/usr/sbin/nologin
+    log "创建 systemd 用户：$SERVICE_USER"
+    if have_cmd useradd; then
+      useradd --system --gid "$SERVICE_GROUP" --home-dir "$APP_DIR" --no-create-home --shell "$nologin" "$SERVICE_USER"
+    elif have_cmd adduser; then
+      if ! adduser --system --ingroup "$SERVICE_GROUP" --home "$APP_DIR" --no-create-home --shell "$nologin" "$SERVICE_USER" 2>/dev/null; then
+        adduser -S -D -H -G "$SERVICE_GROUP" -s "$nologin" "$SERVICE_USER"
+      fi
+    else
+      fail "找不到 useradd/adduser，无法创建服务用户：$SERVICE_USER"
+    fi
+  fi
+
+  user_exists "$SERVICE_USER" || fail "服务用户创建失败：$SERVICE_USER"
+  group_exists "$SERVICE_GROUP" || fail "服务组创建失败：$SERVICE_GROUP"
+  local uid gid
+  uid="$(id -u "$SERVICE_USER")"
+  gid="$(group_gid "$SERVICE_GROUP")"
+  [ "$uid" != 0 ] || fail "服务用户不能映射到 root：$SERVICE_USER"
+  [ -n "$gid" ] && [ "$gid" != 0 ] || fail "服务组不能映射到 root：$SERVICE_GROUP"
+}
+
+service_ownership() {
+  local managed path
+  for managed in "$APP_DIR" "$DATA_DIR" "$RUNTIME_DIR" "$CANVAS_ASSET_DIR" "$LOG_DIR"; do
+    [ -e "$managed" ] || continue
+    [ ! -L "$managed" ] || fail "运行目录不能是符号链接：$managed"
+    chown -R --no-dereference "${SERVICE_USER}:${SERVICE_GROUP}" "$managed" || fail "无法设置目录归属：$managed"
+  done
+
+  for path in "$CONFIG_PATH" "$CANVAS_STATE_PATH" "$ENV_FILE"; do
+    [ -e "$path" ] || continue
+    [ ! -L "$path" ] || fail "服务文件不能是符号链接：$path"
+    chown "${SERVICE_USER}:${SERVICE_GROUP}" "$path" || fail "无法设置文件归属：$path"
+  done
+  [ ! -e "$ENV_FILE" ] || chmod 0600 "$ENV_FILE"
+}
+
+prepare_service_account_migration() {
+  [ "${SERVICE_MIGRATION_NEEDED:-0}" = 1 ] || return 0
+  service_exists || return 0
+  log "停止旧服务以迁移服务账户：${EXISTING_SERVICE_USER:-root}:${EXISTING_SERVICE_GROUP:-默认组} -> $SERVICE_USER:$SERVICE_GROUP"
+  systemctl stop "$SERVICE_NAME" || fail "无法停止旧服务，已中止账户迁移：$SERVICE_NAME"
+  SERVICE_MIGRATION_NEEDED=0
 }
 
 detect_pm() {
@@ -315,6 +499,10 @@ ensure_pnpm() {
 
 ensure_dirs() {
   log "准备目录"
+  validate_configuration
+  for managed in "$APP_DIR" "$DATA_DIR" "$RUNTIME_DIR" "$CANVAS_ASSET_DIR" "$LOG_DIR"; do
+    [ ! -L "$managed" ] || fail "运行目录不能是符号链接：$managed"
+  done
   install -d -m 0755 "$APP_DIR"
   install -d -m 0700 "$DATA_DIR" "$RUNTIME_DIR" "$CANVAS_ASSET_DIR" "$LOG_DIR"
   install -d -m 0700 "$RUNTIME_DIR/memory" "$RUNTIME_DIR/generated-files" "$RUNTIME_DIR/tmp-files"
@@ -323,8 +511,10 @@ ensure_dirs() {
   [ -d "$RUNTIME_DIR" ] && chmod 0700 "$RUNTIME_DIR"
   [ -d "$CANVAS_ASSET_DIR" ] && chmod 0700 "$CANVAS_ASSET_DIR"
   [ -d "$LOG_DIR" ] && chmod 0700 "$LOG_DIR"
-  [ -f "$CONFIG_PATH" ] && chmod 0600 "$CONFIG_PATH"
-  [ -f "$ENV_FILE" ] && chmod 0600 "$ENV_FILE"
+  if [ -f "$CONFIG_PATH" ]; then chmod 0600 "$CONFIG_PATH"; fi
+  if [ -f "$ENV_FILE" ]; then chmod 0600 "$ENV_FILE"; fi
+  ensure_service_account
+  service_ownership
 }
 
 install_bundled_capabilities() {
@@ -379,7 +569,8 @@ backup_runtime_data() {
   local backup_dir stamp
   backup_dir="${DATA_DIR}/backups"
   stamp="$(date +%Y%m%d-%H%M%S)"
-  install -d -m 0755 "$backup_dir"
+  install -d -m 0700 "$backup_dir"
+  [ ! -L "$backup_dir" ] || fail "备份目录不能是符号链接：$backup_dir"
 
   if [ -f "$CONFIG_PATH" ]; then
     cp -a "$CONFIG_PATH" "${backup_dir}/config.${stamp}.json"
@@ -396,7 +587,9 @@ backup_runtime_data() {
   fi
 
   if [ -d "$CANVAS_ASSET_DIR" ] && [ -n "$(find "$CANVAS_ASSET_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+    [ -z "$(find "$CANVAS_ASSET_DIR" -type l -print -quit 2>/dev/null)" ] || fail "画布资源含符号链接，拒绝打包。"
     tar -C "$(dirname "$CANVAS_ASSET_DIR")" -czf "${backup_dir}/canvas-assets.${stamp}.tar.gz" "$(basename "$CANVAS_ASSET_DIR")"
+    chmod 0600 "${backup_dir}/canvas-assets.${stamp}.tar.gz"
     log "已备份画布/模板库图片资源：${backup_dir}/canvas-assets.${stamp}.tar.gz"
   fi
 
@@ -428,7 +621,8 @@ backup_runtime_data() {
     [ -e "$RUNTIME_DIR/$item" ] && runtime_items+=("$item")
   done
   if [ "${#runtime_items[@]}" -gt 0 ]; then
-    local archive="${backup_dir}/orchestration-state.${stamp}.tar.gz"; local tar_status=0; tar --warning=no-file-changed --ignore-failed-read -C "$RUNTIME_DIR" -czf "$archive" "${runtime_items[@]}" 2>/dev/null || tar_status=$?; if [ "$tar_status" -gt 1 ]; then fail "运行状态备份失败（tar exit ${tar_status}）：${archive}"; fi; if ! tar -tzf "$archive" >/dev/null 2>&1; then fail "运行状态备份包校验失败：${archive}"; fi; if [ "$tar_status" -eq 1 ]; then warn "运行状态备份期间有文件仍在写入；已生成可读快照"; fi
+    [ -z "$(find "$RUNTIME_DIR" -type l -print -quit 2>/dev/null)" ] || fail "运行状态含符号链接，拒绝打包。"
+    local archive="${backup_dir}/orchestration-state.${stamp}.tar.gz"; local tar_status=0; tar --warning=no-file-changed --ignore-failed-read --one-file-system -C "$RUNTIME_DIR" -czf "$archive" -- "${runtime_items[@]}" 2>/dev/null || tar_status=$?; if [ "$tar_status" -gt 1 ]; then fail "运行状态备份失败（tar exit ${tar_status}）：${archive}"; fi; if ! tar -tzf "$archive" >/dev/null 2>&1; then fail "运行状态备份包校验失败：${archive}"; fi; chmod 0600 "$archive"; if [ "$tar_status" -eq 1 ]; then warn "运行状态备份期间有文件仍在写入；已生成可读快照"; fi
     log "已备份编排/记忆/审批运行状态：${backup_dir}/orchestration-state.${stamp}.tar.gz"
   fi
 }
@@ -573,6 +767,22 @@ sync_source() {
   done
   rsync -a --delete \
     --exclude '.git/' \
+    --exclude '.env' \
+    --exclude '.env.*' \
+    --exclude 'ss/' \
+    --exclude '**/ss/' \
+    --exclude '*.pem' \
+    --exclude '*.key' \
+    --exclude '*.p12' \
+    --exclude '*.pfx' \
+    --exclude 'id_rsa' \
+    --exclude 'id_rsa.*' \
+    --exclude 'id_ed25519' \
+    --exclude 'id_ed25519.*' \
+    --exclude 'id_ecdsa' \
+    --exclude 'id_ecdsa.*' \
+    --exclude '*-deploy-key' \
+    --exclude '*-deploy-key.pub' \
     --exclude '/config.json' \
     --exclude '.runtime/' \
     --exclude '.codex/' \
@@ -724,6 +934,9 @@ write_env_file() {
   resolve_bins
   [ -n "$NODE_BIN" ] || fail "找不到 node。"
   [ -n "$PNPM_BIN" ] || fail "找不到 pnpm。"
+  ensure_service_account
+  install -d -m 0755 "$(dirname "$ENV_FILE")"
+  [ ! -L "$ENV_FILE" ] || fail "EnvironmentFile 不能是符号链接：$ENV_FILE"
 
   local env_host env_port env_data_dir env_runtime_dir env_config_path
   local env_canvas_state env_canvas_assets env_public_base env_canvas_sync
@@ -758,50 +971,63 @@ write_env_file() {
     [ -n "$env_enable_bot" ] || env_enable_bot="1"
   fi
 
+  local env_name
+  for env_name in env_host env_port env_data_dir env_runtime_dir env_config_path env_canvas_state env_canvas_assets env_public_base env_canvas_sync env_sync_gallery env_canvas_sync_timeout env_inline_remote env_inline_max env_inline_timeout env_log_dir env_enable_bot env_memory_backend env_qdrant_url env_qdrant_key env_qdrant_collection; do
+    case "${!env_name}" in
+      *$'\r'*|*$'\n'*) fail "${env_name} 不能包含换行，避免破坏 systemd EnvironmentFile。" ;;
+    esac
+  done
+
   log "写入环境文件：$ENV_FILE"
-  cat > "$ENV_FILE" <<EOF
-NODE_ENV=production
-TZ=Asia/Shanghai
-MIOBOT_HOST=${env_host}
-MIOBOT_PORT=${env_port}
-MIOBOT_VERIFY_PORT=${env_port}
-MIOBOT_ENABLE_BOT=${env_enable_bot}
-MIOBOT_MEMORY_BACKEND=${env_memory_backend}
-QDRANT_URL=${env_qdrant_url}
-QDRANT_API_KEY=${env_qdrant_key}
-QDRANT_COLLECTION=${env_qdrant_collection}
-MIOBOT_RUNTIME_DIR=${env_runtime_dir}
-MIOBOT_DATA_DIR=${env_runtime_dir}
-MIOBOT_CONFIG_VERSION_FILE=${env_runtime_dir}/config-versions.json
-MIOBOT_CONFIG_PATH=${env_config_path}
-MIOBOT_CANVAS_STATE_PATH=${env_canvas_state}
-MIOBOT_CANVAS_ASSET_DIR=${env_canvas_assets}
-MIOBOT_PUBLIC_BASE_URL=${env_public_base}
-MIOBOT_CANVAS_SYNC_URL=${env_canvas_sync}
-MIOBOT_SYNC_BOT_GALLERY=${env_sync_gallery}
-MIOBOT_CANVAS_SYNC_TIMEOUT_MS=${env_canvas_sync_timeout}
-MIOBOT_INLINE_REMOTE_IMAGES=${env_inline_remote}
-MIOBOT_INLINE_IMAGE_MAX_BYTES=${env_inline_max}
-MIOBOT_INLINE_IMAGE_TIMEOUT_MS=${env_inline_timeout}
-MIOBOT_LOG_DIR=${env_log_dir}
-MIOBOT_SYSTEM_LOG_PATH=${env_log_dir}/system.ndjson
-MIOBOT_CANVAS_LOG_PATH=${env_log_dir}/canvas.ndjson
-MIOBOT_BOT_LOG_PATH=${env_log_dir}/system.ndjson
-MIOBOT_CHROMIUM_PATH=$(chromium_path || true)
-DATA_DIR=${env_data_dir}
-LOG_DIR=${env_log_dir}
-PATH=$(managed_path)
-EOF
+  {
+    write_env_line NODE_ENV production
+    write_env_line TZ Asia/Shanghai
+    write_env_line MIOBOT_HOST "$env_host"
+    write_env_line MIOBOT_PORT "$env_port"
+    write_env_line MIOBOT_VERIFY_PORT "$env_port"
+    write_env_line MIOBOT_ENABLE_BOT "$env_enable_bot"
+    write_env_line MIOBOT_MEMORY_BACKEND "$env_memory_backend"
+    write_env_line QDRANT_URL "$env_qdrant_url"
+    write_env_line QDRANT_API_KEY "$env_qdrant_key"
+    write_env_line QDRANT_COLLECTION "$env_qdrant_collection"
+    write_env_line MIOBOT_RUNTIME_DIR "$env_runtime_dir"
+    write_env_line MIOBOT_DATA_DIR "$env_runtime_dir"
+    write_env_line MIOBOT_CONFIG_VERSION_FILE "$env_runtime_dir/config-versions.json"
+    write_env_line MIOBOT_CONFIG_PATH "$env_config_path"
+    write_env_line MIOBOT_CANVAS_STATE_PATH "$env_canvas_state"
+    write_env_line MIOBOT_CANVAS_ASSET_DIR "$env_canvas_assets"
+    write_env_line MIOBOT_PUBLIC_BASE_URL "$env_public_base"
+    write_env_line MIOBOT_CANVAS_SYNC_URL "$env_canvas_sync"
+    write_env_line MIOBOT_SYNC_BOT_GALLERY "$env_sync_gallery"
+    write_env_line MIOBOT_CANVAS_SYNC_TIMEOUT_MS "$env_canvas_sync_timeout"
+    write_env_line MIOBOT_INLINE_REMOTE_IMAGES "$env_inline_remote"
+    write_env_line MIOBOT_INLINE_IMAGE_MAX_BYTES "$env_inline_max"
+    write_env_line MIOBOT_INLINE_IMAGE_TIMEOUT_MS "$env_inline_timeout"
+    write_env_line MIOBOT_LOG_DIR "$env_log_dir"
+    write_env_line MIOBOT_SYSTEM_LOG_PATH "$env_log_dir/system.ndjson"
+    write_env_line MIOBOT_CANVAS_LOG_PATH "$env_log_dir/canvas.ndjson"
+    write_env_line MIOBOT_BOT_LOG_PATH "$env_log_dir/system.ndjson"
+    write_env_line MIOBOT_CHROMIUM_PATH "$(chromium_path || true)"
+    write_env_line DATA_DIR "$env_data_dir"
+    write_env_line LOG_DIR "$env_log_dir"
+    write_env_line PATH "$(managed_path)"
+  } > "$ENV_FILE"
   chmod 0600 "$ENV_FILE"
+  service_ownership
 }
 
 write_systemd_unit() {
   have_cmd systemctl || fail "当前系统没有 systemd/systemctl。"
   resolve_bins
   [ -n "$NODE_BIN" ] || fail "找不到 node。"
+  ensure_service_account
+  service_ownership
+
+  local unit_path="/etc/systemd/system/${SERVICE_NAME}.service"
+  [ ! -L "$unit_path" ] || fail "systemd 单元不能是符号链接：$unit_path"
 
   log "写入 systemd 服务：${SERVICE_NAME}.service"
-  cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+  cat > "$unit_path" <<EOF
 [Unit]
 Description=Miobot v2 Admin, Canvas and Bot
 After=network-online.target
@@ -809,8 +1035,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-Group=root
+User=${SERVICE_USER}
+Group=${SERVICE_GROUP}
 WorkingDirectory=${APP_DIR}
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${NODE_BIN} scripts/miobot-service.mjs
@@ -825,6 +1051,7 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 EOF
+  chmod 0644 "$unit_path"
 
   systemctl daemon-reload
   systemctl enable "$SERVICE_NAME" >/dev/null
@@ -836,9 +1063,26 @@ service_exists() {
 
 service_start() {
   detect_runtime_layout
-  service_exists || { ensure_node; ensure_pnpm; ensure_dirs; write_env_file; write_systemd_unit; }
+  if service_exists; then
+    if [ "$SERVICE_MIGRATION_NEEDED" = 1 ]; then
+      prepare_service_account_migration
+      ensure_node
+      ensure_pnpm
+      ensure_dirs
+      write_env_file
+      write_systemd_unit
+    else
+      ensure_dirs
+    fi
+  else
+    ensure_node
+    ensure_pnpm
+    ensure_dirs
+    write_env_file
+    write_systemd_unit
+  fi
   systemctl start "$SERVICE_NAME"
-  health_check || true
+  health_check
 }
 
 service_stop() {
@@ -849,9 +1093,26 @@ service_stop() {
 
 service_restart() {
   detect_runtime_layout
-  service_exists || { ensure_node; ensure_pnpm; ensure_dirs; write_env_file; write_systemd_unit; }
+  if service_exists; then
+    if [ "$SERVICE_MIGRATION_NEEDED" = 1 ]; then
+      prepare_service_account_migration
+      ensure_node
+      ensure_pnpm
+      ensure_dirs
+      write_env_file
+      write_systemd_unit
+    else
+      ensure_dirs
+    fi
+  else
+    ensure_node
+    ensure_pnpm
+    ensure_dirs
+    write_env_file
+    write_systemd_unit
+  fi
   systemctl restart "$SERVICE_NAME"
-  health_check || true
+  health_check
 }
 
 service_status() {
@@ -896,6 +1157,8 @@ OS:               $(uname -a)
 Package manager:  $(detect_pm)
 App name:         ${APP_NAME}
 Service:          ${SERVICE_NAME}
+Service user:      ${SERVICE_USER}
+Service group:     ${SERVICE_GROUP}
 App dir:          ${APP_DIR}
 Source dir:       ${PROJECT_SOURCE}
 Data dir:         ${DATA_DIR}
@@ -943,6 +1206,8 @@ EOF
 
 install_all() {
   require_root
+  detect_runtime_layout
+  prepare_service_account_migration
   ensure_os_packages
   ensure_chromium
   ensure_cjk_fonts
@@ -966,6 +1231,7 @@ install_all() {
 rebuild_all() {
   require_root
   detect_runtime_layout
+  prepare_service_account_migration
   ensure_os_packages
   ensure_chromium
   ensure_cjk_fonts
@@ -1001,6 +1267,7 @@ git_update_all() {
 env_only() {
   require_root
   detect_runtime_layout
+  prepare_service_account_migration
   ensure_os_packages
   ensure_chromium
   ensure_cjk_fonts
@@ -1023,6 +1290,8 @@ restore_config() {
   backup_config
   cp -a "$source" "$CONFIG_PATH"
   chmod 0600 "$CONFIG_PATH"
+  ensure_service_account
+  service_ownership
   log "已恢复配置到：$CONFIG_PATH"
   service_restart
 }
@@ -1042,6 +1311,7 @@ restore_runtime_data() {
     \( -name 'orchestration-*' -o -name 'config-versions.json' -o -name 'audit.jsonl' -o -name 'managed-artifacts.json' -o -name 'voice-preferences.json' -o -name 'pending-files.json' \) \
     -exec chmod 0600 {} + 2>/dev/null || true
   chmod 0700 "$RUNTIME_DIR" "$RUNTIME_DIR/memory" "$RUNTIME_DIR/generated-files" "$RUNTIME_DIR/tmp-files" 2>/dev/null || true
+  service_ownership
   service_start
   log "运行状态恢复完成。"
 }
@@ -1086,6 +1356,8 @@ print_summary() {
 
 服务：
   ${SERVICE_NAME}
+  服务账户：
+    ${SERVICE_USER}:${SERVICE_GROUP}
 
 EOF
 }
@@ -1119,6 +1391,8 @@ Miobot v2 Linux 运维脚本（root-only）
 
 常用变量：
   APP_DIR=${APP_DIR}
+  SERVICE_USER=${SERVICE_USER}
+  SERVICE_GROUP=${SERVICE_GROUP}
   PORT=${PORT}
   HOST=${HOST}
   DATA_DIR=${DATA_DIR}

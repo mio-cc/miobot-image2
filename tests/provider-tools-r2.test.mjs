@@ -11,6 +11,8 @@ import {
   toOpenAiMessages,
   buildJsonFallbackSystemPrompt,
   buildJsonToolCatalog,
+  createToolNameMap,
+  mapProviderToolName,
 } from '../dist/packages/provider-tools/src/index.js';
 import { normalizeToolSpec } from '../dist/packages/tool-runtime/src/index.js';
 import { classifyProviderError } from '../dist/packages/model/src/index.js';
@@ -173,4 +175,41 @@ test('provider-tools R2: provider errors classify auth/rate/quota/context/conten
   assert.equal(classifyProviderError({ error: new Error('ECONNRESET') }).kind, 'network');
   assert.equal(classifyProviderError({ status: 503, body: { error: { message: 'overloaded' } } }).kind, 'overloaded');
   assert.equal(classifyProviderError({ status: 500, body: { error: { message: 'boom' } } }).kind, 'server');
+});
+
+test('provider-tools boundary: explicit null arguments are invalid in every tool protocol', () => {
+  const cases = [
+    [openAiToolAdapter, { choices: [{ message: { tool_calls: [{ id: 'c1', function: { name: 'image_generate', arguments: null } }] } }] }],
+    [anthropicToolAdapter, { content: [{ type: 'tool_use', id: 'c1', name: 'image_generate', input: null }] }],
+    [geminiToolAdapter, { candidates: [{ content: { parts: [{ functionCall: { name: 'image_generate', args: null } }] } }] }],
+    [jsonToolAdapter, { toolCalls: [{ id: 'c1', name: 'image.generate', arguments: null }] }],
+  ];
+  for (const [adapter, response] of cases) {
+    const parsed = adapter.parseToolResponse(response, { toolNames: ['image.generate'] });
+    assert.equal(parsed.toolCalls[0].parseError, 'invalid_envelope', adapter.id);
+    assert.ok(parsed.issues.some((issue) => issue.code === 'invalid_envelope' && issue.path === '$.arguments'), adapter.id);
+  }
+});
+
+test('provider-tools boundary: tool names do not resolve inherited object properties', () => {
+  const names = ['constructor', '__proto__', 'toString', 'image.generate'];
+  const map = createToolNameMap(names);
+  for (const name of names) {
+    assert.equal(typeof map.canonicalToWire[name], 'string', name);
+    assert.equal(mapProviderToolName(map.canonicalToWire[name], { toolNames: names }), name);
+  }
+  assert.equal(mapProviderToolName('constructor', { toolNames: ['image.generate'] }), 'constructor');
+  assert.equal(mapProviderToolName('toString', { toolNames: [] }), 'toString');
+});
+
+test('provider-tools boundary: malformed tool-call envelopes never become user-visible protocol text', () => {
+  for (const field of ['toolCalls', 'tool_calls']) {
+    for (const value of [null, {}, 'invalid tool payload']) {
+      const parsed = jsonToolAdapter.parseToolResponse(JSON.stringify({ [field]: value }));
+      assert.equal(parsed.toolCalls.length, 0);
+      assert.ok(parsed.issues.some((issue) => issue.code === 'invalid_envelope'));
+      assert.equal(parsed.text, undefined);
+    }
+  }
+  assert.equal(jsonToolAdapter.parseToolResponse('{"text":"正常聊天"}').text, '正常聊天');
 });

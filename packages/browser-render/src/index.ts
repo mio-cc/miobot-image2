@@ -96,6 +96,7 @@ export const CHROMIUM_LAUNCH_ARGS = [
 ];
 
 const DEFAULT_CODE_TIMEOUT_MS = 30000;
+const CLOSE_TIMEOUT_MS = 5000;
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   const n = Number(value);
@@ -228,6 +229,7 @@ export function createBrowserRenderer(options: BrowserRendererOptions): BrowserR
   let active = 0;
   let waiters: Array<() => void> = [];
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let closePromise: Promise<void> | null = null;
 
   const config = (): BrowserRenderConfig => options.getConfig().browserRender;
   function executablePath(cfg: BrowserRenderConfig): string | undefined {
@@ -245,6 +247,7 @@ export function createBrowserRenderer(options: BrowserRendererOptions): BrowserR
   }
 
   async function getBrowser(): Promise<Browser> {
+    if (closePromise) await closePromise;
     if (browser?.isConnected()) return browser;
     if (launchPromise) return launchPromise;
     const cfg = config();
@@ -268,18 +271,39 @@ export function createBrowserRenderer(options: BrowserRendererOptions): BrowserR
     if (idleTimer) clearTimeout(idleTimer);
     const idleMs = config().idleCloseMs;
     if (!idleMs || active > 0) return;
-    idleTimer = setTimeout(() => { void closeBrowser(); }, idleMs);
+    idleTimer = setTimeout(() => { void closeBrowser(false); }, idleMs);
     idleTimer.unref?.();
   }
 
-  async function closeBrowser(): Promise<void> {
+  async function closeResource(resource: { close(): Promise<void> }, label: string): Promise<void> {
+    try {
+      await Promise.race([
+        resource.close(),
+        sleep(CLOSE_TIMEOUT_MS).then(() => { throw new Error(`${label} close timeout`); }),
+      ]);
+    } catch (error) {
+      options.logger?.warn(`${label} 关闭超时或失败`, { error: String((error as Error)?.message || error) });
+    }
+  }
+
+  async function closeBrowser(force = true): Promise<void> {
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-    const current = browser;
-    browser = null;
-    if (current) await current.close().catch(() => undefined);
+    if (!force && active > 0) return;
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      let current = browser;
+      if (!current && launchPromise) {
+        try { current = await launchPromise; } catch { return; }
+      }
+      browser = null;
+      if (current) await closeResource(current, 'Chromium');
+    })().finally(() => { closePromise = null; });
+    return closePromise;
   }
 
   async function withSlot<T>(task: () => Promise<T>): Promise<T> {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (closePromise) await closePromise;
     const cfg = config();
     if (active >= cfg.maxConcurrency) {
       if (waiters.length >= cfg.maxQueue) throw new Error('渲染任务排队已满，请稍后再试');
@@ -303,12 +327,17 @@ export function createBrowserRenderer(options: BrowserRendererOptions): BrowserR
       permissions: [],
       locale: 'zh-CN',
     });
-    const page = await context.newPage();
-    page.setDefaultTimeout(config().timeoutMs);
-    page.setDefaultNavigationTimeout(config().timeoutMs);
-    page.on('dialog', (dialog) => { void dialog.dismiss().catch(() => undefined); });
-    page.on('popup', (popup) => { void popup.close().catch(() => undefined); });
-    return { context, page };
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(config().timeoutMs);
+      page.setDefaultNavigationTimeout(config().timeoutMs);
+      page.on('dialog', (dialog) => { void dialog.dismiss().catch(() => undefined); });
+      page.on('popup', (popup) => { void popup.close().catch(() => undefined); });
+      return { context, page };
+    } catch (error) {
+      await closeResource(context, 'Browser context');
+      throw error;
+    }
   }
 
   async function saveScreenshot(page: Page, outputDir: string, width: number, height: number, fullPage = false, source?: CodeArtifact): Promise<RenderedImage> {
@@ -381,8 +410,8 @@ export function createBrowserRenderer(options: BrowserRendererOptions): BrowserR
       options.logger?.info('代码渲染布局快照', layout);
       return await saveScreenshot(page, outputDir, artifact.width, artifact.height, artifact.fullPage, artifact);
     } finally {
-      await page.close().catch(() => undefined);
-      await context.close().catch(() => undefined);
+      await closeResource(page, 'Browser page');
+      await closeResource(context, 'Browser context');
     }
   }
 
@@ -495,8 +524,8 @@ export function createBrowserRenderer(options: BrowserRendererOptions): BrowserR
       }
       return { ...shot, ...networkPart };
     } finally {
-      await page.close().catch(() => undefined);
-      await context.close().catch(() => undefined);
+      await closeResource(page, 'Browser page');
+      await closeResource(context, 'Browser context');
     }
   }
 

@@ -26,6 +26,20 @@ test('tool-job R5.5b: cancel aborts the background handler and marks the job can
   assert.equal(jobs.get(job.jobId).status, 'cancelled');
 });
 
+test('tool-job R5.5b: completed jobs clear their timeout without aborting the completed task', async () => {
+  const jobs = new ToolJobRuntime();
+  const job = jobs.create({ toolName: 'report.render', callId: 'report-call', sessionKey: 'private:timer' });
+  let signal;
+  const running = jobs.run(job.jobId, (taskSignal) => {
+    signal = taskSignal;
+    return Promise.resolve({ ok: true, content: 'done' });
+  }, 1000);
+  await running;
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal(jobs.get(job.jobId)?.status, 'succeeded');
+  assert.equal(signal?.aborted, false);
+});
+
 test('tool-job R5.5b: interrupted job can be reconciled from a remote probe result', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'miobot-job-reconcile-'));
   const file = path.join(dir, 'jobs.json');

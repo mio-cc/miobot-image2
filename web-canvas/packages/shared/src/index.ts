@@ -118,6 +118,7 @@ export type ImageSizeValidationReason =
   | "aspect_ratio"
   | "total_pixels_too_small"
   | "total_pixels_too_large"
+  | "preset_size_mismatch"
   | "unsupported_preset";
 
 export type ImageSizeValidationResult =
@@ -186,23 +187,17 @@ export function validateSceneImageSize(input: {
   sizePresetId?: string | null;
 }): ImageSizeValidationResult {
   const requestedPresetId = input.sizePresetId?.trim();
-
-  if (requestedPresetId === AUTO_SIZE_PRESET_ID) {
-    return {
-      ok: true,
-      size: input.size,
-      apiValue: AUTO_SIZE_PRESET_ID,
-      source: "preset",
-      presetId: AUTO_SIZE_PRESET_ID
-    };
-  }
-
   const requestedPreset =
-    requestedPresetId && requestedPresetId !== CUSTOM_SIZE_PRESET_ID
+    requestedPresetId && requestedPresetId !== AUTO_SIZE_PRESET_ID && requestedPresetId !== CUSTOM_SIZE_PRESET_ID
       ? SIZE_PRESETS.find((preset) => preset.id === requestedPresetId)
       : undefined;
 
-  if (requestedPresetId && requestedPresetId !== CUSTOM_SIZE_PRESET_ID && !requestedPreset) {
+  if (
+    requestedPresetId &&
+    requestedPresetId !== AUTO_SIZE_PRESET_ID &&
+    requestedPresetId !== CUSTOM_SIZE_PRESET_ID &&
+    !requestedPreset
+  ) {
     return {
       ok: false,
       code: "invalid_size_preset",
@@ -218,6 +213,25 @@ export function validateSceneImageSize(input: {
       code: "invalid_size",
       reason: sizeValidation.reason,
       message: sizeValidation.message
+    };
+  }
+
+  if (requestedPresetId === AUTO_SIZE_PRESET_ID) {
+    return {
+      ok: true,
+      size: input.size,
+      apiValue: AUTO_SIZE_PRESET_ID,
+      source: "preset",
+      presetId: AUTO_SIZE_PRESET_ID
+    };
+  }
+
+  if (requestedPreset && (requestedPreset.width !== input.size.width || requestedPreset.height !== input.size.height)) {
+    return {
+      ok: false,
+      code: "invalid_size_preset",
+      reason: "preset_size_mismatch",
+      message: "场景尺寸与所选预设不匹配。"
     };
   }
 

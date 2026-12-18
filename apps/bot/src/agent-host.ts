@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   AgentRuntime,
   InMemoryAgentSessionManager,
@@ -21,6 +22,7 @@ import type { ModelClient } from '../../../packages/model/src/index.js';
 import type { StructuredLogger } from '../../../packages/logger/src/index.js';
 import { createAgentModelPort } from './agent-model-port.js';
 import type { ModelFallbackController } from './model-fallback.js';
+import { resolveBotPersona } from './persona.js';
 import type { ContentRejectionRegistry } from './content-rejection.js';
 import { wrapModelPortWithContentRepair, type SanitizeCallOptions } from './content-repair.js';
 import { buildReplyPlan, resolveReplyPolicy, textCharsOf, type ExecutionOutput, type ReplyPlan } from '../../../packages/orchestration/src/index.js';
@@ -70,6 +72,17 @@ export interface AgentHostOutcome {
   problem?: { kind: string; error: string };
 }
 
+/**
+ * Agent host callable plus lifecycle hooks for session clearing and shutdown.
+ */
+export type AgentHost = ((input: AgentHostInput) => Promise<AgentHostOutcome>) & {
+  /** Wait for a session's current host turn without deleting its state. */
+  waitForSession: (sessionId: string) => Promise<void>;
+  /** Prevent new host turns and wait for all current turns before shutdown. */
+  close: () => Promise<void>;
+  clearSession: (sessionId: string) => Promise<void>;
+};
+
 export interface AgentHostOptions {
   getConfig: () => AppConfig;
   client: Pick<ModelClient, 'chat'>;
@@ -97,9 +110,12 @@ export interface AgentHostOptions {
     logger?: StructuredLogger;
   };
 }
-export function createAgentHost(options: AgentHostOptions): (input: AgentHostInput) => Promise<AgentHostOutcome> {
+export function createAgentHost(options: AgentHostOptions): AgentHost {
   const sessions = options.sessions || new InMemoryAgentSessionManager({ clock: options.clock });
   const sessionLocks = new Map<string, Promise<void>>();
+  const activeSessionContext = new AsyncLocalStorage<{ sessionKey: string; active: boolean }>();
+  const clearRequestedInTurn = new Set<string>();
+  let closing = false;
   const acquireSessionLock = async (sessionKey: string): Promise<() => void> => {
     const previous = sessionLocks.get(sessionKey) || Promise.resolve();
     let releaseGate!: () => void;
@@ -116,7 +132,10 @@ export function createAgentHost(options: AgentHostOptions): (input: AgentHostInp
     };
   };
   const clock = options.clock || (() => new Date());
-  return async (input: AgentHostInput): Promise<AgentHostOutcome> => {
+  const run: AgentHost = async (input: AgentHostInput): Promise<AgentHostOutcome> => {
+    if (closing) {
+      return { mode: resolveHostMode(options.getConfig()), status: 'disabled', handled: false, reason: 'agent_host_closing' };
+    }
     let sideEffectExecuted = false;
     const sideEffectResults: AgentToolResult[] = [];
     const cfg = options.getConfig();
@@ -341,9 +360,10 @@ export function createAgentHost(options: AgentHostOptions): (input: AgentHostInp
     };
     let turn: AgentTurnResult;
     const releaseSession = await acquireSessionLock(sessionKey);
+    const turnContext = { sessionKey, active: true };
     try {
       try {
-        turn = await runtime.runTurn(turnInput);
+        turn = await activeSessionContext.run(turnContext, () => runtime.runTurn(turnInput));
       } catch (error) {
         if (sideEffectExecuted) {
           return {
@@ -358,6 +378,11 @@ export function createAgentHost(options: AgentHostOptions): (input: AgentHostInp
         throw error;
       }
     } finally {
+      turnContext.active = false;
+      // A session.clear tool can run inside this lock. Remove the session again
+      // after AgentRuntime returns so its in-memory turn snapshot cannot be
+      // saved back over the newly cleared conversation.
+      if (clearRequestedInTurn.delete(sessionKey)) sessions.delete(sessionKey);
       releaseSession();
     }
 
@@ -440,6 +465,44 @@ export function createAgentHost(options: AgentHostOptions): (input: AgentHostInp
         : {}),
     };
   };
+  run.waitForSession = async (sessionId: string): Promise<void> => {
+    const key = String(sessionId);
+    const current = activeSessionContext.getStore();
+    if (current?.active && current.sessionKey === key) return;
+    const release = await acquireSessionLock(key);
+    release();
+  };
+  run.close = async (): Promise<void> => {
+    closing = true;
+    for (;;) {
+      const pending = [...sessionLocks.values()];
+      if (!pending.length) return;
+      await Promise.all(pending.map((turn) => turn.catch(() => undefined)));
+      if (!sessionLocks.size) return;
+    }
+  };
+  run.clearSession = async (sessionId: string): Promise<void> => {
+    const key = String(sessionId);
+    const current = activeSessionContext.getStore();
+    // Shutdown flushes the final snapshot after close() drains current turns.
+    // Ignore late external clears, while allowing an already-running Agent turn
+    // to finish its own clear before close() takes that final snapshot.
+    if (closing && !(current?.active && current.sessionKey === key)) return;
+    // Re-entrant clear from the current Agent turn must not wait on its own
+    // lock. Mark it for a second delete after runTurn finishes.
+    if (current?.active && current.sessionKey === key) {
+      clearRequestedInTurn.add(key);
+      sessions.delete(key);
+      return;
+    }
+    const release = await acquireSessionLock(key);
+    try {
+      sessions.delete(key);
+    } finally {
+      release();
+    }
+  };
+  return run;
 }
 
 /**
@@ -460,8 +523,13 @@ export function resolveHostMode(cfg: AppConfig): AgentRuntimeMode {
 }
 
 export function buildAgentSystemPrompt(cfg: AppConfig): string {
+  return buildAgentSystemPromptWithPersona(cfg, cfg.bot.persona?.enabled ? cfg.bot.persona : undefined);
+}
+
+function buildAgentSystemPromptWithPersona(cfg: AppConfig, persona?: { name?: string; systemPrompt?: string }): string {
+  const configuredName = persona?.name?.trim();
   const lines = [
-    '你是 Miobot，一个运行在 QQ 群聊和私聊中的 AI 助手。',
+    `你是 ${configuredName || 'Miobot'}，一个运行在 QQ 群聊和私聊中的 AI 助手。`,
     '',
     '## 目标与自主性',
     '- 你的目标是理解用户真实意图，并在当前权限和能力范围内直接推进到可交付结果。',
@@ -504,10 +572,7 @@ export function buildAgentSystemPrompt(cfg: AppConfig): string {
     '## 输出风格',
     '- 保持简洁、自然，匹配用户语言和聊天场景。最终消息先给结果，再给关键限制；不要复述完整计划、内部推理或工具调用日志。',
   ];
-  if (cfg.bot.persona?.enabled) {
-    if (cfg.bot.persona.name) lines.push(`你的名字：${cfg.bot.persona.name}`);
-    if (cfg.bot.persona.systemPrompt) lines.push(cfg.bot.persona.systemPrompt);
-  }
+  if (persona?.systemPrompt) lines.push(persona.systemPrompt);
   return lines.join('\n');
 }
 
@@ -516,15 +581,9 @@ export function buildAgentSystemPrompt(cfg: AppConfig): string {
  * prompt 注册按会话维度带 groupId 生成（每群可不同），随后台配置热改即时生效。
  */
 export function buildAgentSystemPromptForGroup(cfg: AppConfig, groupId: unknown): string {
-  const base = buildAgentSystemPrompt(cfg);
-  const groupPersona = groupId === undefined || groupId === null
-    ? undefined
-    : (cfg as any).bot?.groupOverrides?.[String(groupId)]?.persona as { enabled?: boolean; name?: string; systemPrompt?: string } | undefined;
-  if (!groupPersona) return base;
-  let out = base;
-  if (groupPersona.name) out = out.replace('你是 Miobot，一个运行在 QQ 群聊和私聊中的 AI 助手。', `你是 ${groupPersona.name}，一个运行在 QQ 群聊和私聊中的 AI 助手。`);
-  if (groupPersona.systemPrompt) out += `\n${groupPersona.systemPrompt}`;
-  return out;
+  return buildAgentSystemPromptWithPersona(cfg, resolveBotPersona(
+    cfg, groupId === undefined || groupId === null ? undefined : String(groupId),
+  ));
 }
 
 function handoffReason(turn: AgentTurnResult, executedToolNames: string[]): string {

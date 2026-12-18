@@ -76,8 +76,8 @@ window.addEventListener('beforeunload', event => {
     </div>
   </div>
 
-  <LoginView v-else-if="!auth.isAuthenticated" @success="loadWorkspace" />
-
+  <!-- 配置加载失败时 auth 还没有完成，必须先展示可重试的错误态，
+       否则登录页会把错误页挡住，用户只能反复输入密码。 -->
   <div v-else-if="bootError" class="boot">
     <div class="card max-w-md p-5 ui-pop-in">
       <UiEmptyState
@@ -91,6 +91,8 @@ window.addEventListener('beforeunload', event => {
       </UiEmptyState>
     </div>
   </div>
+
+  <LoginView v-else-if="!auth.isAuthenticated" @success="loadWorkspace" />
 
   <AppShell v-else />
 </template>

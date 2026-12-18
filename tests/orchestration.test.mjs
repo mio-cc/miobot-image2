@@ -45,6 +45,7 @@ import { PendingJobStore } from '../dist/apps/bot/src/pending-job-store.js';
 import { JobRecoveryService } from '../dist/apps/bot/src/job-recovery.js';
 import { SunoPromptComposer, buildSunoComposerPrompt } from '../dist/apps/bot/src/suno-composer.js';
 import { createDefaultConfig } from '../dist/packages/config/src/index.js';
+import { ToolExecutor, ToolRegistry, InMemoryToolIdempotencyStore, makeToolError } from '../dist/packages/tool-runtime/src/index.js';
 import { allReplyPlanOutputs, selectPrimaryTextForTts, replacePrimaryTextWithAudio, removePrimaryText, sendResult } from '../dist/apps/bot/src/main.js';
 
 function request(overrides = {}) {
@@ -1095,6 +1096,9 @@ test('orchestration: argument normalization clamps ranges and rejects unknown pr
   assert.equal(unknown.ok, false);
   assert.ok(unknown.issues.some((item) => item.code === 'additional'));
   assert.ok(validateCapabilityArgs(schema, { prompt: 'cat', extra: true }).issues.some((item) => item.code === 'additional'));
+  const tooLong = normalizeCapabilityArgs({ type: 'object', properties: { query: { type: 'string', maxLength: 4 } } }, { query: 'too long' });
+  assert.equal(tooLong.ok, false);
+  assert.equal(tooLong.issues[0].code, 'maxLength');
 });
 
 test('orchestration: dispatcher executes with normalized args and exposes validation warnings', async () => {
@@ -2724,4 +2728,384 @@ test('orchestration A: parseIntentPlan 捕获与忽略 directReply', () => {
   assert.equal(noReply.directReply, undefined);
   const empty = parseIntentPlan(JSON.stringify({ planId: 'p', goal: 'g', directReply: '   ', steps: [{ id: 's1', capability: 'chat.reply', args: {} }], confidence: 0.9 }), req);
   assert.equal(empty.directReply, undefined, '空白字符串视为缺失');
+});
+
+test('orchestration auth: dependency values are schema-validated after reference rendering', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({
+    id: 'ref.checked', version: '1', name: 'checked', provider: 'test', enabled: true,
+    effect: 'retrieve', riskLevel: 'low',
+    inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 4 } }, required: ['query'], additionalProperties: false },
+  });
+  const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy());
+  let calls = 0;
+  dispatcher.registerHandler('ref.checked', { async execute() { calls += 1; return { status: 'success', outputs: [] }; } });
+  const request = { requestId: 'r-ref-auth', chat: { type: 'private' }, user: { qq: 'u', role: 'user' }, text: 'retrieve' };
+  const plan = { planId: 'p-ref-auth', requestId: request.requestId, goal: 'retrieve', steps: [{ id: 'target', capability: 'ref.checked', args: { query: '{{steps.source.outputs[0].text}}' }, dependsOn: ['source'] }] };
+  const result = await dispatcher.dispatch(request, plan, plan.steps[0], {
+    source: { jobId: 'j', stepId: 'source', status: 'success', outputs: [{ kind: 'text', text: 'too long' }] },
+  });
+  assert.equal(result.result.status, 'needs_input');
+  assert.equal(result.result.diagnostics.validationIssues[0].path, '$.query');
+  assert.equal(calls, 0, 'invalid rendered arguments must not reach the capability handler');
+});
+
+test('orchestration auth: revoked permission during rate-gate wait is checked again before execution', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({ id: 'queued.read', version: '1', name: 'queued read', provider: 'test', enabled: true, effect: 'retrieve', riskLevel: 'low' });
+  let releaseGate;
+  let releases = 0;
+  const gate = { acquire: () => new Promise((resolve) => { releaseGate = resolve; }) };
+  const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy(), gate);
+  let calls = 0;
+  dispatcher.registerHandler('queued.read', { async execute() { calls += 1; return { status: 'success', outputs: [] }; } });
+  const request = { requestId: 'r-revoke', chat: { type: 'private' }, user: { qq: '2', role: 'user' }, text: 'read' };
+  const plan = { planId: 'p-revoke', requestId: request.requestId, goal: 'read', steps: [{ id: 's', capability: 'queued.read', args: {} }] };
+  const pending = dispatcher.dispatch(request, plan, plan.steps[0]);
+  assert.equal(typeof releaseGate, 'function');
+  dispatcher.setPermissionPolicy({ version: 'revoked-v2', rules: [{ id: 'revoke-user', scope: 'user', qq: '2', mode: 'deny', priority: 100 }] });
+  releaseGate(() => { releases += 1; });
+  const result = await pending;
+  assert.equal(result.result.status, 'denied');
+  assert.equal(result.permission.policyVersion, 'revoked-v2');
+  assert.equal(calls, 0);
+  assert.equal(releases, 1);
+});
+
+test('orchestration auth: reauthorization preserves literal reference text from dependency output', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({
+    id: 'ref.queued', version: '1', name: 'queued reference', provider: 'test', enabled: true,
+    effect: 'retrieve', riskLevel: 'low',
+    inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
+  });
+  let releaseGate;
+  const dispatcher = new CapabilityDispatcher(
+    registry,
+    createDefaultPermissionPolicy(),
+    { acquire: () => new Promise((resolve) => { releaseGate = resolve; }) },
+  );
+  let observed;
+  dispatcher.registerHandler('ref.queued', { async execute({ step }) {
+    observed = step.args.query;
+    return { status: 'success', outputs: [] };
+  } });
+  const request = { requestId: 'r-ref-queued', chat: { type: 'private' }, user: { qq: 'u', role: 'user' }, text: 'retrieve' };
+  const plan = {
+    planId: 'p-ref-queued', requestId: request.requestId, goal: 'retrieve',
+    steps: [{ id: 'target', capability: 'ref.queued', args: { query: '{{steps.source.outputs[0].text}}' }, dependsOn: ['source'] }],
+  };
+  const literal = '{{steps.other.outputs[0].text}}';
+  const pending = dispatcher.dispatch(request, plan, plan.steps[0], {
+    source: { jobId: 'j', stepId: 'source', status: 'success', outputs: [{ kind: 'text', text: literal }] },
+  });
+  assert.equal(typeof releaseGate, 'function');
+  releaseGate(() => {});
+  const result = await pending;
+  assert.equal(result.result.status, 'success');
+  assert.equal(observed, literal, 'a literal token from an upstream result must remain data');
+});
+
+test('orchestration auth: an already-aborted dispatch never acquires a slot or invokes a handler', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({ id: 'cancel.read', version: '1', name: 'cancel read', provider: 'test', enabled: true, effect: 'retrieve', riskLevel: 'low' });
+  let acquired = 0;
+  let calls = 0;
+  const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy(), { async acquire() { acquired += 1; return () => {}; } });
+  dispatcher.registerHandler('cancel.read', { async execute() { calls += 1; return { status: 'success', outputs: [] }; } });
+  const controller = new AbortController();
+  controller.abort();
+  const request = { requestId: 'r-cancel', chat: { type: 'private' }, user: { qq: '2', role: 'user' }, text: 'read' };
+  const plan = { planId: 'p-cancel', requestId: request.requestId, goal: 'read', steps: [{ id: 's', capability: 'cancel.read', args: {} }] };
+  const result = await dispatcher.dispatch(request, plan, plan.steps[0], {}, { signal: controller.signal });
+  assert.equal(result.result.error, 'cancelled');
+  assert.equal(acquired, 0);
+  assert.equal(calls, 0);
+});
+
+test('orchestration retry: retryable handler failures never replay side-effect capabilities', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({ id: 'state.write', version: '1', name: 'write', provider: 'test', enabled: true, effect: 'mutate', sideEffects: ['modifies_state'], riskLevel: 'low', maxRetries: 3 });
+  registry.register({ id: 'data.read', version: '1', name: 'read', provider: 'test', enabled: true, effect: 'retrieve', riskLevel: 'low', maxRetries: 1 });
+  const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy());
+  let writeCalls = 0;
+  let readCalls = 0;
+  dispatcher.registerHandler('state.write', { async execute() { writeCalls += 1; throw new Error('reply lost after remote write'); } });
+  dispatcher.registerHandler('data.read', { async execute({ step }) { readCalls += 1; return readCalls === 1
+    ? { jobId: 'j', stepId: step.id, status: 'failed', outputs: [], error: 'temporary read failure', retryable: true }
+    : { jobId: 'j', stepId: step.id, status: 'success', outputs: [] }; } });
+  const request = { requestId: 'r-retry', chat: { type: 'private' }, user: { qq: '2', role: 'user' }, text: 'run' };
+  const writePlan = { planId: 'p-write-once', requestId: request.requestId, goal: 'write', steps: [{ id: 's', capability: 'state.write', args: {}, maxRetries: 5 }] };
+  const writeResult = await executeIntentPlan(request, writePlan, { dispatcher });
+  assert.equal(writeResult.results.s.status, 'failed');
+  assert.equal(writeResult.results.s.diagnostics.retrySuppressed, 'capability_may_have_side_effects');
+  assert.equal(writeCalls, 1);
+
+  const readPlan = { planId: 'p-read-retry', requestId: request.requestId, goal: 'read', steps: [{ id: 's', capability: 'data.read', args: {} }] };
+  const readResult = await executeIntentPlan(request, readPlan, { dispatcher });
+  assert.equal(readResult.results.s.status, 'success');
+  assert.equal(readCalls, 2, 'declared read-only work may still use its retry budget');
+});
+
+test('orchestration review: queued dispatch observes capability, schema, approval and handler changes', async (t) => {
+  for (const change of ['disabled', 'removed', 'schema', 'approval', 'handler removed', 'handler replaced']) {
+    await t.test(change, async () => {
+      const registry = new CapabilityRegistry();
+      const descriptor = {
+        id: 'queued.change', version: '1', name: 'change', provider: 'test', enabled: true,
+        effect: 'retrieve', riskLevel: 'low',
+        inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      };
+      registry.register(descriptor);
+      let openGate;
+      let releases = 0;
+      const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy(), {
+        acquire: () => new Promise((resolve) => { openGate = resolve; }),
+      });
+      const executed = [];
+      dispatcher.registerHandler(descriptor.id, { async execute() {
+        executed.push('original');
+        return { status: 'success', outputs: [] };
+      } });
+      const request = { requestId: 'queued-change', chat: { type: 'private' }, user: { qq: '2', role: 'admin' }, text: 'read' };
+      const step = { id: 's', capability: descriptor.id, args: { query: 'long query' } };
+      const plan = { planId: 'queued-change', requestId: request.requestId, goal: 'read', steps: [step] };
+      const pending = dispatcher.dispatch(request, plan, step);
+      assert.equal(typeof openGate, 'function');
+      if (change === 'disabled') registry.setEnabled(descriptor.id, false);
+      if (change === 'removed') registry.unregister(descriptor.id);
+      if (change === 'schema') registry.replaceAll([{ ...descriptor, inputSchema: {
+        ...descriptor.inputSchema, properties: { query: { type: 'string', maxLength: 3 } },
+      } }]);
+      if (change === 'approval') registry.replaceAll([{ ...descriptor, approvalRequired: true }]);
+      if (change === 'handler removed') dispatcher.unregisterHandler(descriptor.id);
+      if (change === 'handler replaced') dispatcher.registerHandler(descriptor.id, { async execute() {
+        executed.push('replacement');
+        return { status: 'success', outputs: [] };
+      } });
+      openGate(() => { releases += 1; });
+      const result = await pending;
+      const status = change === 'schema' ? 'needs_input' : change === 'approval' ? 'waiting_approval'
+        : change === 'handler replaced' ? 'success' : 'failed';
+      assert.equal(result.result.status, status);
+      assert.deepEqual(executed, change === 'handler replaced' ? ['replacement'] : []);
+      assert.equal(releases, 1);
+    });
+  }
+});
+
+test('orchestration review: cancellation finishes a queued dispatch and releases a late permit once', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({ id: 'queue.cancel', version: '1', name: 'cancel', provider: 'test', enabled: true, effect: 'retrieve', riskLevel: 'low' });
+  let openGate;
+  let releases = 0;
+  let calls = 0;
+  const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy(), {
+    acquire: () => new Promise((resolve) => { openGate = resolve; }),
+  });
+  dispatcher.registerHandler('queue.cancel', { async execute() { calls += 1; return { status: 'success', outputs: [] }; } });
+  const request = { requestId: 'queued-cancel', chat: { type: 'private' }, user: { qq: '2', role: 'user' }, text: 'read' };
+  const step = { id: 's', capability: 'queue.cancel', args: {} };
+  const plan = { planId: 'queued-cancel', requestId: request.requestId, goal: 'read', steps: [step] };
+  const controller = new AbortController();
+  let watchdog;
+  try {
+    const pending = dispatcher.dispatch(request, plan, step, {}, { signal: controller.signal });
+    controller.abort();
+    const result = await Promise.race([
+      pending,
+      new Promise((resolve) => { watchdog = setTimeout(() => resolve(undefined), 500); }),
+    ]);
+    assert.ok(result, 'cancellation must not wait for the gate to grant a permit');
+    assert.equal(result.result.error, 'cancelled');
+    assert.equal(result.result.retryable, false);
+    assert.equal(calls, 0);
+    openGate(() => { releases += 1; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(releases, 1);
+    assert.equal(calls, 0);
+  } finally {
+    clearTimeout(watchdog);
+  }
+});
+
+test('orchestration review: cancellation thrown by a handler is terminal and reports current authorization', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({ id: 'read.cancel', version: '1', name: 'cancel', provider: 'test', enabled: true, effect: 'retrieve', riskLevel: 'low' });
+  const currentPolicy = createDefaultPermissionPolicy('current');
+  let dispatcher;
+  dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy('old'), {
+    async acquire() { dispatcher.setPermissionPolicy(currentPolicy); return () => {}; },
+  });
+  dispatcher.registerHandler('read.cancel', { async execute() {
+    throw Object.assign(new Error('cancelled by caller'), { name: 'AbortError', retryable: true });
+  } });
+  const request = { requestId: 'handler-cancel', chat: { type: 'private' }, user: { qq: '2', role: 'user' }, text: 'read' };
+  const plan = { planId: 'handler-cancel', requestId: request.requestId, goal: 'read', steps: [{ id: 's', capability: 'read.cancel', args: {} }] };
+  const result = await dispatcher.dispatch(request, plan, plan.steps[0]);
+  assert.equal(result.result.error, 'cancelled');
+  assert.equal(result.result.retryable, false);
+  assert.equal(result.permission.policyVersion, 'current');
+});
+
+test('orchestration review: retry policy follows the capability executed after a rate-gate wait', async () => {
+  const registry = new CapabilityRegistry();
+  const descriptor = { id: 'change.effect', version: '1', name: 'change', provider: 'test', enabled: true, effect: 'retrieve', riskLevel: 'low', maxRetries: 3 };
+  registry.register(descriptor);
+  let calls = 0;
+  const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy(), {
+    async acquire() {
+      registry.replaceAll([{ ...descriptor, version: '2', effect: 'mutate', sideEffects: ['modifies_state'] }]);
+      return () => {};
+    },
+  });
+  dispatcher.registerHandler(descriptor.id, { async execute() { calls += 1; throw new Error('remote write completed, response lost'); } });
+  const request = { requestId: 'changed-effect', chat: { type: 'private' }, user: { qq: '2', role: 'user' }, text: 'run' };
+  const plan = { planId: 'changed-effect', requestId: request.requestId, goal: 'run', steps: [{ id: 's', capability: descriptor.id, args: {} }] };
+  const result = await executeIntentPlan(request, plan, { dispatcher, loopDetection: false });
+  assert.equal(result.results.s.status, 'failed');
+  assert.equal(result.results.s.diagnostics.retrySuppressed, 'capability_may_have_side_effects');
+  assert.equal(calls, 1, 'the capability actually executed has side effects and cannot be replayed');
+});
+
+test('orchestration review: rendered references enforce anyOf and const before acquiring permits', async () => {
+  const registry = new CapabilityRegistry();
+  registry.register({
+    id: 'ref.conditions', version: '1', name: 'conditions', provider: 'test', enabled: true, effect: 'retrieve', riskLevel: 'low',
+    inputSchema: {
+      type: 'object', properties: { action: { type: 'string' }, scope: { const: 'local' } }, required: ['scope'],
+      anyOf: [{ properties: { action: { const: 'read' } }, required: ['action'] }], additionalProperties: false,
+    },
+  });
+  let acquired = 0;
+  let calls = 0;
+  const dispatcher = new CapabilityDispatcher(registry, createDefaultPermissionPolicy(), { async acquire() { acquired += 1; return () => {}; } });
+  dispatcher.registerHandler('ref.conditions', { async execute() { calls += 1; return { status: 'success', outputs: [] }; } });
+  const request = { requestId: 'reference-conditions', chat: { type: 'private' }, user: { qq: '2', role: 'user' }, text: 'read' };
+  const step = { id: 's', capability: 'ref.conditions', args: { action: '{{steps.source.outputs[0].text}}', scope: '{{steps.source.outputs[1].text}}' } };
+  const plan = { planId: 'reference-conditions', requestId: request.requestId, goal: 'read', steps: [step] };
+  const deps = (action, scope) => ({ source: { jobId: 'j', status: 'success', outputs: [{ kind: 'text', text: action }, { kind: 'text', text: scope }] } });
+  const invalid = await dispatcher.dispatch(request, plan, step, deps('delete', 'remote'));
+  assert.equal(invalid.result.status, 'needs_input');
+  assert.ok(invalid.result.diagnostics.validationIssues.some((issue) => issue.code === 'anyOf'));
+  assert.ok(invalid.result.diagnostics.validationIssues.some((issue) => issue.path === '$.scope' && issue.code === 'enum'));
+  assert.equal(acquired, 0);
+  assert.equal(calls, 0);
+  const valid = await dispatcher.dispatch(request, plan, step, deps('read', 'local'));
+  assert.equal(valid.result.status, 'success');
+  assert.equal(calls, 1);
+});
+
+function reviewedTool(extra = {}, options = {}) {
+  const registry = new ToolRegistry();
+  const spec = registry.register({
+    name: 'review.tool', title: 'Review tool', description: 'Review tool', riskLevel: 'low', exposure: 'core',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }, ...extra,
+  });
+  return {
+    executor: new ToolExecutor({ registry, ...options }), spec,
+    call: { id: 'review-call', name: spec.name, arguments: {} },
+    context: { turnId: 'review-turn', sessionKey: 'private:review' },
+  };
+}
+
+test('tool-runtime review: side-effect handlers without declared idempotency do not retry uncertain failures', async (t) => {
+  for (const failure of ['returned', 'thrown']) {
+    await t.test(failure, async () => {
+      const { executor, spec, call, context } = reviewedTool({ sideEffects: ['modifies_state'], idempotency: 'none', maxRetries: 2 });
+      let calls = 0;
+      executor.registerHandler(spec.name, async () => {
+        calls += 1;
+        const error = makeToolError({ code: 'tool_execution_failed', message: 'write happened, response lost', retryable: true });
+        if (failure === 'thrown') throw error;
+        return { ok: false, error };
+      });
+      const result = await executor.execute(call, context);
+      assert.equal(result.ok, false);
+      assert.equal(calls, 1, 'an undeclared side effect must not be replayed by the local retry budget');
+    });
+  }
+});
+
+test('tool-runtime review: deadline is rechecked before each retry', async (t) => {
+  let clock = 1000;
+  t.mock.method(Date, 'now', () => clock);
+  const { executor, spec, call, context } = reviewedTool({ maxRetries: 2 });
+  let calls = 0;
+  executor.registerHandler(spec.name, async () => {
+    calls += 1;
+    clock = 1100;
+    return { ok: false, error: makeToolError({ code: 'tool_execution_failed', message: 'temporary', retryable: true }) };
+  });
+  const result = await executor.execute(call, { ...context, deadlineAt: 1050 });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'timeout');
+  assert.equal(calls, 1);
+});
+
+test('tool-runtime review: an expired deadline before the handler microtask leaves no idempotency marker', async (t) => {
+  let clock = 1000;
+  t.mock.method(Date, 'now', () => clock);
+  const store = new InMemoryToolIdempotencyStore();
+  const { executor, spec, call, context } = reviewedTool({ idempotency: 'payload' }, { idempotencyStore: store });
+  let calls = 0;
+  executor.registerHandler(spec.name, async () => { calls += 1; return { ok: true, content: 'done' }; });
+  const pending = executor.execute(call, { ...context, deadlineAt: 1050 });
+  clock = 1100;
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'timeout');
+  assert.equal(calls, 0);
+  assert.equal(store.snapshot().length, 0);
+  assert.equal((await executor.execute(call, { ...context, deadlineAt: 1200 })).ok, true);
+  assert.equal(calls, 1);
+});
+
+test('tool-runtime review: cancellation settles even when an untimed handler ignores abort', async () => {
+  const { executor, spec, call, context } = reviewedTool({ maxRetries: 2 });
+  let started;
+  let handlerSignal;
+  const ready = new Promise((resolve) => { started = resolve; });
+  executor.registerHandler(spec.name, async (_call, _spec, ctx) => {
+    handlerSignal = ctx.signal;
+    started();
+    return new Promise(() => {});
+  });
+  const controller = new AbortController();
+  let watchdog;
+  try {
+    const pending = executor.execute(call, { ...context, signal: controller.signal });
+    await ready;
+    controller.abort();
+    const result = await Promise.race([
+      pending,
+      new Promise((resolve) => { watchdog = setTimeout(() => resolve(undefined), 500); }),
+    ]);
+    assert.ok(result, 'an uncooperative handler must not keep cancellation pending forever');
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'cancelled');
+    assert.equal(Boolean(result.error.retryable), false);
+    assert.equal(result.meta.attempts, 1);
+    assert.equal(handlerSignal.aborted, true);
+  } finally {
+    clearTimeout(watchdog);
+  }
+});
+
+test('tool-runtime review: timeout cannot reopen a local idempotency key while its side effect still runs', async () => {
+  const { executor, spec, call, context } = reviewedTool({ sideEffects: ['creates_artifact'], idempotency: 'turn', timeoutMs: 20, maxRetries: 3 });
+  let calls = 0;
+  executor.registerHandler(spec.name, async () => { calls += 1; return new Promise(() => {}); });
+  const keepAlive = setTimeout(() => {}, 1000);
+  try {
+    const result = await executor.execute(call, context);
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'timeout');
+    assert.equal(calls, 1);
+    const replay = await executor.execute(call, context);
+    assert.equal(replay.ok, false);
+    assert.equal(calls, 1, 'the timed out invocation may still be performing the side effect');
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
