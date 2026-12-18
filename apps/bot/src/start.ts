@@ -872,6 +872,84 @@ const memoryService = memoryBackend === 'qdrant'
     logger,
   });
 
+  // miohh 的历史/引用查询只是上下文增强，不应在后端变慢时无限并发或无限排队。
+  // 有界队列满/等待超时会退化为不带该上下文，原始消息仍继续正常路由。
+  const napcatReadConcurrency = 2;
+  const napcatReadQueueLimit = 8;
+  const napcatReadQueueTimeoutMs = 1500;
+  type NapcatReadWaiter = {
+    resolve: (release: () => void) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  let activeNapcatReads = 0;
+  const pendingNapcatReads: NapcatReadWaiter[] = [];
+  let napcatReadBusyLogAt = 0;
+  let napcatReadBusyCount = 0;
+  const makeNapcatReadRelease = (): (() => void) => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = pendingNapcatReads.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve(makeNapcatReadRelease());
+      } else {
+        activeNapcatReads = Math.max(0, activeNapcatReads - 1);
+      }
+    };
+  };
+  const acquireNapcatRead = (): Promise<() => void> => {
+    if (activeNapcatReads < napcatReadConcurrency) {
+      activeNapcatReads += 1;
+      return Promise.resolve(makeNapcatReadRelease());
+    }
+    if (pendingNapcatReads.length >= napcatReadQueueLimit) {
+      return Promise.reject(new Error('Napcat 读取队列已满'));
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: NapcatReadWaiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const index = pendingNapcatReads.indexOf(waiter);
+          if (index < 0) return;
+          pendingNapcatReads.splice(index, 1);
+          reject(new Error('Napcat 读取排队超时'));
+        }, napcatReadQueueTimeoutMs),
+      };
+      waiter.timer.unref?.();
+      pendingNapcatReads.push(waiter);
+    });
+  };
+  const runNapcatRead = async <T>(action: string, fallback: T, operation: () => Promise<T>): Promise<T> => {
+    let release: (() => void) | undefined;
+    try {
+      release = await acquireNapcatRead();
+    } catch (error) {
+      napcatReadBusyCount += 1;
+      const now = Date.now();
+      if (now - napcatReadBusyLogAt >= 10_000) {
+        logger.warn('Napcat 读取繁忙，跳过可选上下文', {
+          action, skippedSinceLastLog: napcatReadBusyCount, active: activeNapcatReads, queued: pendingNapcatReads.length,
+          error: String((error as Error)?.message || error),
+        });
+        napcatReadBusyLogAt = now;
+        napcatReadBusyCount = 0;
+      }
+      return fallback;
+    }
+    const startedAt = Date.now();
+    try {
+      return await operation();
+    } finally {
+      release();
+      const durationMs = Date.now() - startedAt;
+      if (durationMs >= 2000) logger.warn('Napcat 读取调用较慢', { action, durationMs });
+    }
+  };
+
   logger.info('OneBot 适配器初始化', {
     backend: (nap.backend || 'napcat'),
     wsUrl: nap.wsUrl,
@@ -2252,7 +2330,7 @@ const memoryService = memoryBackend === 'qdrant'
               if (anchorMessageId !== undefined && anchorMessageId !== null && String(anchorMessageId).trim() !== '') {
                 params.message_id = anchorMessageId;
               }
-              const resp = await adapter.callAction('get_group_msg_history', params);
+              const resp = await runNapcatRead('get_group_msg_history', null, () => adapter.callAction('get_group_msg_history', params));
               const data = (resp?.data ?? {}) as { messages?: NapcatHistoryMessage[] };
               return Array.isArray(data.messages) ? data.messages : [];
             } catch (error) {
@@ -2455,7 +2533,7 @@ const memoryService = memoryBackend === 'qdrant'
         if (anchorMessageId !== undefined && anchorMessageId !== null && String(anchorMessageId).trim() !== '') {
           params.message_id = anchorMessageId;
         }
-        const resp = await adapter.callAction('get_group_msg_history', params);
+        const resp = await runNapcatRead('get_group_msg_history', null, () => adapter.callAction('get_group_msg_history', params));
         const data = (resp?.data ?? {}) as { messages?: NapcatHistoryMessage[] };
         return Array.isArray(data.messages) ? data.messages : [];
       } catch (error) {
@@ -2467,7 +2545,11 @@ const memoryService = memoryBackend === 'qdrant'
     fetchReferencedMessage: async (replyId): Promise<NapcatMessageEvent | null> => {
       try {
         // 超时完全跟随后台「消息获取超时」配置（此前被硬顶 15s，配置调大不生效）。
-        const data = await adapter.getMessage(replyId, getConfig().napcat.getMessageTimeoutMs);
+        const data = await runNapcatRead<NapcatMessageEvent | null>(
+          'get_msg',
+          null,
+          async () => (await adapter.getMessage(replyId, getConfig().napcat.getMessageTimeoutMs)) as NapcatMessageEvent | null,
+        );
         return (data ?? null) as NapcatMessageEvent | null;
       } catch (error) {
         logger.warn('get_msg (referenced) failed', { replyId, error: String((error as { message?: string })?.message || error) });

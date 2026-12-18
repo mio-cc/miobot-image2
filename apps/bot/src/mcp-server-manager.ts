@@ -366,10 +366,11 @@ export class McpServerManager {
         // 变更：先断开再重连（窗口期调用按 mcp_server_unavailable 失败）。
         this.disconnect(serverId);
         tasks.push(this.connect(server));
-      } else if (!managed.client && this.options.credentialStore?.get(serverId)) {
+      } else if (!managed.client && managed.status.state !== 'needs-auth' && this.options.credentialStore?.get(serverId)) {
         // OAuth 授权完成后的 trigger 热重载：凭据已落盘但连接参数未变，
-        // 上面的 config diff 不会重连，服务器会一直停在 needs-auth。
-        // 无 client 且已有凭据时补一次重连（token 由 connectManaged 从凭据存储注入）。
+        // 上面的 config diff 不会重连；普通 30s 巡检只补连非鉴权失败的状态，
+        // needs-auth 必须等显式 OAuth trigger 或手动重连，避免持续 401 时循环打远端。
+        // token 由 connectManaged 从凭据存储注入。
         tasks.push(this.connect(server));
       } else {
         // 连接参数未变：capabilityOverrides 变化 → 本地重建树并热替换根能力（免重连，走查实测发现）。
@@ -502,7 +503,7 @@ export class McpServerManager {
 
   /**
    * 触发文件动作分发：reconnect:<id> 真断开重连；disconnect:<id> 仅断开（保留凭据清理由面板侧做）；
-   * 其余（oauth 完成等）走 reload() 的「有凭据无 client → 补连」分支。
+   * oauth:<id> 是授权完成后的显式恢复动作，直接用新凭据重建连接。
    */
   private async applyTrigger(triggerPath: string | undefined): Promise<void> {
     let payload: { action?: string; forceTokenRefresh?: boolean } = {};
@@ -522,6 +523,8 @@ export class McpServerManager {
       await this.forceReconnect(serverId, { forceTokenRefresh: payload.forceTokenRefresh === true });
       return;
     }
-    await this.reload();
+    // OAuth 授权完成是显式恢复动作：即使之前因 401 进入 needs-auth，
+    // 也立即用新凭据重建连接，不等待/依赖周期巡检。
+    await this.forceReconnect(serverId);
   }
 }
