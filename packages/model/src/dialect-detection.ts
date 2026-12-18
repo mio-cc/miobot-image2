@@ -123,7 +123,7 @@ function detectUrlSignal(value: string | undefined): {
   const cloudBaseRoute = /(?:^|[\/_-])(?:cloudbase|hunyuan-image|hy-image)(?:[\/_-]|$)/i.test(path);
   const tencentHunyuanHost = (isTencentHost && /^(?:hunyuan|hunyuan-image|aiart)(?:\.|$)/i.test(host))
     || /(?:^|\.)(?:hunyuan|hunyuan-image|aiart)\.cloud\.tencent\.com$/i.test(host);
-  if (isCloudBaseHost || (isTencentHost && cloudBaseRoute) || (tencentHunyuanHost && cloudBaseRoute)) {
+  if (isCloudBaseHost || tencentHunyuanHost || (isTencentHost && cloudBaseRoute)) {
     return { dialect: 'cloudbase', confidence: 'strong', evidence: 'CloudBase or Tencent endpoint signal' };
   }
 
