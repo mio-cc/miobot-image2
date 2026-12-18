@@ -121,7 +121,8 @@ function detectUrlSignal(value: string | undefined): {
     || host.endsWith('.tcloudbaseapp.com')
     || host.endsWith('.tcloudbasegateway.com');
   const cloudBaseRoute = /(?:^|[\/_-])(?:cloudbase|hunyuan-image|hy-image)(?:[\/_-]|$)/i.test(path);
-  const tencentHunyuanHost = isTencentHost && /^(?:hunyuan|hunyuan-image|aiart)(?:\.|$)/i.test(host);
+  const tencentHunyuanHost = (isTencentHost && /^(?:hunyuan|hunyuan-image|aiart)(?:\.|$)/i.test(host))
+    || /(?:^|\.)(?:hunyuan|hunyuan-image|aiart)\.cloud\.tencent\.com$/i.test(host);
   if (isCloudBaseHost || (isTencentHost && cloudBaseRoute) || (tencentHunyuanHost && cloudBaseRoute)) {
     return { dialect: 'cloudbase', confidence: 'strong', evidence: 'CloudBase or Tencent endpoint signal' };
   }
@@ -153,6 +154,13 @@ function detectUrlSignal(value: string | undefined): {
   }
   if (/\/(?:v1beta\/)?models\/[^/]+:generatecontent(?:$|\/)/i.test(path)) {
     return { dialect: 'gemini', confidence: 'strong', evidence: 'Gemini generateContent route signal' };
+  }
+  // Magpie and most OpenAI-compatible relays expose their whole surface under
+  // a plain `/v1` base. Treat that base as the transport protocol before using
+  // a provider prefix in the model name; a relay may publish CloudBase models
+  // while still requiring `/chat/completions` and `/images/generations`.
+  if (/\/(?:api\/)?v1\/?$/i.test(path)) {
+    return { dialect: 'openai', confidence: 'weak', evidence: 'OpenAI-compatible v1 base route signal' };
   }
   if (/\/(?:v1\/)?messages(?:$|\/)/i.test(path)) {
     return { dialect: 'anthropic', confidence: 'weak', evidence: 'Messages API route signal' };

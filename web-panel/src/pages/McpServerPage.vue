@@ -121,6 +121,10 @@ const rootRiskLevel = computed({
     get: (): string => overrideValue(`mcp.${serverId.value}`, 'riskLevel') ?? '',
     set: (value: string) => { ensureOverride(`mcp.${serverId.value}`).riskLevel = value || undefined; },
 });
+const rootPresentationHint = computed({
+    get: (): string => overrideValue(`mcp.${serverId.value}`, 'presentationHint') ?? '',
+    set: (value: string) => { ensureOverride(`mcp.${serverId.value}`).presentationHint = String(value || ''); },
+});
 
 /* 下拉选项：改用 AppSelect 自绘面板（原生 select 的箭头/滚动条在各平台不可控）。 */
 const RISK_LEVEL_OPTIONS = [
@@ -614,6 +618,9 @@ onUnmounted(() => {
         </FormField>
         <FormField label="风险等级" hint="留空 = 按中风险（medium）处理">
           <AppSelect v-model="rootRiskLevel" :options="RISK_LEVEL_OPTIONS" placeholder="（默认：中风险）" />
+        </FormField>
+        <FormField label="推荐呈现方式" hint="作为这个 MCP 入口的能力契约提示给模型；留空表示不改变默认行为，例如：表格、列表、音频链接">
+          <input v-model="rootPresentationHint" class="input-field" placeholder="留空 = 无变化" />
         </FormField>
         <ToggleField v-model="rootEnabled" label="入口工具启用（开放给模型调用）" />
         <ToggleField v-model="rootApproval" label="每次调用都需要审批" />

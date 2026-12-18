@@ -946,7 +946,11 @@ const memoryService = memoryBackend === 'qdrant'
     } finally {
       release();
       const durationMs = Date.now() - startedAt;
-      if (durationMs >= 2000) logger.warn('Napcat 读取调用较慢', { action, durationMs });
+      // miohh serves history through a local bridge and commonly takes 4–6s;
+      // keep the warning useful for real stalls instead of logging normal
+      // bridge latency on every context lookup.
+      const slowReadWarnMs = (getConfig().napcat.backend || 'napcat') === 'miohh' ? 8000 : 2000;
+      if (durationMs >= slowReadWarnMs) logger.warn('Napcat 读取调用较慢', { action, durationMs, thresholdMs: slowReadWarnMs });
     }
   };
 

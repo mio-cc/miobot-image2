@@ -51,6 +51,9 @@ export class SchedulerService {
   private jobs: ScheduledJob[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly now: () => Date;
+  /** register() and tick() can save at the same time during startup. Serialize
+   * atomic writes so they cannot race on the shared `.tmp` pathname. */
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: SchedulerOptions) {
     this.now = options.now || (() => new Date());
@@ -129,14 +132,18 @@ export class SchedulerService {
   }
 
   private async save(): Promise<void> {
-    try {
-      await fs.mkdir(path.dirname(this.options.filePath), { recursive: true });
-      const temp = this.options.filePath + '.tmp';
-      await fs.writeFile(temp, JSON.stringify({ jobs: this.jobs }, null, 2), 'utf8');
-      await fs.rename(temp, this.options.filePath);
-    } catch (error) {
-      this.options.logger?.warn('调度任务保存失败', { error: String((error as Error)?.message || error) });
-    }
+    const operation = this.saveChain.then(async () => {
+      try {
+        await fs.mkdir(path.dirname(this.options.filePath), { recursive: true });
+        const temp = this.options.filePath + '.tmp';
+        await fs.writeFile(temp, JSON.stringify({ jobs: this.jobs }, null, 2), 'utf8');
+        await fs.rename(temp, this.options.filePath);
+      } catch (error) {
+        this.options.logger?.warn('调度任务保存失败', { error: String((error as Error)?.message || error) });
+      }
+    });
+    this.saveChain = operation;
+    await operation;
   }
 }
 

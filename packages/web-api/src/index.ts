@@ -1875,7 +1875,7 @@ function mcpRootDescriptors(cfg: { orchestration?: { mcpServers?: Array<{ id: st
       name: String(override.name || `${server.id} MCP`).slice(0, 120),
       description: `MCP 服务器 ${server.id}（${server.transport} 传输，${stateLabel}）；模型通过一个入口调用全部子工具，action=list_actions 可查看可用子项清单`,
       provider: `mcp:${server.id}`,
-      presentationHint: '',
+      presentationHint: String(override.presentationHint || '').trim().slice(0, 2000),
       mode: 'sync',
       riskLevel: override.riskLevel ?? 'medium',
       enabled: override.enabled ?? false,

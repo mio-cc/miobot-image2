@@ -268,7 +268,14 @@ export class McpServerManager {
       const needsAuth = isMcpAuthError(message);
       this.setState(managed, needsAuth ? 'needs-auth' : 'disconnected', message);
       this.writeStatusFile();
-      this.logger?.warn('MCP server 接入失败', { server: server.id, state: needsAuth ? 'needs-auth' : 'disconnected', error: message });
+      if (needsAuth) {
+        // OAuth expiry/revocation is a normal recoverable state. The panel
+        // already exposes reconnect/reauthorize actions, so keep it out of
+        // the service-failure warning stream.
+        this.logger?.info('MCP server 等待重新授权', { server: server.id, state: 'needs-auth' });
+      } else {
+        this.logger?.warn('MCP server 接入失败', { server: server.id, state: 'disconnected', error: message });
+      }
     }
   }
 
@@ -297,7 +304,12 @@ export class McpServerManager {
       this.logger?.info('mcp oauth token 已刷新', { server: server.id });
       return true;
     } catch (error) {
-      this.logger?.warn('mcp oauth token 刷新失败', { server: server.id, error: String((error as Error)?.message || error) });
+      const message = String((error as Error)?.message || error);
+      if (/invalid_grant|invalid_scope/i.test(message)) {
+        this.logger?.info('mcp oauth 凭据已失效，需要重新授权', { server: server.id });
+      } else {
+        this.logger?.warn('mcp oauth token 刷新失败', { server: server.id, error: message });
+      }
       return false;
     }
   }
