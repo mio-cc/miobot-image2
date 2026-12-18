@@ -92,9 +92,13 @@ export function createAgentModelPort(client: Pick<ModelClient, 'chat'>, options:
     timeoutMs: number | undefined,
   ): Promise<AgentModelResponse> {
     const decision = controller.selectSlot(fallbackPurpose, request.purpose === 'turn');
-    if (decision.mode !== 'bypass' && decision.slot === 'secondary' && decision.secondary) {
+    const secondary = decision.secondary
+      && !(decision.secondary.nodeIndex === primaryNode && decision.secondary.model === request.model)
+      ? decision.secondary
+      : undefined;
+    if (decision.mode !== 'bypass' && decision.slot === 'secondary' && secondary) {
       // 锁定备 / 粘滞 / 跟随粘滞：直接用备，失败按现行为抛出（不切不计数）。
-      return toAgentResponse(await chatWithAbort(client, decision.secondary.nodeIndex, { ...chatRequest, model: decision.secondary.model }, request.signal));
+      return toAgentResponse(await chatWithAbort(client, secondary.nodeIndex, { ...chatRequest, model: secondary.model }, request.signal));
     }
     // 主档位（auto / probe / locked-primary / follow / bypass）。
     // probe：借本次真实调用试探主模型——短超时封顶，失败不计数。
@@ -107,11 +111,11 @@ export function createAgentModelPort(client: Pick<ModelClient, 'chat'>, options:
       return toAgentResponse(result);
     } catch (error) {
       if (request.signal?.aborted) throw error;
-      if (!decision.secondary || !isFailoverWorthyError(error)) throw error;
+      if (!secondary || !isFailoverWorthyError(error)) throw error;
       const { retryWithSecondary } = controller.onPrimaryFailure(decision, error);
       if (!retryWithSecondary) throw error;
       // 立即切备用重试**本次请求**（由备产生回答；备也失败则按现行为抛出）。
-      return toAgentResponse(await chatWithAbort(client, decision.secondary.nodeIndex, { ...chatRequest, model: decision.secondary.model }, request.signal));
+      return toAgentResponse(await chatWithAbort(client, secondary.nodeIndex, { ...chatRequest, model: secondary.model }, request.signal));
     }
   }
 }

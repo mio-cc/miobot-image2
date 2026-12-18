@@ -27,14 +27,42 @@ export const huggingFaceDialect: Dialect = {
     // legacy-inference: [{generated_text}] 或 {generated_text}
     if (Array.isArray(data)) {
       const first = asRecord(data[0]);
-      if (typeof first.generated_text === 'string') return applyJsonFallbackParse({ text: first.generated_text, raw: data }, context);
+      if (typeof first.generated_text === 'string') return parseLegacyText(first.generated_text, data, context);
     }
     const root = asRecord(data);
-    if (typeof root.generated_text === 'string') return applyJsonFallbackParse({ text: root.generated_text, raw: data }, context);
-    if (root.choices || root.output_text) return openAiDialect.parseChat(data, context);
+    if (typeof root.generated_text === 'string') return parseLegacyText(root.generated_text, data, context);
+    if (root.choices || root.output_text) {
+      // ModelClient currently derives this context from the primary node. If that node is
+      // legacy-inference, a failover to an OpenAI-compatible HF mode inherits a forced
+      // json-fallback protocol even though this response may contain native tool_calls.
+      // Parse native calls first so the stale fallback hint cannot consume them. If there
+      // are no native calls, still honor the fallback envelope for actual fallback requests.
+      if (context.toolProtocol === 'json-fallback') {
+        const native = openAiDialect.parseChat(data, { ...context, toolProtocol: 'native' });
+        if (native.toolCalls?.length || native.toolCallIssues?.length || isToolCallFinishReason(native.finishReason)) return native;
+        return applyJsonFallbackParse(native, context);
+      }
+      return openAiDialect.parseChat(data, context);
+    }
     throw new ModelError('HuggingFace response missing generated_text/choices', { category: 'validation', retryable: false });
   },
   buildVision(node: ModelNode, req: VisionRequest): RequestPlan {
     return openAiDialect.buildVision!(node, req);
   },
 };
+
+function parseLegacyText(text: string, raw: unknown, context: ChatParseContext): TextResult {
+  const base = { text, raw };
+  // legacy-inference always serializes requested tools into the JSON envelope prompt.
+  // The primary node may have been another HF mode, so infer this from the actual
+  // legacy response shape plus the requested tool names rather than the primary mode.
+  if (context.toolProtocol === 'json-fallback' || context.toolNames?.length) {
+    return applyJsonFallbackParse(base, { ...context, toolProtocol: 'json-fallback' });
+  }
+  return base;
+}
+
+function isToolCallFinishReason(value?: string): boolean {
+  const reason = String(value || '').toLowerCase();
+  return reason === 'tool_calls' || reason === 'function_call';
+}

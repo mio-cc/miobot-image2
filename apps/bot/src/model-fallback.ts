@@ -336,9 +336,13 @@ export async function withPurposeFallback<T>(
   options?: { turn?: boolean; timeoutMs?: number },
 ): Promise<T> {
   const decision = controller.selectSlot(purpose, options?.turn ?? true);
-  if (decision.mode !== 'bypass' && decision.slot === 'secondary' && decision.secondary) {
+  const secondary = decision.secondary
+    && !(decision.secondary.nodeIndex === primary.nodeIndex && decision.secondary.model === primary.model)
+    ? decision.secondary
+    : undefined;
+  if (decision.mode !== 'bypass' && decision.slot === 'secondary' && secondary) {
     // 锁定备 / 粘滞 / 跟随粘滞：直接用备，失败按现状抛出（不切不计数）。
-    return invoke({ nodeIndex: decision.secondary.nodeIndex, model: decision.secondary.model });
+    return invoke({ nodeIndex: secondary.nodeIndex, model: secondary.model });
   }
   // 主档位（auto / probe / locked-primary / follow / bypass）。
   // probe：借本次真实调用试探主模型——短超时封顶，失败不计数。
@@ -350,10 +354,10 @@ export async function withPurposeFallback<T>(
     controller.onPrimarySuccess(decision);
     return result;
   } catch (error) {
-    if (!decision.secondary || !isFailoverWorthyError(error)) throw error;
+    if (!secondary || !isFailoverWorthyError(error)) throw error;
     const { retryWithSecondary } = controller.onPrimaryFailure(decision, error);
     if (!retryWithSecondary) throw error;
     // 立即切备用重试**本次请求**（由备产生结果；备也失败则按现状抛出）。
-    return invoke({ nodeIndex: decision.secondary.nodeIndex, model: decision.secondary.model });
+    return invoke({ nodeIndex: secondary.nodeIndex, model: secondary.model });
   }
 }

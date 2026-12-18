@@ -14,6 +14,7 @@ import { openAiToolAdapter, wireToolName } from '../../../provider-tools/src/ind
 import { openAiDialect } from './openai.js';
 import { jsonFallbackRequestMessages, requestToolNames, resolveToolProtocol } from './tool-support.js';
 import { supportsReasoningEffort, supportsTemperature } from '../capability/params.js';
+import { openAiReasoningEffort } from './reasoning.js';
 
 const OPS: ModelOperation[] = ['chat', 'vision', 'interrogate'];
 
@@ -25,26 +26,28 @@ export const responsesDialect: Dialect = {
   buildChat(node: ModelNode, req: ChatRequest): RequestPlan {
     const protocol = resolveToolProtocol(req);
     const messages = protocol === 'json-fallback' ? jsonFallbackRequestMessages(req) : req.messages;
-    const built = toResponsesInput(messages, requestToolNames(req));
+    const toolNames = responseToolNames(req);
+    const built = toResponsesInput(messages, toolNames);
     const body: Record<string, unknown> = { model: req.model, input: built.input };
 
     if (built.instructions) body.instructions = built.instructions;
     if (req.maxTokens !== undefined) body.max_output_tokens = req.maxTokens;
-    if (req.reasoningEffort !== undefined && supportsReasoningEffort(req.model)) {
-      body.reasoning = { effort: req.reasoningEffort };
+    const reasoningEffort = openAiReasoningEffort(req.model, req.reasoningEffort);
+    if (reasoningEffort && supportsReasoningEffort(req.model)) {
+      body.reasoning = { effort: reasoningEffort };
     }
     if (req.temperature !== undefined && supportsTemperature(req.model)) body.temperature = req.temperature;
 
     if (protocol === 'native') {
-      const tools = buildResponsesTools(req);
-      if (tools.length) body.tools = tools;
-      if (req.toolChoice !== undefined) {
-        body.tool_choice = toResponsesToolChoice(req.toolChoice, requestToolNames(req));
+      const tools = buildResponsesTools(req, toolNames);
+      if (tools.length) {
+        body.tools = tools;
+        if (req.toolChoice !== undefined) body.tool_choice = toResponsesToolChoice(req.toolChoice, toolNames);
       }
     } else if (!req.toolSpecs?.length) {
-      const tools = Array.isArray(req.tools) ? req.tools.map(toResponsesTool) : [];
+      const tools = Array.isArray(req.tools) ? req.tools.map((tool) => toResponsesTool(tool, toolNames)) : [];
       if (tools.length) body.tools = tools;
-      if (req.toolChoice !== undefined) body.tool_choice = toResponsesToolChoice(req.toolChoice, requestToolNames(req));
+      if (tools.length && req.toolChoice !== undefined) body.tool_choice = toResponsesToolChoice(req.toolChoice, toolNames);
     }
 
     return {
@@ -89,25 +92,24 @@ export const responsesDialect: Dialect = {
   },
 };
 
-function buildResponsesTools(req: ChatRequest): unknown[] {
+function buildResponsesTools(req: ChatRequest, toolNames: string[]): unknown[] {
   if (req.toolSpecs?.length) {
-    const toolNames = requestToolNames(req);
-    return (openAiToolAdapter.buildTools(req.toolSpecs, { toolNames }) as unknown[]).map(toResponsesTool);
+    return (openAiToolAdapter.buildTools(req.toolSpecs, { toolNames }) as unknown[])
+      .map((tool) => toResponsesTool(tool, toolNames));
   }
-  return Array.isArray(req.tools) ? req.tools.map(toResponsesTool) : [];
+  return Array.isArray(req.tools) ? req.tools.map((tool) => toResponsesTool(tool, toolNames)) : [];
 }
 
 /** Chat Completions 的 function 工具需要展平成 Responses 的 function 工具。 */
-function toResponsesTool(value: unknown): unknown {
+function toResponsesTool(value: unknown, toolNames: string[] = []): unknown {
   const root = asRecord(value);
   if (root.type !== 'function') return value;
   const nested = asRecord(root.function);
-  if (!Object.keys(nested).length) return value;
   const name = String(nested.name || root.name || '').trim();
   if (!name) return value;
   return {
     type: 'function',
-    name,
+    name: wireToolName(name, { toolNames }),
     ...(nested.description !== undefined || root.description !== undefined
       ? { description: nested.description ?? root.description }
       : {}),
@@ -148,6 +150,7 @@ interface ResponsesMessage {
 function toResponsesInput(messages: ResponsesMessage[], toolNames: string[] = []): ResponsesInput {
   const instructions: string[] = [];
   const input: unknown[] = [];
+  const pendingCallIds: string[] = [];
   let callIndex = 0;
 
   for (const message of messages || []) {
@@ -159,9 +162,13 @@ function toResponsesInput(messages: ResponsesMessage[], toolNames: string[] = []
     }
 
     if (role === 'tool') {
+      const explicitId = String(message.toolCallId ?? message.tool_call_id ?? '').trim();
+      const matchedIndex = explicitId ? pendingCallIds.indexOf(explicitId) : -1;
+      const fallbackId = explicitId || pendingCallIds.shift() || ('responses_call_' + (input.length + 1));
+      if (matchedIndex >= 0) pendingCallIds.splice(matchedIndex, 1);
       input.push({
         type: 'function_call_output',
-        call_id: String(message.toolCallId ?? message.tool_call_id ?? `responses_tool_call_${input.length + 1}`),
+        call_id: fallbackId,
         output: responseOutputValue(message.content),
       });
       continue;
@@ -174,11 +181,25 @@ function toResponsesInput(messages: ResponsesMessage[], toolNames: string[] = []
 
     for (const call of calls) {
       const normalized = toResponsesFunctionCall(call, callIndex++, toolNames);
-      if (normalized) input.push(normalized);
+      if (normalized) {
+        input.push(normalized);
+        pendingCallIds.push(String(normalized.call_id));
+      }
     }
   }
 
   return { input, ...(instructions.length ? { instructions: instructions.join('\n\n') } : {}) };
+}
+
+function responseToolNames(req: ChatRequest): string[] {
+  const names = requestToolNames(req);
+  for (const value of req.tools || []) {
+    const root = asRecord(value);
+    const nested = asRecord(root.function);
+    const name = String(nested.name ?? root.name ?? '').trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names;
 }
 
 function extractToolCalls(message: ResponsesMessage): unknown[] {
@@ -295,7 +316,7 @@ function withOriginalRaw(result: TextResult, raw: unknown): TextResult {
 function normalizeResponsesResponse(root: Record<string, any>): Record<string, unknown> {
   const output = Array.isArray(root.output) ? root.output : [];
   const rootText = typeof root.output_text === 'string' ? root.output_text : '';
-  const text = rootText || outputText(output);
+  const text = rootText || outputText(output) || String(root.refusal || '');
   const calls = output.flatMap((item: unknown) => extractResponseFunctionCalls(item));
   const message: Record<string, unknown> = { role: 'assistant', content: text || null };
   if (calls.length) message.tool_calls = calls;
@@ -318,11 +339,13 @@ function outputText(output: unknown[]): string {
   return output.map((item) => {
     const record = asRecord(item);
     if (record.type === 'output_text') return typeof record.text === 'string' ? record.text : '';
+    if (record.type === 'refusal') return String(record.refusal ?? record.text ?? '');
     if (record.type !== 'message' && record.type !== 'output_message') return '';
     const content = Array.isArray(record.content) ? record.content : [record.content];
     return content.map((part) => {
       const value = asRecord(part);
       if (typeof part === 'string') return part;
+      if (value.type === 'refusal') return String(value.refusal ?? value.text ?? '');
       return typeof value.text === 'string' && (value.type === undefined || value.type === 'output_text' || value.type === 'text') ? value.text : '';
     }).filter(Boolean).join('');
   }).filter(Boolean).join('\n');
@@ -360,7 +383,11 @@ function parseResponsesSse(text: string, context: ChatParseContext): TextResult 
   let completed: Record<string, any> | undefined;
   let sawTextDelta = false;
   let textDelta = '';
+  let refusalDelta = '';
   const calls = new Map<string, Record<string, any>>();
+  const aliases = new Map<string, string>();
+
+  if (eventsHaveChatChoices(events)) return openAiDialect.parseChat(text, context);
 
   for (const event of events) {
     const root = asRecord(event);
@@ -378,12 +405,24 @@ function parseResponsesSse(text: string, context: ChatParseContext): TextResult 
       if (!sawTextDelta && typeof root.text === 'string') textDelta += root.text;
       continue;
     }
-    collectSseFunctionCall(root, type, calls);
+    if (type.includes('refusal.delta') && typeof root.delta === 'string') {
+      refusalDelta += root.delta;
+      continue;
+    }
+    if (type.includes('refusal.done') && !refusalDelta) refusalDelta = String(root.refusal ?? root.text ?? '');
+    collectSseFunctionCall(root, type, calls, aliases);
   }
 
   if (completed) {
-    const merged = mergeSseParts(completed, textDelta, calls);
+    const merged = mergeSseParts(completed, textDelta || refusalDelta, calls);
     return parseResponsesPayload(merged, context, text);
+  }
+
+  const hasDoneMarker = /(?:^|\r?\n)data:\s*\[DONE\]\s*(?:\r?\n|$)/u.test(text);
+  if (!hasDoneMarker) {
+    throw new ModelError('Responses SSE ended without a completion event', {
+      category: 'upstream', retryable: true, code: 'incomplete_sse_response',
+    });
   }
 
   const output = [...calls.values()].map((call) => ({
@@ -393,7 +432,11 @@ function parseResponsesSse(text: string, context: ChatParseContext): TextResult 
     name: call.name,
     arguments: call.arguments || '{}',
   }));
-  return parseResponsesPayload({ status: 'completed', output_text: textDelta, output }, context, text);
+  return parseResponsesPayload({ status: 'completed', output_text: textDelta || refusalDelta, output }, context, text);
+}
+
+function eventsHaveChatChoices(events: unknown[]): boolean {
+  return events.some((event) => Array.isArray(asRecord(event).choices));
 }
 
 function parseSseEvents(text: string): unknown[] {
@@ -414,11 +457,22 @@ function parseSseEvents(text: string): unknown[] {
   return events;
 }
 
-function collectSseFunctionCall(root: Record<string, any>, type: string, calls: Map<string, Record<string, any>>): void {
+function collectSseFunctionCall(
+  root: Record<string, any>,
+  type: string,
+  calls: Map<string, Record<string, any>>,
+  aliases: Map<string, string>,
+): void {
   const item = asRecord(root.item ?? root.output_item ?? root.function_call ?? root.call);
   const isFunctionCall = item.type === 'function_call' || type === 'function_call' || type.includes('function_call');
   if (!isFunctionCall) return;
-  const key = String(item.call_id ?? item.id ?? root.call_id ?? root.item_id ?? root.output_index ?? `call_${calls.size + 1}`);
+  const identifiers = [item.id, item.call_id, root.item_id, root.call_id, root.output_index]
+    .filter((value) => value !== undefined && value !== null)
+    .map(String);
+  const key = identifiers.map((id) => aliases.get(id) || id).find((id) => calls.has(id))
+    || identifiers[0]
+    || ('call_' + (calls.size + 1));
+  for (const id of identifiers) aliases.set(id, key);
   const current = calls.get(key) || { id: key, arguments: '' };
   const name = item.name ?? root.name;
   const callId = item.call_id ?? root.call_id;

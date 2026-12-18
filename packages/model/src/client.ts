@@ -71,14 +71,43 @@ export function dialectFor(node: ModelNode, model = ''): Dialect {
   const declaredDialect = candidate.__dialectExplicit === false
     ? undefined
     : candidate.__declaredDialect || candidate.dialect;
+  const invocationUrl = modelInvocationUrl(candidate.modelInvocationUrls, model);
+  // modelInvocationUrls is a catalog-provided invocation target (currently
+  // used by the Fal adapter), not a generic replacement for a node's API base.
+  // Only let a Fal target influence protocol selection; otherwise detection
+  // could select a dialect that still sends requests to the unrelated baseUrl.
+  const falInvocationUrl = isFalUrl(invocationUrl) ? invocationUrl : undefined;
   const detected = detectDialect({
     dialect: declaredDialect,
     provider: candidate.provider,
-    url: candidate.inferenceBaseUrl,
+    url: falInvocationUrl || candidate.inferenceBaseUrl,
     baseUrl: candidate.baseUrl,
     model,
   });
+  // A per-node custom mapping is an explicit indication that the endpoint
+  // needs the custom adapter when no stronger provider/URL signal exists.
+  if (candidate.custom && !declaredDialect && (detected.source === 'default' || detected.source === 'model')) {
+    return customDialect;
+  }
   return DIALECTS[detected.dialect as ProviderDialect] || openAiDialect;
+}
+
+function modelInvocationUrl(urls: Record<string, string> | undefined, model: string): string | undefined {
+  const key = String(model || '').trim();
+  if (!urls || !key) return undefined;
+  if (urls[key]) return urls[key];
+  const normalized = key.toLowerCase();
+  return Object.entries(urls).find(([name]) => name.toLowerCase() === normalized)?.[1];
+}
+
+function isFalUrl(value: string | undefined): boolean {
+  if (!value) return false;
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return host === 'fal.ai' || host.endsWith('.fal.ai') || host === 'fal.run' || host.endsWith('.fal.run');
+  } catch {
+    return false;
+  }
 }
 
 export interface ModelClientLogger {
@@ -183,13 +212,18 @@ export class ModelClient {
   }
 
   async chat(nodeIndex: number, req: ChatRequest): Promise<TextResult> {
-    const parseContext = parseContextForRequest(req);
-    return this.run('chat', nodeIndex, req.model, req.timeoutMs, (d, n) => d.buildChat(n, req), ModelClient.withUsage((d, data) => d.parseChat(data, parseContext)), req.signal);
+    return this.run('chat', nodeIndex, req.model, req.timeoutMs, (d, n) => d.buildChat(n, req), ModelClient.withUsage((d, data, n) => {
+      const context = parseContextForRequest(req);
+      if (d.id === 'huggingface' && n.requestMode === 'legacy-inference' && req.toolSpecs?.length) {
+        context.toolProtocol = 'json-fallback';
+      }
+      return d.parseChat(data, context, n);
+    }), req.signal);
   }
   /** T3.6：文本类调用统一在解析后补挂 usage（方言未提取时从原始响应兜底抓取）。 */
-  private static withUsage(parse: (dialect: Dialect, data: unknown) => TextResult): (dialect: Dialect, data: unknown) => TextResult {
-    return (dialect, data) => {
-      const result = parse(dialect, data);
+  private static withUsage(parse: (dialect: Dialect, data: unknown, node: ModelNode) => TextResult): (dialect: Dialect, data: unknown, node: ModelNode) => TextResult {
+    return (dialect, data, node) => {
+      const result = parse(dialect, data, node);
       return result.usage ? result : { ...result, usage: extractTextUsage(data) };
     };
   }
@@ -197,19 +231,53 @@ export class ModelClient {
     const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('vision', nodeIndex, r.model, r.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildVision', n, r), ModelClient.withUsage((d, data) => d.parseChat(data)));
+      (d, n) => requireBuilder(d, 'buildVision', n, r), ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)));
   }
   async interrogate(nodeIndex: number, req: InterrogateRequest): Promise<TextResult> {
     const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('interrogate', nodeIndex, r.model, r.timeoutMs,
       (d, n) => requireBuilder(d, 'buildVision', n, { model: r.model, prompt: r.prompt || DEFAULT_INTERROGATE_PROMPT, imageUrls: r.imageUrls, maxTokens: r.maxTokens, timeoutMs: r.timeoutMs }),
-      ModelClient.withUsage((d, data) => d.parseChat(data)));
+      ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)));
   }
   async generateImages(nodeIndex: number, req: ImageGenerationRequest): Promise<ImageResult> {
-    const shaped = this.shapeImageGeneration(req, this.nodes[this.resolveIndex(nodeIndex)]);
+    const primaryNode = this.nodes[this.resolveIndex(nodeIndex)];
+    const shaped = this.shapeImageGeneration(req, primaryNode);
+    if (primaryNode && dialectFor(primaryNode, shaped.model).id === 'cloudbase') {
+      const count = clampImageCount(shaped.count, 4);
+      if (count > 1) return this.generateCloudBaseImageBatch(nodeIndex, { ...shaped, count }, count);
+    }
     return this.run('image.generate', nodeIndex, shaped.model, shaped.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildImageGeneration', n, shaped), (d, data) => requireImageParser(d, data));
+      (d, n) => requireBuilder(d, 'buildImageGeneration', n, shaped), (d, data, n) => requireImageParser(d, data, n));
+  }
+
+  /** CloudBase returns one image per call; serialize bounded multi-image requests
+   * and carry forward its session/history so each image stays in the same turn. */
+  private async generateCloudBaseImageBatch(
+    nodeIndex: number,
+    req: ImageGenerationRequest,
+    count: number,
+  ): Promise<ImageResult> {
+    const images: ImageResult['images'] = [];
+    const raw: unknown[] = [];
+    let session = req.session;
+    let assembledHistory = req.assembledHistory;
+    while (images.length < count) {
+      const result = await this.run('image.generate', nodeIndex, req.model, req.timeoutMs,
+        (d, n) => requireBuilder(d, 'buildImageGeneration', n, { ...req, count: 1, session, assembledHistory }),
+        (d, data, n) => requireImageParser(d, data, n));
+      raw.push(result.raw);
+      const remaining = count - images.length;
+      images.push(...result.images.slice(0, remaining).map((image) => ({ ...image, index: images.length })));
+      session = result.session || session;
+      assembledHistory = result.assembledHistory || assembledHistory;
+    }
+    return {
+      images,
+      raw,
+      ...(session ? { session } : {}),
+      ...(assembledHistory ? { assembledHistory } : {}),
+    };
   }
   /**
    * 改图。请求体形态按模型决定：
@@ -249,7 +317,7 @@ export class ModelClient {
     }
 
     return this.run('image.edit', nodeIndex, shaped.model, shaped.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildImageEdit', n, shaped), (d, data) => requireImageParser(d, data));
+      (d, n) => requireBuilder(d, 'buildImageEdit', n, shaped), (d, data, n) => requireImageParser(d, data, n));
   }
 
   /** multipart 改图：先把图片解析成字节（异步），再交给纯函数拼装请求。 */
@@ -279,7 +347,7 @@ export class ModelClient {
 
     const response = await this.gated(nodeIndex, () => this.transport({ ...plan, timeoutMs: Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs)) }));
     if (response.status >= 400) throw errorFromResponse(response);
-    return requireImageParser(dialectFor(node, req.model), response.data);
+    return requireImageParser(dialectFor(node, req.model), response.data, node);
   }
 
   /**
@@ -503,7 +571,7 @@ export class ModelClient {
     model: string,
     timeoutMs: number | undefined,
     build: (dialect: Dialect, node: ModelNode) => RequestPlan,
-    parse: (dialect: Dialect, data: unknown) => T,
+    parse: (dialect: Dialect, data: unknown, node: ModelNode) => T,
     signal?: AbortSignal,
   ): Promise<T> {
     // 能力校验：只在「我们确实知道这个模型不支持该操作」时本地拦下（快速失败，省一次上游往返）。
@@ -549,7 +617,7 @@ export class ModelClient {
     model: string,
     timeoutMs: number | undefined,
     build: (dialect: Dialect, node: ModelNode) => RequestPlan,
-    parse: (dialect: Dialect, data: unknown) => T,
+    parse: (dialect: Dialect, data: unknown, node: ModelNode) => T,
     signal?: AbortSignal,
   ): Promise<T> {
     const node = this.nodes[nodeIndex];
@@ -599,7 +667,7 @@ export class ModelClient {
           }
           throw errorFromResponse(response);
         }
-        return parse(dialect, response.data);
+        return parse(dialect, response.data, node);
       } catch (error) {
         if (attempt < this.retries && shouldFailover(error)) {
           attempt += 1;
@@ -711,9 +779,9 @@ function requireBuilder(
   return fn.call(dialect, node, req);
 }
 
-function requireImageParser(dialect: Dialect, data: unknown): ImageResult {
+function requireImageParser(dialect: Dialect, data: unknown, node: ModelNode): ImageResult {
   if (typeof dialect.parseImage !== 'function') throw new ModelError(`方言 ${dialect.id} 未实现 parseImage`, { category: 'validation', retryable: false });
-  return dialect.parseImage(data);
+  return dialect.parseImage(data, node);
 }
 
 function requireVideoParser(dialect: Dialect, data: unknown): VideoResult {

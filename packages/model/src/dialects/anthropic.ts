@@ -57,9 +57,9 @@ export const anthropicDialect: Dialect = {
     const maxTokens = req.maxTokens ?? 1024;
     const body: Record<string, unknown> = { model: req.model, max_tokens: maxTokens, messages };
     if (system) body.system = system;
-    if (req.temperature !== undefined) body.temperature = req.temperature;
     const reasoning = buildAnthropicReasoning(req.model, req.reasoningEffort, maxTokens, hasForcedToolChoice(req.toolChoice));
     if (reasoning) Object.assign(body, reasoning);
+    else if (req.temperature !== undefined) body.temperature = req.temperature;
     if (protocol === 'native') {
       body.tools = anthropicToolAdapter.buildTools(req.toolSpecs || [], { toolNames });
       const choice = normalizeToolChoice(req.toolChoice);

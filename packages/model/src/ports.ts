@@ -26,6 +26,10 @@ export interface CustomDialectSpec {
   textPath?: string;
   /** 取图片数组的 JSON 路径，默认 data。 */
   imagesPath?: string;
+  /** Optional response_format for gateways that require it; omitted by default for broader compatibility. */
+  imageResponseFormat?: string;
+  /** 可选：把推理强度写入此字段；缺省对支持的 OpenAI 风格模型使用 reasoning_effort。 */
+  reasoningEffortField?: string;
 }
 
 /** 一个上游节点（endpoint）。 */
@@ -74,6 +78,9 @@ export interface ChatMessage {
 export interface ChatParseContext {
   toolProtocol?: ProviderToolProtocol;
   toolNames?: string[];
+  /** Custom OpenAI-compatible response field mapping for this specific endpoint. */
+  textPath?: string;
+  imagesPath?: string;
 }
 
 export interface ChatRequest {
@@ -109,8 +116,13 @@ export interface CloudBaseImageOptions {
   seed?: number;
   generateMaxPixels?: number;
   resizeMaxPixels?: number;
-  footnote?: boolean;
-  useSearchTool?: boolean;
+  /** CloudBase 文档限制为最多 16 个字符。 */
+  footnote?: string;
+  useSearchTool?: boolean | { value: boolean };
+  /** Previous conversation messages, in API order, for CloudBase multi-turn image editing. */
+  conversationHistory?: unknown[];
+  /** `assembled_history` returned by CloudBase; appended after conversationHistory in messages. */
+  assembledHistory?: unknown[];
 }
 
 export interface ImageGenerationRequest extends CloudBaseImageOptions {
@@ -232,7 +244,7 @@ export interface TextResult {
 
 export type ImageArtifactKind = 'base64' | 'url';
 export interface ImageArtifact { kind: ImageArtifactKind; data: string; mimeType?: string; revisedPrompt?: string; index: number }
-export interface ImageResult { images: ImageArtifact[]; raw: unknown; status?: number }
+export interface ImageResult { images: ImageArtifact[]; raw: unknown; status?: number; assembledHistory?: unknown[]; session?: string }
 
 export type VideoArtifactKind = 'url' | 'base64';
 export interface VideoArtifact {
@@ -279,11 +291,11 @@ export interface Dialect {
   /** 该方言在协议层是否声明支持某操作（与"具体模型能力"不同）。 */
   supports(op: ModelOperation): boolean;
   buildChat(node: ModelNode, req: ChatRequest): RequestPlan;
-  parseChat(data: unknown, context?: ChatParseContext): TextResult;
+  parseChat(data: unknown, context?: ChatParseContext, node?: ModelNode): TextResult;
   buildVision?(node: ModelNode, req: VisionRequest): RequestPlan;
   buildImageGeneration?(node: ModelNode, req: ImageGenerationRequest): RequestPlan;
   buildImageEdit?(node: ModelNode, req: ImageEditRequest): RequestPlan;
-  parseImage?(data: unknown): ImageResult;
+  parseImage?(data: unknown, node?: ModelNode): ImageResult;
   /** 视频生成：POST /videos/generations（xAI 等）。 */
   buildVideoGeneration?(node: ModelNode, req: VideoGenerationRequest): RequestPlan;
   /** 视频任务状态轮询：GET /videos/{requestId}。未实现时 ModelClient 用 OpenAI 兼容默认。 */

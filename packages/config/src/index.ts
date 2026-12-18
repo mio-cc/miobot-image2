@@ -88,7 +88,8 @@ export interface ComfyUiProfile {
 export interface ComfyUiNodeConfig { profiles: ComfyUiProfile[]; pollTimeoutMs: number; pollIntervalMs: number; maxBatchSize: number; maxConcurrent: number; maxQueue: number; queueTimeoutMs: number }
 export interface ComfyUiTransformConfig { enabled: boolean; nodeIndex: number; model: string; timeoutMs: number; maxTokens: number; promptTemplate: string; /** 用途级备用绑定（方案 6-P2）：model 空串/缺键 = 无备用。 */ fallbackNodeIndex?: number; fallbackModel?: string }
 
-export interface ApiNode { name: string; baseUrl: string; /** 推理基址（可选）：目录与推理分离的网关用，例如 fal 目录 https://fal.ai/api、推理 https://fal.run。空 = 与 baseUrl 相同。 */ inferenceBaseUrl?: string; key: string; enabled: boolean; models: string[]; /** 拉取模型列表时由目录返回的「每个模型的推理 URL」（如 fal 的 modelUrl）；推理时优先于 baseUrl 拼接。 */ modelsInvocationUrls?: Record<string, string>; modelsFetchedAt: string; provider?: string; kind?: 'llm' | 'comfyui'; comfyui?: ComfyUiNodeConfig; headers?: Record<string, string>; concurrency: number }
+export interface ApiNodeCustomConfig { chatPath?: string; imagePath?: string; editPath?: string; authHeader?: string; authPrefix?: string; textPath?: string; imagesPath?: string; imageResponseFormat?: string; reasoningEffortField?: string }
+export interface ApiNode { name: string; baseUrl: string; /** 手动指定协议；空值时由 provider、endpoint 和模型名推断。 */ dialect?: string; /** Hugging Face legacy/provider-task 等请求模式。 */ requestMode?: HuggingFaceRequestMode; /** 自定义方言 endpoint/鉴权/字段映射。 */ custom?: ApiNodeCustomConfig; /** 推理基址（可选）：目录与推理分离的网关用，例如 fal 目录 https://fal.ai/api、推理 https://fal.run。空 = 与 baseUrl 相同。 */ inferenceBaseUrl?: string; key: string; enabled: boolean; models: string[]; /** 拉取模型列表时由目录返回的「每个模型的推理 URL」（如 fal 的 modelUrl）；推理时优先于 baseUrl 拼接。 */ modelsInvocationUrls?: Record<string, string>; modelsFetchedAt: string; provider?: string; kind?: 'llm' | 'comfyui'; comfyui?: ComfyUiNodeConfig; headers?: Record<string, string>; concurrency: number }
 /** 用户覆盖模型能力(配置层):把模型名/正则映射到自定义 operations,用于补 vision 等能力。 */
 export interface ConfigCapabilityOverride { model: string; operations?: string[] }
 export interface PromptTemplate { id: string; title: string; prompt: string }
@@ -1129,7 +1130,52 @@ function normModelInvocationUrls(v: unknown): Record<string, string> | undefined
   return Object.keys(out).length ? out : undefined;
 }
 
-function normNodes(v: unknown, warnings: string[]): ApiNode[] { const src = Array.isArray(v) ? v : DEFAULT_CONFIG.llm.apiKeys; const out = src.filter(isObj).map((n, i) => { const credentials = normalizeApiNodeCredentials(str(n.baseUrl, ''), str(n.key, '')); const kind: 'llm' | 'comfyui' = n.kind === 'comfyui' ? 'comfyui' : 'llm'; return { name: str(n.name, `节点 ${i + 1}`, false), provider: str(n.provider, '', false).trim(), kind, comfyui: kind === 'comfyui' ? normComfyui(n.comfyui, warnings) : undefined, baseUrl: credentials.baseUrl, key: credentials.key, enabled: bool(n.enabled, true), models: list(n.models), modelsFetchedAt: str(n.modelsFetchedAt, ''), inferenceBaseUrl: str(n.inferenceBaseUrl, '', false).trim(), modelsInvocationUrls: normModelInvocationUrls(n.modelsInvocationUrls), headers: normHeaders(n.headers), concurrency: clamp(n.concurrency, 0, 0, 256, true) }; }); if (!out.length) { warnings.push('llm.apiKeys 为空或格式错误，已补入默认节点。'); return clone(DEFAULT_CONFIG.llm.apiKeys); } return out; }
+function normNodes(v: unknown, warnings: string[]): ApiNode[] {
+  const src = Array.isArray(v) ? v : DEFAULT_CONFIG.llm.apiKeys;
+  const out = src.filter(isObj).map((n, i) => {
+    const credentials = normalizeApiNodeCredentials(str(n.baseUrl, ''), str(n.key, ''));
+    const kind: 'llm' | 'comfyui' = n.kind === 'comfyui' ? 'comfyui' : 'llm';
+    return {
+      name: str(n.name, `节点 ${i + 1}`, false),
+      provider: str(n.provider, '', false).trim(),
+      dialect: str(n.dialect, '', false).trim() || undefined,
+      requestMode: pick(n.requestMode, ['openai-chat', 'router-chat', 'legacy-inference', 'provider-task'] as const, 'openai-chat'),
+      custom: normApiNodeCustom(n.custom),
+      kind,
+      comfyui: kind === 'comfyui' ? normComfyui(n.comfyui, warnings) : undefined,
+      baseUrl: credentials.baseUrl,
+      key: credentials.key,
+      enabled: bool(n.enabled, true),
+      models: list(n.models),
+      modelsFetchedAt: str(n.modelsFetchedAt, ''),
+      inferenceBaseUrl: str(n.inferenceBaseUrl, '', false).trim(),
+      modelsInvocationUrls: normModelInvocationUrls(n.modelsInvocationUrls),
+      headers: normHeaders(n.headers),
+      concurrency: clamp(n.concurrency, 0, 0, 256, true),
+    };
+  });
+  if (!out.length) { warnings.push('llm.apiKeys 为空或格式错误，已补入默认节点。'); return clone(DEFAULT_CONFIG.llm.apiKeys); }
+  return out;
+}
+
+function normApiNodeCustom(value: unknown): ApiNodeCustomConfig | undefined {
+  if (!isObj(value)) return undefined;
+  const fields = ['chatPath', 'imagePath', 'editPath', 'authHeader', 'authPrefix', 'textPath', 'imagesPath', 'imageResponseFormat', 'reasoningEffortField'] as const;
+  const out: ApiNodeCustomConfig = {};
+  for (const field of fields) {
+    const raw = str(value[field], '', false);
+    // Auth prefixes often intentionally end with a space (for example `Key `)
+    // and an empty prefix is valid for gateways that expect a bare key. Preserve
+    // both exactly, while refusing line breaks that cannot appear in headers.
+    if (field === 'authPrefix') {
+      if (value[field] !== undefined && value[field] !== null && !/[\r\n]/.test(raw)) out.authPrefix = raw;
+      continue;
+    }
+    const normalized = raw.trim();
+    if (normalized) out[field] = normalized;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 /**
  * 旧配置把并发限制按「节点 + 模型」逐条存。实际运维里没人真按模型限流——
  * 上游的并发额度是按 key（也就是节点）发的，按模型拆只会让一张表摊出几十行还谁都不敢填。

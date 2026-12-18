@@ -694,7 +694,7 @@ function configRevisionFor(cfg: AppConfig): string {
     chat: {
       nodeIndex: cfg.llm.chatNodeIndex,
       model: cfg.llm.chatModel,
-      temperature: cfg.llm.reasoningEffort,
+      reasoningEffort: cfg.llm.reasoningEffort,
     },
     toolRegistry: cfg.toolRegistry,
   };

@@ -48,13 +48,42 @@ const PROVIDERS = [
     // 换成 openai 会把请求打到 /images/generations 并被打回（线上时测 2026-11-19）。
     { value: 'fal', label: 'fal' },
 ];
+const HF_REQUEST_MODES = [
+    { value: 'openai-chat', label: 'OpenAI Chat 兼容' },
+    { value: 'router-chat', label: 'HF Router Chat' },
+    { value: 'provider-task', label: 'Provider Task' },
+    { value: 'legacy-inference', label: 'Legacy Inference' },
+];
+const IMAGE_RESPONSE_FORMATS = [
+    { value: '', label: '自动（不传，兼容性最好）' },
+    { value: 'b64_json', label: 'b64_json' },
+    { value: 'url', label: 'url' },
+];
 
 const isComfyui = computed(() => props.node?.kind === 'comfyui');
 
 /* 显示值兜底：老节点未写 kind 按 llm 呈现；comfyui 方言在显示层锁定 custom——
    仅呈现口径，不回写配置，避免「只是打开看看」就产生脏标记。 */
 const kindValue = computed(() => (isComfyui.value ? 'comfyui' : 'llm'));
-const providerValue = computed(() => (isComfyui.value ? 'custom' : String(props.node?.provider ?? '')));
+const providerValue = computed(() => (isComfyui.value
+    ? 'custom'
+    : String(props.node?.dialect || props.node?.provider || '')));
+const isHuggingFace = computed(() => providerValue.value === 'huggingface');
+const isCustomDialect = computed(() => providerValue.value === 'custom');
+
+function setProtocol(value: unknown) {
+    if (!props.node || isComfyui.value) return;
+    const dialect = String(value || '').trim();
+    if (dialect) props.node.dialect = dialect;
+    else delete props.node.dialect;
+    // A blank selection means auto-detect; remove any old provider override too.
+    props.node.provider = '';
+}
+
+function ensureCustom() {
+    if (props.node && (!props.node.custom || typeof props.node.custom !== 'object')) props.node.custom = {};
+    return props.node?.custom || {};
+}
 
 /* enabled 未写 = 启用（与卡片状态点同一口径），开关写入时才落 true/false。 */
 const enabledModel = computed({
@@ -155,9 +184,38 @@ onBeforeUnmount(() => {
             </div>
 
             <FormField label="协议方言"
-              :hint="isComfyui ? 'ComfyUI 节点固定使用 custom 方言' : '自动检测会根据 provider、URL 和模型名选择协议；手动选择后优先使用该协议。'">
-              <AppSelect :model-value="providerValue" :options="PROVIDERS" :disabled="isComfyui" @update:model-value="!isComfyui && (node.provider = String($event))" />
+              :hint="isComfyui ? 'ComfyUI 节点固定使用 custom 方言' : '自动检测会根据提供商、URL 和模型名选择；手动选择的方言优先。'">
+              <AppSelect :model-value="providerValue" :options="PROVIDERS" :disabled="isComfyui" @update:model-value="setProtocol" />
             </FormField>
+
+            <FormField v-if="!isComfyui && isHuggingFace" label="Hugging Face 请求模式"
+              hint="只影响 HF 节点：legacy 使用 /models/{model}；其它模式使用兼容 Chat Completions 的请求体。">
+              <AppSelect v-model="node.requestMode" :options="HF_REQUEST_MODES" />
+            </FormField>
+
+            <details v-if="!isComfyui && isCustomDialect" class="node-drawer-section">
+              <summary class="label-sm cursor-pointer">自定义 API 字段映射</summary>
+              <p class="text-[11px] text-[color:var(--ink-3)] mt-1 mb-3 leading-relaxed">
+                适用于兼容层或私有网关。路径相对 Base URL；留空使用 OpenAI 兼容默认值。
+              </p>
+              <div class="grid grid-cols-2 max-[680px]:grid-cols-1 gap-3">
+                <FormField label="Chat 路径"><input v-model="ensureCustom().chatPath" class="input-field font-mono text-xs" placeholder="/chat/completions" /></FormField>
+                <FormField label="生图路径"><input v-model="ensureCustom().imagePath" class="input-field font-mono text-xs" placeholder="/images/generations" /></FormField>
+                <FormField label="改图路径"><input v-model="ensureCustom().editPath" class="input-field font-mono text-xs" placeholder="/images/edits" /></FormField>
+                <FormField label="文本响应路径"><input v-model="ensureCustom().textPath" class="input-field font-mono text-xs" placeholder="choices.0.message.content" /></FormField>
+                <FormField label="图片响应路径"><input v-model="ensureCustom().imagesPath" class="input-field font-mono text-xs" placeholder="data" /></FormField>
+                <FormField label="图片 response_format" hint="默认不发送，避免网关拒绝此参数">
+                  <AppSelect v-model="ensureCustom().imageResponseFormat" :options="IMAGE_RESPONSE_FORMATS" />
+                </FormField>
+                <FormField label="鉴权 Header"><input v-model="ensureCustom().authHeader" class="input-field font-mono text-xs" placeholder="Authorization" /></FormField>
+                <FormField label="鉴权前缀" hint="完整保留末尾空格；留空表示直接发送 API Key">
+                  <input v-model="ensureCustom().authPrefix" class="input-field font-mono text-xs" placeholder="Bearer  /  Key " />
+                </FormField>
+                <FormField label="推理强度字段" hint="留空时按模型识别 OpenAI reasoning_effort">
+                  <input v-model="ensureCustom().reasoningEffortField" class="input-field font-mono text-xs" placeholder="reasoning_effort" />
+                </FormField>
+              </div>
+            </details>
 
             <FormField label="Base URL">
               <input v-model="node.baseUrl" class="input-field font-mono text-xs" placeholder="https://api.example.com/v1" />

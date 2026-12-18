@@ -29,7 +29,7 @@ export interface AgentConfigV3 {
   turnQueueTimeoutMs?: number;
   maxTokens: number;
   temperature: number;
-  reasoningEffort: string;
+  reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh';
   timeoutMs: number;
   turnTimeoutMs: number;
   finalizeTimeoutMs: number;
@@ -255,7 +255,7 @@ export function normalizeAgentConfigV3(input: unknown): AgentConfigV3 {
     maxConcurrentTurns: intIn(raw.maxConcurrentTurns, d.maxConcurrentTurns, 0, 256),
     maxTokens: intIn(raw.maxTokens, d.maxTokens, 1, 200_000),
     temperature: numberIn(raw.temperature, d.temperature, 0, 2),
-    reasoningEffort: str(raw.reasoningEffort, d.reasoningEffort).trim().slice(0, 50) || d.reasoningEffort,
+    reasoningEffort: pick(str(raw.reasoningEffort, d.reasoningEffort).trim().toLowerCase(), ['low', 'medium', 'high', 'xhigh'] as const, d.reasoningEffort),
     timeoutMs: intIn(raw.timeoutMs, d.timeoutMs, 1_000, 3_600_000),
     turnTimeoutMs: intIn(raw.turnTimeoutMs, d.turnTimeoutMs, 1_000, 3_600_000),
     finalizeTimeoutMs: intIn(raw.finalizeTimeoutMs, d.finalizeTimeoutMs, 500, 120_000),

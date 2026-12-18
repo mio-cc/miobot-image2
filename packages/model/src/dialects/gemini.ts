@@ -45,6 +45,20 @@ function generateContentUrl(node: ModelNode, model: string): string {
   return joinUrl(node.baseUrl, `/v1beta/models/${encodeURIComponent(model)}:generateContent`);
 }
 
+/**
+ * Gateways may expose Gemini 2.5 chat models with a provider prefix and
+ * dated/preview suffixes. Reduce those aliases to the canonical family the
+ * reasoning mapper recognizes, while leaving modality-specific models alone.
+ */
+function geminiReasoningModel(model: string): string {
+  const id = String(model || '').trim().toLowerCase().split('/').pop()?.replace(/\./g, '-') || '';
+  if (/(?:^|-)(?:image|tts|native-audio|audio|live|embedding|aqa)(?:-|$)/.test(id)) return id;
+
+  const match = id.match(/^gemini-2-5-(pro|flash-lite|flash)(?:-|$)/);
+  if (match) return `gemini-2.5-${match[1]}`;
+  return id;
+}
+
 export const geminiDialect: Dialect = {
   id: 'gemini',
   supports: (op) => OPS.includes(op),
@@ -61,7 +75,7 @@ export const geminiDialect: Dialect = {
     const generationConfig: Record<string, unknown> = {};
     if (req.maxTokens !== undefined) generationConfig.maxOutputTokens = req.maxTokens;
     if (req.temperature !== undefined) generationConfig.temperature = req.temperature;
-    const thinkingConfig = buildGeminiThinkingConfig(req.model, req.reasoningEffort);
+    const thinkingConfig = buildGeminiThinkingConfig(geminiReasoningModel(req.model), req.reasoningEffort);
     if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
     if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
     if (protocol === 'native') {

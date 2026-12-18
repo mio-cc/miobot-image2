@@ -21,6 +21,7 @@ import {
   supportsTemperature,
   tokenParamFor,
 } from '../capability/params.js';
+import { openAiReasoningEffort } from './reasoning.js';
 
 /** OpenAI 兼容方言协议层能力(含 xAI grok 文本/生图/视频扩展点)。 */
 const OPS: ModelOperation[] = ['chat', 'vision', 'image.generate', 'image.edit', 'interrogate', 'video.generate'];
@@ -125,7 +126,8 @@ export const openAiDialect: Dialect = {
 function applyChatParams(body: Record<string, unknown>, req: { model: string; maxTokens?: number; temperature?: number; reasoningEffort?: string }): void {
   if (req.maxTokens !== undefined) body[tokenParamFor(req.model)] = req.maxTokens;
   if (req.temperature !== undefined && supportsTemperature(req.model)) body.temperature = req.temperature;
-  if (req.reasoningEffort !== undefined && supportsReasoningEffort(req.model)) body.reasoning_effort = req.reasoningEffort;
+  const reasoningEffort = openAiReasoningEffort(req.model, req.reasoningEffort);
+  if (reasoningEffort && supportsReasoningEffort(req.model)) body.reasoning_effort = reasoningEffort;
 }
 
 function clampCount(count?: number): number {

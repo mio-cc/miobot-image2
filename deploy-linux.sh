@@ -113,6 +113,24 @@ write_env_line() {
   printf '%s=%s\n' "$1" "$(env_file_quote "$2")"
 }
 
+# Keep this list in sync with the managed write_env_line calls below. Existing
+# EnvironmentFile entries outside this list are preserved verbatim.
+is_managed_env_key() {
+  case "$1" in
+    NODE_ENV|TZ|MIOBOT_HOST|MIOBOT_PORT|MIOBOT_VERIFY_PORT|MIOBOT_ENABLE_BOT|
+    MIOBOT_MEMORY_BACKEND|QDRANT_URL|QDRANT_API_KEY|QDRANT_COLLECTION|
+    MIOBOT_RUNTIME_DIR|MIOBOT_DATA_DIR|MIOBOT_CONFIG_VERSION_FILE|MIOBOT_CONFIG_PATH|
+    MIOBOT_CANVAS_STATE_PATH|MIOBOT_CANVAS_ASSET_DIR|MIOBOT_PUBLIC_BASE_URL|
+    MIOBOT_CANVAS_SYNC_URL|MIOBOT_SYNC_BOT_GALLERY|MIOBOT_CANVAS_SYNC_TIMEOUT_MS|
+    MIOBOT_INLINE_REMOTE_IMAGES|MIOBOT_INLINE_IMAGE_MAX_BYTES|MIOBOT_INLINE_IMAGE_TIMEOUT_MS|
+    MIOBOT_LOG_DIR|MIOBOT_SYSTEM_LOG_PATH|MIOBOT_CANVAS_LOG_PATH|MIOBOT_BOT_LOG_PATH|
+    MIOBOT_CHROMIUM_PATH|DATA_DIR|LOG_DIR|PATH)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 normalize_path_value() {
   local name="$1" value="$2" normalized
   [ -n "$value" ] || fail "${name} 不能为空。"
@@ -937,6 +955,7 @@ write_env_file() {
   ensure_service_account
   install -d -m 0755 "$(dirname "$ENV_FILE")"
   [ ! -L "$ENV_FILE" ] || fail "EnvironmentFile 不能是符号链接：$ENV_FILE"
+  [ ! -e "$ENV_FILE" ] || [ -f "$ENV_FILE" ] || fail "EnvironmentFile 必须是普通文件：$ENV_FILE"
 
   local env_host env_port env_data_dir env_runtime_dir env_config_path
   local env_canvas_state env_canvas_assets env_public_base env_canvas_sync
@@ -971,7 +990,7 @@ write_env_file() {
     [ -n "$env_enable_bot" ] || env_enable_bot="1"
   fi
 
-  local env_name
+  local env_name env_tmp env_line env_key
   for env_name in env_host env_port env_data_dir env_runtime_dir env_config_path env_canvas_state env_canvas_assets env_public_base env_canvas_sync env_sync_gallery env_canvas_sync_timeout env_inline_remote env_inline_max env_inline_timeout env_log_dir env_enable_bot env_memory_backend env_qdrant_url env_qdrant_key env_qdrant_collection; do
     case "${!env_name}" in
       *$'\r'*|*$'\n'*) fail "${env_name} 不能包含换行，避免破坏 systemd EnvironmentFile。" ;;
@@ -979,40 +998,60 @@ write_env_file() {
   done
 
   log "写入环境文件：$ENV_FILE"
-  {
-    write_env_line NODE_ENV production
-    write_env_line TZ Asia/Shanghai
-    write_env_line MIOBOT_HOST "$env_host"
-    write_env_line MIOBOT_PORT "$env_port"
-    write_env_line MIOBOT_VERIFY_PORT "$env_port"
-    write_env_line MIOBOT_ENABLE_BOT "$env_enable_bot"
-    write_env_line MIOBOT_MEMORY_BACKEND "$env_memory_backend"
-    write_env_line QDRANT_URL "$env_qdrant_url"
-    write_env_line QDRANT_API_KEY "$env_qdrant_key"
-    write_env_line QDRANT_COLLECTION "$env_qdrant_collection"
-    write_env_line MIOBOT_RUNTIME_DIR "$env_runtime_dir"
-    write_env_line MIOBOT_DATA_DIR "$env_runtime_dir"
-    write_env_line MIOBOT_CONFIG_VERSION_FILE "$env_runtime_dir/config-versions.json"
-    write_env_line MIOBOT_CONFIG_PATH "$env_config_path"
-    write_env_line MIOBOT_CANVAS_STATE_PATH "$env_canvas_state"
-    write_env_line MIOBOT_CANVAS_ASSET_DIR "$env_canvas_assets"
-    write_env_line MIOBOT_PUBLIC_BASE_URL "$env_public_base"
-    write_env_line MIOBOT_CANVAS_SYNC_URL "$env_canvas_sync"
-    write_env_line MIOBOT_SYNC_BOT_GALLERY "$env_sync_gallery"
-    write_env_line MIOBOT_CANVAS_SYNC_TIMEOUT_MS "$env_canvas_sync_timeout"
-    write_env_line MIOBOT_INLINE_REMOTE_IMAGES "$env_inline_remote"
-    write_env_line MIOBOT_INLINE_IMAGE_MAX_BYTES "$env_inline_max"
-    write_env_line MIOBOT_INLINE_IMAGE_TIMEOUT_MS "$env_inline_timeout"
-    write_env_line MIOBOT_LOG_DIR "$env_log_dir"
-    write_env_line MIOBOT_SYSTEM_LOG_PATH "$env_log_dir/system.ndjson"
-    write_env_line MIOBOT_CANVAS_LOG_PATH "$env_log_dir/canvas.ndjson"
-    write_env_line MIOBOT_BOT_LOG_PATH "$env_log_dir/system.ndjson"
-    write_env_line MIOBOT_CHROMIUM_PATH "$(chromium_path || true)"
-    write_env_line DATA_DIR "$env_data_dir"
-    write_env_line LOG_DIR "$env_log_dir"
-    write_env_line PATH "$(managed_path)"
-  } > "$ENV_FILE"
-  chmod 0600 "$ENV_FILE"
+  (
+    env_tmp="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+    trap 'rm -f -- "$env_tmp"' EXIT
+    chmod 0600 "$env_tmp"
+
+    if [ -f "$ENV_FILE" ]; then
+      while IFS= read -r env_line || [ -n "$env_line" ]; do
+        env_key=""
+        if [[ "$env_line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+          env_key="${BASH_REMATCH[1]}"
+        fi
+        if [ -n "$env_key" ] && is_managed_env_key "$env_key"; then
+          continue
+        fi
+        printf '%s\n' "$env_line" >> "$env_tmp"
+      done < "$ENV_FILE"
+    fi
+
+    {
+      write_env_line NODE_ENV production
+      write_env_line TZ Asia/Shanghai
+      write_env_line MIOBOT_HOST "$env_host"
+      write_env_line MIOBOT_PORT "$env_port"
+      write_env_line MIOBOT_VERIFY_PORT "$env_port"
+      write_env_line MIOBOT_ENABLE_BOT "$env_enable_bot"
+      write_env_line MIOBOT_MEMORY_BACKEND "$env_memory_backend"
+      write_env_line QDRANT_URL "$env_qdrant_url"
+      write_env_line QDRANT_API_KEY "$env_qdrant_key"
+      write_env_line QDRANT_COLLECTION "$env_qdrant_collection"
+      write_env_line MIOBOT_RUNTIME_DIR "$env_runtime_dir"
+      write_env_line MIOBOT_DATA_DIR "$env_runtime_dir"
+      write_env_line MIOBOT_CONFIG_VERSION_FILE "$env_runtime_dir/config-versions.json"
+      write_env_line MIOBOT_CONFIG_PATH "$env_config_path"
+      write_env_line MIOBOT_CANVAS_STATE_PATH "$env_canvas_state"
+      write_env_line MIOBOT_CANVAS_ASSET_DIR "$env_canvas_assets"
+      write_env_line MIOBOT_PUBLIC_BASE_URL "$env_public_base"
+      write_env_line MIOBOT_CANVAS_SYNC_URL "$env_canvas_sync"
+      write_env_line MIOBOT_SYNC_BOT_GALLERY "$env_sync_gallery"
+      write_env_line MIOBOT_CANVAS_SYNC_TIMEOUT_MS "$env_canvas_sync_timeout"
+      write_env_line MIOBOT_INLINE_REMOTE_IMAGES "$env_inline_remote"
+      write_env_line MIOBOT_INLINE_IMAGE_MAX_BYTES "$env_inline_max"
+      write_env_line MIOBOT_INLINE_IMAGE_TIMEOUT_MS "$env_inline_timeout"
+      write_env_line MIOBOT_LOG_DIR "$env_log_dir"
+      write_env_line MIOBOT_SYSTEM_LOG_PATH "$env_log_dir/system.ndjson"
+      write_env_line MIOBOT_CANVAS_LOG_PATH "$env_log_dir/canvas.ndjson"
+      write_env_line MIOBOT_BOT_LOG_PATH "$env_log_dir/system.ndjson"
+      write_env_line MIOBOT_CHROMIUM_PATH "$(chromium_path || true)"
+      write_env_line DATA_DIR "$env_data_dir"
+      write_env_line LOG_DIR "$env_log_dir"
+      write_env_line PATH "$(managed_path)"
+    } >> "$env_tmp"
+    chmod 0600 "$env_tmp"
+    mv -f -- "$env_tmp" "$ENV_FILE"
+  )
   service_ownership
 }
 
@@ -1372,9 +1411,9 @@ Miobot v2 Linux 运维脚本（root-only）
 命令：
   install         首次部署：检测环境 -> 安装依赖 -> 构建 -> 写 systemd -> 启动
   deploy          同 install
-  git-update      一键拉取 Git 更新：git pull -> 备份配置/画廊/模板库 -> 构建 -> 重启
+  git-update      一键拉取 Git 更新：git pull -> 同步源码/依赖/构建 -> 重启（不自动备份大数据）
   pull            同 git-update
-  rebuild         一键重构：备份配置/画廊/模板库 -> 同步源码 -> 依赖 -> 构建 -> 重启（不拉 Git）
+  rebuild         一键重构：同步源码 -> 依赖 -> 构建 -> 重启（不自动备份大数据，不拉 Git）
   env             只检测/安装系统环境并写 systemd/env
   doctor          打印环境诊断，不改动系统
   start           启动服务

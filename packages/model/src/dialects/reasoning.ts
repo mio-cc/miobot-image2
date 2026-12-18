@@ -15,6 +15,30 @@ const GEMINI_BUDGETS: Record<ReasoningEffort, number> = {
   xhigh: 16_384,
 };
 
+export function normalizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  const effort = String(value ?? '').trim().toLowerCase();
+  return effort === 'low' || effort === 'medium' || effort === 'high' || effort === 'xhigh'
+    ? effort
+    : undefined;
+}
+
+/** OpenAI 对话 API 的四档推理强度；o 系列和 GPT-5 初代不支持 xhigh。 */
+export function openAiReasoningEffort(model: string, value: unknown): ReasoningEffort | undefined {
+  const effort = normalizeReasoningEffort(value);
+  if (!effort || effort !== 'xhigh') return effort;
+
+  const id = modelId(model);
+  if (/^o\d+(?:-|$)/.test(id)) return 'high';
+
+  // modelId 将 gpt-5.1 归一为 gpt-5-1。无小版本号的 GPT-5 与
+  // 日期快照属于初代；GPT-5.1 及更新的小版本保留 xhigh。
+  if (/^gpt-5(?:-|$)/.test(id)) {
+    const minor = id.match(/^gpt-5-(\d{1,2})(?:-|$)/);
+    if (!minor || Number(minor[1]) < 1) return 'high';
+  }
+  return effort;
+}
+
 export type AnthropicReasoning = {
   thinking: { type: 'enabled'; budget_tokens: number } | { type: 'adaptive' };
   output_config?: { effort: 'low' | 'medium' | 'high' | 'xhigh' };
@@ -59,7 +83,7 @@ function isAnthropicAdaptiveModel(model: string): boolean {
 
 function isAnthropicManualModel(model: string): boolean {
   const id = modelId(model);
-  if (/^claude-sonnet-3-7(?:-|$)/.test(id)) return true;
+  if (/^claude-(?:sonnet-3-7|3-7-sonnet)(?:-|$)/.test(id)) return true;
   return /^claude-(?:opus|sonnet)-4(?:-|$)/.test(id)
     || /^claude-haiku-4-5(?:-|$)/.test(id);
 }
@@ -83,19 +107,22 @@ export function buildAnthropicReasoning(
   maxTokens: number,
   forcedToolChoice = false,
 ): AnthropicReasoning | undefined {
-  if (!effort || forcedToolChoice) return undefined;
+  const normalizedEffort = normalizeReasoningEffort(effort);
+  if (!normalizedEffort || forcedToolChoice) return undefined;
 
   if (isAnthropicAdaptiveModel(model)) {
     return {
       thinking: { type: 'adaptive' },
-      output_config: { effort: anthropicEffort(model, effort) },
+      output_config: { effort: anthropicEffort(model, normalizedEffort) },
     };
   }
 
   if (!isAnthropicManualModel(model)) return undefined;
 
   const limit = Number.isFinite(maxTokens) ? Math.trunc(maxTokens) : 0;
-  const budget = Math.min(ANTHROPIC_BUDGETS[effort], limit - 1);
+  // Thinking shares max_tokens with the visible answer. Keep at least 1,024
+  // tokens available for the answer instead of letting high consume the limit.
+  const budget = Math.min(ANTHROPIC_BUDGETS[normalizedEffort], limit - MIN_ANTHROPIC_BUDGET);
   if (budget < MIN_ANTHROPIC_BUDGET) return undefined;
 
   const result: AnthropicReasoning = {
@@ -103,19 +130,25 @@ export function buildAnthropicReasoning(
   };
   // Opus 4.5 is the only manual-thinking model documented to also accept effort.
   if (/^claude-opus-4-5(?:-|$)/.test(modelId(model))) {
-    result.output_config = { effort: anthropicEffort(model, effort) };
+    result.output_config = { effort: anthropicEffort(model, normalizedEffort) };
   }
   return result;
 }
 
 function isGemini25Model(model: string): boolean {
   const id = modelId(model);
-  return /^gemini-2-5-(?:pro|flash|flash-lite)(?:-(?:latest|preview|\d{8}))?$/.test(id);
+  // Keep the text model families explicit: image variants must not inherit chat reasoning.
+  // Dated preview ids use suffixes such as preview-04-17.
+  return /^gemini-2-5-(?:pro|flash|flash-lite)(?:-(?:latest|preview(?:-\d{2}-\d{2})?|\d{8}))?$/.test(id);
 }
 
 function isGemini3Model(model: string): boolean {
   const id = modelId(model);
   return /^gemini-3(?:-\d+)?-(?:pro|flash)(?:-|$)/.test(id);
+}
+
+function isGemini3ProModel(model: string): boolean {
+  return /^gemini-3(?:-\d+)?-pro(?:-|$)/.test(modelId(model));
 }
 
 /**
@@ -127,13 +160,17 @@ export function buildGeminiThinkingConfig(
   model: string,
   effort: ReasoningEffort | undefined,
 ): GeminiThinkingConfig | undefined {
-  if (!effort) return undefined;
+  const normalizedEffort = normalizeReasoningEffort(effort);
+  if (!normalizedEffort) return undefined;
   if (isGemini25Model(model)) {
     const maxBudget = /gemini-2-5-pro(?:-|$)/.test(modelId(model)) ? 32_768 : 24_576;
-    return { thinkingBudget: Math.min(GEMINI_BUDGETS[effort], maxBudget) };
+    return { thinkingBudget: Math.min(GEMINI_BUDGETS[normalizedEffort], maxBudget) };
   }
   if (isGemini3Model(model)) {
-    const level = effort === 'xhigh' ? 'HIGH' : effort.toUpperCase() as 'LOW' | 'MEDIUM' | 'HIGH';
+    const level = normalizedEffort === 'xhigh'
+      || (normalizedEffort === 'medium' && isGemini3ProModel(model))
+      ? 'HIGH'
+      : normalizedEffort.toUpperCase() as 'LOW' | 'MEDIUM' | 'HIGH';
     return { thinkingLevel: level };
   }
   return undefined;

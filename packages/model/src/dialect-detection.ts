@@ -182,6 +182,7 @@ function parseUrl(value: string | undefined): { host: string; path: string } | u
 function detectModelSignal(value: string | undefined): DetectedDialect | undefined {
   const model = normalizeLabel(value).replace(/\s/g, '');
   if (!model) return undefined;
+  if (model.toLowerCase().startsWith('cloudbase/')) return 'cloudbase';
   if (/(?:^|[^a-z0-9])hy-image-v3\.5-preview(?:$|[^a-z0-9])/i.test(model)) return 'cloudbase';
   if (/(?:^|[/,:])fal-ai\//i.test(model) || /^(?:fal|fal-ai):/i.test(model)) return 'fal';
   if (/(?:^|[/,:])(?:huggingface|hf)\//i.test(model) || /^(?:hf|huggingface):/i.test(model)) return 'huggingface';

@@ -16,6 +16,7 @@ import {
 } from '../ports.js';
 import { asRecord, assertNoTopLevelError, bearerHeaders, joinUrl } from './shared.js';
 
+const CLOUD_BASE_API_PREFIX = '/v1/ai';
 const CLOUD_BASE_IMAGE_PATH = '/cloudbase/wand/hunyuan-image/v35-generation';
 const OPS: ModelOperation[] = ['image.generate', 'image.edit'];
 
@@ -25,14 +26,14 @@ type CloudBaseContentPart =
 
 interface CloudBaseImageRequestBody {
   model: string;
-  messages: Array<{ role: 'user'; content: CloudBaseContentPart[] }>;
+  messages: unknown[];
   size?: string;
   session?: string;
   seed?: number;
   generate_max_pixels?: number;
   resize_max_pixels?: number;
-  footnote?: boolean;
-  use_search_tool?: boolean;
+  footnote?: string;
+  use_search_tool?: { value: boolean };
 }
 
 /**
@@ -57,13 +58,42 @@ function applyImageOptions(
   body: CloudBaseImageRequestBody,
   options: CloudBaseImageOptions & { size?: string },
 ): void {
-  if (options.size !== undefined) body.size = options.size;
+  const size = String(options.size ?? '').trim();
+  if (size && size.toLowerCase() !== 'auto') body.size = size;
   if (options.session !== undefined) body.session = options.session;
-  if (options.seed !== undefined) body.seed = options.seed;
-  if (options.generateMaxPixels !== undefined) body.generate_max_pixels = options.generateMaxPixels;
-  if (options.resizeMaxPixels !== undefined) body.resize_max_pixels = options.resizeMaxPixels;
-  if (options.footnote !== undefined) body.footnote = options.footnote;
-  if (options.useSearchTool !== undefined) body.use_search_tool = options.useSearchTool;
+  if (options.seed !== undefined) {
+    if (!Number.isSafeInteger(options.seed) || options.seed < 0) {
+      throw new ModelError('CloudBase seed must be a non-negative safe integer', { category: 'validation', retryable: false, code: 'invalid_seed' });
+    }
+    body.seed = options.seed;
+  }
+  if (options.generateMaxPixels !== undefined) {
+    if (![1_048_576, 2_359_296, 4_194_304].includes(options.generateMaxPixels)) {
+      throw new ModelError('CloudBase generateMaxPixels must be one of 1048576, 2359296, or 4194304', { category: 'validation', retryable: false, code: 'invalid_generate_max_pixels' });
+    }
+    body.generate_max_pixels = options.generateMaxPixels;
+  }
+  if (options.resizeMaxPixels !== undefined) {
+    if (!Number.isSafeInteger(options.resizeMaxPixels) || options.resizeMaxPixels <= 0) {
+      throw new ModelError('CloudBase resizeMaxPixels must be a positive safe integer', { category: 'validation', retryable: false, code: 'invalid_resize_max_pixels' });
+    }
+    body.resize_max_pixels = options.resizeMaxPixels;
+  }
+  if (options.footnote !== undefined) {
+    if ([...options.footnote].length > 16) {
+      throw new ModelError('CloudBase footnote is limited to 16 characters', { category: 'validation', retryable: false, code: 'footnote_too_long' });
+    }
+    body.footnote = options.footnote;
+  }
+  if (options.useSearchTool !== undefined) {
+    const value = typeof options.useSearchTool === 'boolean'
+      ? options.useSearchTool
+      : options.useSearchTool && typeof options.useSearchTool.value === 'boolean' ? options.useSearchTool.value : undefined;
+    if (value === undefined) {
+      throw new ModelError('CloudBase useSearchTool must be a boolean or { value: boolean }', { category: 'validation', retryable: false, code: 'invalid_use_search_tool' });
+    }
+    body.use_search_tool = { value };
+  }
 }
 
 function buildBody(
@@ -75,9 +105,24 @@ function buildBody(
     const url = String(image || '').trim();
     if (url) content.push({ type: 'image_url', image_url: { url } });
   }
+  const unsupported: string[] = [];
+  const quality = String(req.quality ?? '').trim().toLowerCase();
+  if (quality && quality !== 'auto') unsupported.push('quality');
+  if (req.aspectRatio) unsupported.push('aspectRatio');
+  if (req.resolution) unsupported.push('resolution');
+  if (unsupported.length) {
+    throw new ModelError(`CloudBase does not support ${unsupported.join(', ')}; use size or generateMaxPixels for output dimensions`, {
+      category: 'validation', retryable: false, code: 'unsupported_image_parameter',
+    });
+  }
+  const conversationHistory = req.conversationHistory ?? [];
+  const assembledHistory = req.assembledHistory ?? [];
+  if (!Array.isArray(conversationHistory) || !Array.isArray(assembledHistory)) {
+    throw new ModelError('CloudBase conversationHistory and assembledHistory must be arrays of messages', { category: 'validation', retryable: false, code: 'invalid_assembled_history' });
+  }
   const body: CloudBaseImageRequestBody = {
     model: stripCloudBaseModelPrefix(req.model),
-    messages: [{ role: 'user', content }],
+    messages: [...conversationHistory, ...assembledHistory, { role: 'user', content }],
   };
   applyImageOptions(body, req);
   return body;
@@ -89,9 +134,17 @@ function buildImagePlan(node: ModelNode, body: CloudBaseImageRequestBody): Reque
   try {
     const parsed = new URL(baseUrl);
     const route = CLOUD_BASE_IMAGE_PATH.toLowerCase();
-    url = parsed.pathname.toLowerCase().replace(/\/+$/, '').endsWith(route)
-      ? baseUrl
-      : joinUrl(baseUrl, CLOUD_BASE_IMAGE_PATH);
+    const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    if (pathname.endsWith(`${CLOUD_BASE_API_PREFIX}${CLOUD_BASE_IMAGE_PATH}`.toLowerCase())
+      || pathname.endsWith(route)) {
+      url = baseUrl;
+    } else if (pathname.endsWith(CLOUD_BASE_API_PREFIX)) {
+      url = joinUrl(baseUrl, CLOUD_BASE_IMAGE_PATH);
+    } else if (pathname.endsWith('/v1')) {
+      url = joinUrl(baseUrl, `/ai${CLOUD_BASE_IMAGE_PATH}`);
+    } else {
+      url = joinUrl(baseUrl, `${CLOUD_BASE_API_PREFIX}${CLOUD_BASE_IMAGE_PATH}`);
+    }
   } catch {
     url = joinUrl(baseUrl, CLOUD_BASE_IMAGE_PATH);
   }
@@ -163,7 +216,9 @@ export function parseCloudBaseImages(data: unknown): ImageResult {
       code: 'empty_image_response',
     });
   }
-  return { images, raw: data };
+  const assembledHistory = Array.isArray(root.assembled_history) ? root.assembled_history : undefined;
+  const session = stringOrUndefined(root.session);
+  return { images, raw: data, ...(assembledHistory ? { assembledHistory } : {}), ...(session ? { session } : {}) };
 }
 
 export const cloudbaseDialect: Dialect = {
@@ -179,6 +234,11 @@ export const cloudbaseDialect: Dialect = {
     return unsupported('vision');
   },
   buildImageGeneration(node: ModelNode, req: ImageGenerationRequest): RequestPlan {
+    if (req.count !== undefined && req.count !== 1) {
+      throw new ModelError('CloudBase generates one image per request; call ModelClient.generateImages for bounded multi-image generation', {
+        category: 'validation', retryable: false, code: 'unsupported_native_image_count',
+      });
+    }
     return buildImagePlan(node, buildBody(req));
   },
   buildImageEdit(node: ModelNode, req: ImageEditRequest): RequestPlan {
