@@ -34,3 +34,4 @@ export interface SerializableError {
 
 
 export * from './features.js';
+export * from './provider-dialect.js';

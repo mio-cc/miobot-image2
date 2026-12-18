@@ -1,4 +1,4 @@
-import type { ProviderDialect } from './ports.js';
+import type { ProviderDialect } from '@miobot-v2/shared';
 
 /** 协议检测结果；同时用于共享的云端协议。 */
 export type DetectedDialect = ProviderDialect | 'cloudbase';

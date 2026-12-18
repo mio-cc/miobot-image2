@@ -1,6 +1,8 @@
 ﻿import type { PackageDescriptor } from '@miobot-v2/shared';
 import type { ProviderToolChoice, ProviderToolIssue, ProviderToolProtocol } from '../../provider-tools/src/index.js';
 import type { ToolSpec } from '../../tool-runtime/src/index.js';
+import type { ProviderDialect } from '@miobot-v2/shared';
+export type { ProviderDialect } from '@miobot-v2/shared';
 
 export const MODEL_PACKAGE: PackageDescriptor = { name: '@miobot-v2/model', phase: 'P2-model' };
 
@@ -11,8 +13,6 @@ export const MODEL_PACKAGE: PackageDescriptor = { name: '@miobot-v2/model', phas
 export type ModelOperation = 'chat' | 'vision' | 'image.generate' | 'image.edit' | 'interrogate' | 'video.generate';
 
 /** 节点说话用的协议方言。 */
-export type ProviderDialect = 'openai' | 'responses' | 'anthropic' | 'gemini' | 'huggingface' | 'custom' | 'fal' | 'cloudbase';
-
 export type HuggingFaceRequestMode = 'openai-chat' | 'router-chat' | 'legacy-inference' | 'provider-task';
 
 /** 自定义方言：用模板把统一请求映射到任意 endpoint / 字段。 */
