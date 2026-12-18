@@ -1,3 +1,5 @@
+import { ModelError } from './ports.js';
+
 /**
  * 按节点的并发闸门。
  *
@@ -10,9 +12,19 @@
  * 排队等待不计入请求超时——超时从真正发出请求那一刻才开始算。
  */
 
+interface PendingEntry {
+  resolve: () => void;
+  reject: (reason: unknown) => void;
+  signal?: AbortSignal;
+  cancelled: boolean;
+  admitted: boolean;
+  settled: boolean;
+  cleanup: () => void;
+}
+
 interface GateState {
   running: number;
-  pending: Array<() => void>;
+  pending: PendingEntry[];
   /** 现读上限。存解析器而不是数值，用户在后台调整后已排队的请求也能跟着收敛。 */
   getLimit: () => number;
 }
@@ -31,12 +43,26 @@ function capOf(value: unknown): number {
   return n > 0 ? n : 0;
 }
 
+function cancelledError(): ModelError {
+  return new ModelError('Model request was cancelled', {
+    category: 'cancelled',
+    retryable: false,
+    code: 'request_aborted',
+  });
+}
+
 export class NodeConcurrencyGate {
   private readonly states = new Map<number, GateState>();
 
-  async run<T>(nodeIndex: number, limit: ConcurrencyLimit, task: () => Promise<T>): Promise<T> {
+  async run<T>(
+    nodeIndex: number,
+    limit: ConcurrencyLimit,
+    task: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const getLimit = typeof limit === 'function' ? limit : () => limit;
     const cap = capOf(getLimit());
+    if (signal?.aborted) throw cancelledError();
     if (cap <= 0) return task();
 
     const state = this.stateOf(nodeIndex, getLimit);
@@ -46,9 +72,14 @@ export class NodeConcurrencyGate {
     if (state.running < cap) {
       state.running += 1;
     } else {
-      // 等唤醒。注意唤醒方**已经替我把 running 加过了**——
-      // 如果改成醒来自己加，唤醒是微任务，在那之前别的调用方会看到 running 偏低而直接放行，于是超额。
-      await new Promise<void>((resolve) => state.pending.push(resolve));
+      await this.waitForSlot(nodeIndex, state, signal);
+    }
+
+    // drain 会预占 running 后才唤醒等待者；取消可能发生在唤醒和这里之间。
+    if (signal?.aborted) {
+      state.running -= 1;
+      this.drain(nodeIndex, state);
+      throw cancelledError();
     }
 
     try {
@@ -71,13 +102,63 @@ export class NodeConcurrencyGate {
   private drain(nodeIndex: number, state: GateState): void {
     const cap = capOf(state.getLimit());
     // cap 为 0 表示用户中途把限制取消了，把积压的全放出去。
-    const room = cap <= 0 ? state.pending.length : cap - state.running;
-    for (let i = 0; i < room && state.pending.length; i += 1) {
-      state.running += 1;
+    while (state.pending.length && (cap <= 0 || state.running < cap)) {
       const next = state.pending.shift();
-      if (next) next();
+      if (!next) continue;
+
+      // 先占位再复查 signal，确保被取消的项目绝不会拿走一个永久名额。
+      state.running += 1;
+      next.admitted = true;
+      if (next.cancelled || next.signal?.aborted) {
+        state.running -= 1;
+        next.admitted = false;
+        this.rejectPending(next);
+        continue;
+      }
+
+      next.settled = true;
+      next.cleanup();
+      next.resolve();
     }
     if (!state.running && !state.pending.length) this.states.delete(nodeIndex);
+  }
+
+  private waitForSlot(nodeIndex: number, state: GateState, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const entry: PendingEntry = {
+        resolve,
+        reject,
+        signal,
+        cancelled: false,
+        admitted: false,
+        settled: false,
+        cleanup: () => undefined,
+      };
+      const onAbort = () => {
+        if (entry.settled || entry.admitted) return;
+        entry.cancelled = true;
+        const index = state.pending.indexOf(entry);
+        if (index >= 0) state.pending.splice(index, 1);
+        this.rejectPending(entry);
+        if (!state.running && !state.pending.length) this.states.delete(nodeIndex);
+      };
+
+      entry.cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      state.pending.push(entry);
+      // addEventListener 不会替已 aborted 的 signal 补发事件。
+      if (signal?.aborted) onAbort();
+    });
+  }
+
+  private rejectPending(entry: PendingEntry): void {
+    if (entry.settled) return;
+    entry.cancelled = true;
+    entry.settled = true;
+    entry.cleanup();
+    entry.reject(cancelledError());
   }
 
   private stateOf(nodeIndex: number, getLimit: () => number): GateState {

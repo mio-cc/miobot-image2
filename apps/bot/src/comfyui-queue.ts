@@ -6,6 +6,12 @@ export interface ComfyUiQueueOptions {
   maxConcurrent: number;
   maxQueue: number;
   queueTimeoutMs: number;
+  /**
+   * The caller's local cancellation signal. A queued item is removed when this
+   * signal aborts; a running item is expected to pass the same signal to its
+   * own I/O so the queue slot is released when that work settles.
+   */
+  signal?: AbortSignal;
   label?: string;
   logger?: {
     info(message: string, data?: Record<string, unknown>): void;
@@ -14,8 +20,8 @@ export interface ComfyUiQueueOptions {
 }
 
 interface QueueEntry {
-  run: () => void;
-  reject: (error: Error) => void;
+  start: () => void;
+  cancel: (error: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -28,8 +34,8 @@ interface QueueState {
 const queues = new Map<string, QueueState>();
 
 export class ComfyUiQueueError extends Error {
-  readonly code: 'queue_full' | 'queue_timeout';
-  constructor(message: string, code: 'queue_full' | 'queue_timeout') {
+  readonly code: 'queue_full' | 'queue_timeout' | 'cancelled';
+  constructor(message: string, code: 'queue_full' | 'queue_timeout' | 'cancelled') {
     super(message);
     this.name = 'ComfyUiQueueError';
     this.code = code;
@@ -52,7 +58,7 @@ function drain(key: string, state: QueueState): void {
     const entry = state.pending.shift();
     if (!entry) break;
     if (entry.timer) clearTimeout(entry.timer);
-    entry.run();
+    entry.start();
   }
   if (!state.running && !state.pending.length) queues.delete(key);
 }
@@ -69,10 +75,28 @@ function runTask<T>(key: string, state: QueueState, task: () => Promise<T>): Pro
   })();
 }
 
-export function runInComfyUiQueue<T>(key: string, options: ComfyUiQueueOptions, task: () => Promise<T>): Promise<T> {
+function cancellationError(signal?: AbortSignal): ComfyUiQueueError {
+  const reason = signal?.reason;
+  const message = reason instanceof Error && reason.message
+    ? reason.message
+    : typeof reason === 'string' && reason
+      ? reason
+      : 'ComfyUI 任务已取消。';
+  const error = new ComfyUiQueueError(message, 'cancelled');
+  error.name = 'AbortError';
+  return error;
+}
+
+export function runInComfyUiQueue<T>(
+  key: string,
+  options: ComfyUiQueueOptions,
+  task: () => Promise<T>,
+  signal: AbortSignal | undefined = options.signal,
+): Promise<T> {
   const limit = Math.max(1, Math.trunc(Number(options.maxConcurrent) || 1));
   const maxQueue = Math.max(0, Math.trunc(Number(options.maxQueue) || 0));
   const queueTimeoutMs = Math.max(0, Math.trunc(Number(options.queueTimeoutMs) || 0));
+  if (signal?.aborted) return Promise.reject(cancellationError(signal));
   const state = stateOf(key, limit);
   if (state.running < state.limit) return runTask(key, state, task);
 
@@ -89,17 +113,55 @@ export function runInComfyUiQueue<T>(key: string, options: ComfyUiQueueOptions, 
   });
 
   return new Promise<T>((resolve, reject) => {
-    const entry: QueueEntry = {
-      run: () => {
+    let settled = false;
+    let abortListener: (() => void) | undefined;
+    let entry!: QueueEntry;
+    const cleanup = (): void => {
+      if (entry.timer) clearTimeout(entry.timer);
+      if (signal && abortListener) signal.removeEventListener('abort', abortListener);
+      abortListener = undefined;
+    };
+    const removeFromPending = (): void => {
+      const index = state.pending.indexOf(entry);
+      if (index >= 0) state.pending.splice(index, 1);
+    };
+    const settleCancelled = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      removeFromPending();
+      reject(cancellationError(signal));
+      drain(key, state);
+    };
+    entry = {
+      start: () => {
+        if (settled) return;
+        if (signal?.aborted) {
+          settleCancelled();
+          return;
+        }
+        settled = true;
+        cleanup();
         resolve(runTask(key, state, task));
       },
-      reject,
+      cancel: (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        removeFromPending();
+        reject(error);
+        drain(key, state);
+      },
     };
+    abortListener = settleCancelled;
+    signal?.addEventListener('abort', abortListener, { once: true });
+    if (signal?.aborted) {
+      settleCancelled();
+      return;
+    }
     if (queueTimeoutMs > 0) {
       entry.timer = setTimeout(() => {
-        const index = state.pending.indexOf(entry);
-        if (index >= 0) state.pending.splice(index, 1);
-        reject(new ComfyUiQueueError('ComfyUI 排队超时，请稍后再试。', 'queue_timeout'));
+        entry.cancel(new ComfyUiQueueError('ComfyUI 排队超时，请稍后再试。', 'queue_timeout'));
         drain(key, state);
       }, queueTimeoutMs);
       entry.timer.unref?.();

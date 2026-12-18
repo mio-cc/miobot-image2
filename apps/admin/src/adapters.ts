@@ -18,14 +18,27 @@ type MappedModelNode = ModelNode & {
  * 于是「获取模型成功了，但发消息还是连不上」。
  */
 export function cleanBaseUrl(value: string): string {
-  return String(value || '').trim()
-    .replace(/[\s,，;；]+$/g, '')
-    .replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)\/?$/i, '')
-    .replace(/\/+$/, '');
+  const raw = String(value || '').trim().replace(/[\s,，;；]+$/g, '');
+  const suffixAt = raw.search(/[?#]/);
+  const path = suffixAt < 0 ? raw : raw.slice(0, suffixAt);
+  const suffix = suffixAt < 0 ? '' : raw.slice(suffixAt);
+  return path.replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)$/i, '') + suffix;
 }
 
-function joinUrl(base: string, path: string): string {
-  return `${cleanBaseUrl(base)}${path.startsWith('/') ? path : `/${path}`}`;
+function joinUrl(base: string, path: string, standard = false): string {
+  const url = new URL(cleanBaseUrl(base));
+  const basePath = url.pathname.replace(/\/+$/, '');
+  let suffix = path.startsWith('/') ? path : `/${path}`;
+  // Standard providers supply a default API version only when the base has none.
+  // Keep custom paths relative and literal, including intentionally repeated segments.
+  const apiVersion = /\/v\d+(?:(?:alpha|beta)\d*)?$/;
+  if (standard && apiVersion.test(basePath) && /^\/v\d+(?:(?:alpha|beta)\d*)?\/models$/.test(suffix)) {
+    suffix = '/models';
+  }
+  url.pathname = `${basePath}${suffix}`;
+  url.hash = '';
+  return url.toString();
 }
 
 /** 从 /models 响应里抽取模型 id(兼容 {data:[{id}]} / {models:[...]} / 字符串数组)。 */
@@ -50,10 +63,13 @@ export function extractModelItems(data: unknown): any[] {
   return unwrap(data);
 }
 
-export function extractModelIds(data: unknown): string[] {
+export function extractModelIds(data: unknown, dialect?: string): string[] {
   const ids = extractModelItems(data)
     .map((item) => typeof item === 'string' ? item : String(item?.id || item?.model || item?.name || ''))
     .map((s) => s.trim())
+    // Gemini returns canonical IDs as `models/gemini-...`; the inference URL
+    // builder adds the `models/` route segment itself.
+    .map((id) => String(dialect || '').toLowerCase() === 'gemini' ? id.replace(/^models\//i, '') : id)
     .filter(Boolean);
   return Array.from(new Set(ids)).sort();
 }
@@ -143,6 +159,47 @@ function toCapabilityOverrides(cfg: AppConfig): CapabilityOverride[] {
 /** 面板上的密钥是打码值（含 ••••）。收到打码值等于「用户没改过」，要用存量真值。 */
 const MASK_SENTINEL = '••••';
 function isMasked(value: string): boolean { return value.includes(MASK_SENTINEL); }
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+/** Accept only a relative request path; query strings, encoded separators and traversal are intentionally excluded. */
+function normalizeModelListPath(value: unknown): { valid: boolean; path?: string } {
+  const raw = String(value ?? '').trim();
+  if (!raw) return { valid: true };
+  if (raw.length > 512 || /[\\?#%\u0000-\u001F\u007F]/.test(raw)) return { valid: false };
+  if (!/^\/?[A-Za-z0-9._~!$&'()*+,;=:@/-]+$/.test(raw) || raw.startsWith('//') || raw.includes('//')) return { valid: false };
+  const path = raw.startsWith('/') ? raw : `/${raw}`;
+  if (path.split('/').some((segment) => segment === '.' || segment === '..')) return { valid: false };
+  return { valid: true, path };
+}
+
+function sameBaseUrl(left: string, right: string): boolean {
+  try {
+    const a = new URL(left);
+    const b = new URL(right);
+    const path = (value: string) => value.replace(/\/+$/, '') || '/';
+    return (a.protocol === 'https:' || a.protocol === 'http:')
+      && a.protocol === b.protocol && a.host.toLowerCase() === b.host.toLowerCase()
+      && path(a.pathname) === path(b.pathname) && a.search === b.search
+      && a.username === b.username && a.password === b.password;
+  } catch {
+    return false;
+  }
+}
+
+function isCustomDiscoveryNode(node: Record<string, unknown>): boolean {
+  const detected = detectDialect({
+    dialect: typeof node.dialect === 'string' ? node.dialect : undefined,
+    provider: typeof node.provider === 'string' ? node.provider : undefined,
+    url: typeof node.inferenceBaseUrl === 'string' ? node.inferenceBaseUrl : undefined,
+    baseUrl: typeof node.baseUrl === 'string' ? node.baseUrl : undefined,
+  });
+  // Match model-layer selection: custom field mappings take effect only when no stronger protocol signal exists.
+  return detected.dialect === 'custom' || (Boolean(node.custom) && (detected.source === 'default' || detected.source === 'model'));
+}
+
+function hasOwn(value: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
 
 /**
  * 上游失败时把响应正文里的原因带出来。
@@ -196,7 +253,8 @@ export function createAdminDeps(getConfig: () => AppConfig, saveConfig: SaveConf
    */
   function resolveNode(body: Record<string, any>, fallbackIndex?: number) {
     const nodes = getConfig().llm?.apiKeys || [];
-    const raw = Number(body.keyRef ?? body.nodeIndex ?? fallbackIndex);
+    const ref = body.keyRef ?? body.nodeIndex ?? fallbackIndex;
+    const raw = typeof ref === 'number' || (typeof ref === 'string' && ref.trim() !== '') ? Number(ref) : NaN;
     const index = Number.isInteger(raw) && raw >= 0 && raw < nodes.length ? raw : -1;
     return { nodes, index, node: index >= 0 ? nodes[index] : undefined };
   }
@@ -206,36 +264,115 @@ export function createAdminDeps(getConfig: () => AppConfig, saveConfig: SaveConf
     // 面板对已保存的节点发的是空 key（界面上只有打码值），指望后端凭 nodeIndex
     // 自己去取真值。之前这里只读 b.key，于是请求不带 Authorization 头就发出去了，
     // 上游一律 401——表现就是「已经配好的节点，一点获取模型就失败」。
-    const { node: stored } = resolveNode(b);
+    const { node: storedCandidate } = resolveNode(b);
+    const requestedBaseUrl = cleanBaseUrl(String(b.baseUrl ?? storedCandidate?.baseUrl ?? ''));
+    // A masked keyRef is only valid for the exact saved endpoint it belongs to.
+    // This prevents an unsaved/new node (or a stale index after node insertion)
+    // from causing a saved credential to be sent to a caller-supplied URL.
+    const stored = storedCandidate && sameBaseUrl(requestedBaseUrl, cleanBaseUrl(storedCandidate.baseUrl))
+      ? storedCandidate
+      : undefined;
+    const storedRaw = stored as unknown as Record<string, unknown> | undefined;
+    const storedCustom = storedRaw?.custom && typeof storedRaw.custom === 'object' && !Array.isArray(storedRaw.custom)
+      ? storedRaw.custom as Record<string, unknown>
+      : {};
+    const submittedCustom = b.custom && typeof b.custom === 'object' && !Array.isArray(b.custom)
+      ? b.custom as Record<string, unknown>
+      : {};
+    // When the panel includes `custom`, it is the current unsaved snapshot.
+    // Treat an empty object as an intentional clear so a node switched back to
+    // a standard dialect cannot inherit its old custom discovery route.
+    const hasSubmittedCustom = hasOwn(b, 'custom') && b.custom && typeof b.custom === 'object' && !Array.isArray(b.custom);
+    const effectiveCustom = hasSubmittedCustom ? submittedCustom : storedCustom;
+    const custom = Object.keys(effectiveCustom).length ? effectiveCustom : undefined;
 
     const submittedKey = String(b.key || '').trim();
     const key = (!submittedKey || isMasked(submittedKey)) ? String(stored?.key || '').trim() : submittedKey;
-    const baseUrl = cleanBaseUrl(String(b.baseUrl || stored?.baseUrl || ''));
+    const baseUrl = requestedBaseUrl;
+    const nodeForDetection: Record<string, unknown> = {
+      ...storedRaw,
+      ...(b.dialect !== undefined ? { dialect: b.dialect } : {}),
+      ...(b.provider !== undefined ? { provider: b.provider } : {}),
+      ...(b.inferenceBaseUrl !== undefined ? { inferenceBaseUrl: b.inferenceBaseUrl } : {}),
+      baseUrl,
+      custom,
+    };
+    const discoveryDialect = detectDialect({
+      dialect: typeof nodeForDetection.dialect === 'string' ? nodeForDetection.dialect : undefined,
+      provider: typeof nodeForDetection.provider === 'string' ? nodeForDetection.provider : undefined,
+      url: typeof nodeForDetection.inferenceBaseUrl === 'string' ? nodeForDetection.inferenceBaseUrl : undefined,
+      baseUrl,
+    }).dialect;
+    const customChannel = isCustomDiscoveryNode(nodeForDetection);
+    const requestedPath = hasSubmittedCustom
+      ? submittedCustom.modelListPath
+      : storedCustom.modelListPath;
+    const normalizedModelListPath = normalizeModelListPath(requestedPath);
+    if (customChannel && !normalizedModelListPath.valid) {
+      return fail(400, '自定义模型列表路径无效：仅支持安全的相对路径，例如 /v1/models');
+    }
+    const standardPath = discoveryDialect === 'anthropic' ? '/v1/models'
+      : discoveryDialect === 'gemini' ? '/v1beta/models'
+        : '/models';
+    const modelListPath = customChannel ? (normalizedModelListPath.path || '/models') : standardPath;
+    const configuredAuthHeader = hasSubmittedCustom ? submittedCustom.authHeader : storedCustom.authHeader;
+    const rawAuthHeader = String(configuredAuthHeader ?? '');
+    const authHeader = rawAuthHeader.trim() || 'Authorization';
+    const configuredAuthPrefix = hasSubmittedCustom ? submittedCustom.authPrefix : storedCustom.authPrefix;
+    const authPrefix = configuredAuthPrefix === undefined || configuredAuthPrefix === null ? 'Bearer ' : String(configuredAuthPrefix);
+    const customAuthConfigured = customChannel && (
+      Boolean(rawAuthHeader.trim())
+      || (configuredAuthPrefix !== undefined && configuredAuthPrefix !== null)
+    );
+    if (customChannel && (!HTTP_HEADER_NAME_RE.test(authHeader) || /[\r\n]/.test(rawAuthHeader) || /[\r\n]/.test(authPrefix))) {
+      return fail(400, '自定义鉴权 Header 或前缀无效');
+    }
 
     if (!baseUrl) return fail(400, '请填写 OpenAI 兼容 Base URL，例如 https://anyrouter.top/v1');
     try {
       const submittedHeaders = (b.headers && typeof b.headers === 'object' && !Array.isArray(b.headers)) ? b.headers as Record<string, string> : {};
-      const rawHeaders: Record<string, string> = { ...(stored?.headers || {}) };
-      for (const [name, value] of Object.entries(submittedHeaders)) {
-        rawHeaders[name] = (isMasked(String(value || '')) && stored?.headers?.[name]) ? stored.headers[name] : String(value || '');
-      }
-      const headers: Record<string, string> = {};
+      // An explicit header map is the current UI snapshot, so deleted headers
+      // must not be merged back in. Only restore masked values at their saved URL.
+      // New endpoints may still use explicitly supplied, unmasked headers alone.
+      const rawHeaders = hasOwn(b, 'headers') ? submittedHeaders : stored?.headers || {};
+      const savedHeaders = new Map(Object.entries(stored?.headers || {}).map(([name, value]) => [name.toLowerCase(), value]));
+      const submittedKeyIsNew = Boolean(submittedKey && !isMasked(submittedKey));
+      const headers = new Headers();
       for (const [name, value] of Object.entries(rawHeaders)) {
-        const expanded = String(value || '')
+        const submitted = String(value ?? '');
+        const lowerName = name.toLowerCase();
+        const isKeyHeader = lowerName === 'authorization' || lowerName === 'x-api-key' || lowerName === 'api-key'
+          || lowerName === 'x-goog-api-key' || lowerName === 'anthropic-api-key'
+          || lowerName === authHeader.toLowerCase();
+        const resolved = isMasked(submitted)
+          ? (submittedKeyIsNew && isKeyHeader ? '' : savedHeaders.get(lowerName) || '')
+          : submitted;
+        if (!resolved || isMasked(resolved)) continue;
+        const expanded = resolved
           .replace(/\{\{\s*apiKey\s*\}\}/gi, key)
           .replace(/\{\{\s*env:([A-Z0-9_]+)\s*\}\}/gi, (_, envName) => String(process.env[envName] || ''))
           .replace(/^\$ENV:([A-Z0-9_]+)$/i, (_, envName) => String(process.env[envName] || ''));
-        if (expanded) headers[name] = expanded;
+        if (expanded) headers.set(name, expanded);
       }
-      if (key && !Object.keys(headers).some((name) => ['authorization', 'x-api-key'].includes(name.toLowerCase()))) headers.Authorization = `Bearer ${key}`;
+      if (!customChannel && discoveryDialect === 'anthropic' && !headers.has('anthropic-version')) {
+        headers.set('anthropic-version', '2023-06-01');
+      }
+      if (key && customAuthConfigured) {
+        // `authPrefix: ''` is intentional for gateways that require the bare API key.
+        headers.set(authHeader, `${authPrefix}${key}`);
+      } else if (key && !['authorization', 'x-api-key', 'api-key', 'x-goog-api-key', 'anthropic-api-key'].some((name) => headers.has(name))) {
+        if (!customChannel && discoveryDialect === 'anthropic') headers.set('x-api-key', key);
+        else if (!customChannel && discoveryDialect === 'gemini') headers.set('x-goog-api-key', key);
+        else headers.set('Authorization', `${!customChannel && discoveryDialect === 'fal' ? 'Key' : 'Bearer'} ${key}`);
+      }
       // P0：上游无响应时 Node fetch 默认可挂到浏览器 axios 的 120s 超时——面板体验为"点了没动静"。
-      const res = await fetch(joinUrl(baseUrl, '/models'), { headers, signal: AbortSignal.timeout(15_000) });
+      const res = await fetch(joinUrl(baseUrl, modelListPath, !customChannel), { headers, signal: AbortSignal.timeout(15_000) });
       if (!res.ok) {
         const hint = !key && res.status === 401 ? '（该节点还没有密钥）' : '';
         return fail(502, `获取模型列表失败: HTTP ${res.status}${hint}${await upstreamDetail(res)}`);
       }
       const data = await res.json();
-      const models = extractModelIds(data);
+      const models = extractModelIds(data, discoveryDialect);
       // 上游 200 但一个都解析不出来，通常是响应形状不认识，而不是真没有模型。
       // 以前这里照样报成功，面板拿到空数组把已有列表清空了——用户会以为节点坏了。
       if (!models.length) {

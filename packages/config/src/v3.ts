@@ -145,6 +145,7 @@ export function defaultAgentConfigV3(): AgentConfigV3 {
     maxToolRounds: 16,
     maxParallelTools: 4,
     maxConcurrentTurns: 4,
+    turnQueueTimeoutMs: 0,
     maxTokens: 8192,
     temperature: 0.7,
     reasoningEffort: 'high',
@@ -173,6 +174,7 @@ export function defaultToolRegistryConfigV3(): ToolRegistryConfigV3 {
     defaultMaxRetries: 1,
     defaultMaxConcurrency: 2,
     exposure: {},
+    queueConcurrency: {},
   };
 }
 
@@ -253,6 +255,7 @@ export function normalizeAgentConfigV3(input: unknown): AgentConfigV3 {
     maxToolRounds: intIn(raw.maxToolRounds, d.maxToolRounds, 0, 200),
     maxParallelTools: intIn(raw.maxParallelTools, d.maxParallelTools, 1, 32),
     maxConcurrentTurns: intIn(raw.maxConcurrentTurns, d.maxConcurrentTurns, 0, 256),
+    turnQueueTimeoutMs: intIn(raw.turnQueueTimeoutMs, d.turnQueueTimeoutMs ?? 0, 0, 3_600_000),
     maxTokens: intIn(raw.maxTokens, d.maxTokens, 1, 200_000),
     temperature: numberIn(raw.temperature, d.temperature, 0, 2),
     reasoningEffort: pick(str(raw.reasoningEffort, d.reasoningEffort).trim().toLowerCase(), ['low', 'medium', 'high', 'xhigh'] as const, d.reasoningEffort),
@@ -280,6 +283,14 @@ export function normalizeToolRegistryConfigV3(input: unknown): ToolRegistryConfi
     if (!name) continue;
     if (value === 'core' || value === 'domain' || value === 'searchable' || value === 'hidden') exposure[name] = value;
   }
+  const queueConcurrency: Record<string, number> = {};
+  for (const [key, value] of Object.entries(record(raw.queueConcurrency)).slice(0, 500)) {
+    const name = key.trim().slice(0, 200);
+    if (typeof value !== 'number' && typeof value !== 'string') continue;
+    const limit = Number(value);
+    if (!name || (typeof value === 'string' && !value.trim()) || !Number.isFinite(limit)) continue;
+    queueConcurrency[name] = Math.min(256, Math.max(0, Math.trunc(limit)));
+  }
   return {
     enabled: bool(raw.enabled, d.enabled),
     maxToolsPerTurn: intIn(raw.maxToolsPerTurn, d.maxToolsPerTurn, 1, 128),
@@ -289,6 +300,7 @@ export function normalizeToolRegistryConfigV3(input: unknown): ToolRegistryConfi
     defaultMaxRetries: intIn(raw.defaultMaxRetries, d.defaultMaxRetries, 0, 20),
     defaultMaxConcurrency: intIn(raw.defaultMaxConcurrency, d.defaultMaxConcurrency, 1, 64),
     exposure,
+    queueConcurrency,
   };
 }
 
@@ -351,9 +363,10 @@ export const CONFIG_V3_FIELD_METADATA: readonly ConfigFieldMetadata[] = [
   field('agent.maxToolRounds', '最大工具轮次', 'number', 16, global, nextTurn, { min: 0, max: 200 }),
   field('agent.maxParallelTools', '最大并行工具数', 'number', 4, global, nextTurn, { min: 1, max: 32 }),
   field('agent.maxConcurrentTurns', '全局并发 Turn 上限', 'number', 4, global, nextTurn, { min: 0, max: 256, help: '跨群共享的同时执行的 Agent turn 上限，超出排队先来先得；0=不限制。1c2g 建议 4。' }),
+  field('agent.turnQueueTimeoutMs', '全局 Turn 队列超时', 'number', 0, global, nextTurn, { min: 0, max: 3_600_000, unit: 'ms', help: '等待全局并发名额的最长时间；0=无限等待。' }),
   field('agent.maxTokens', '单轮最大 Token', 'number', 8192, global, nextTurn, { min: 1, max: 200_000 }),
   field('agent.temperature', '温度', 'number', 0.7, global, nextTurn, { min: 0, max: 2 }),
-  field('agent.reasoningEffort', '推理强度', 'string', 'high', global, nextTurn),
+  field('agent.reasoningEffort', '推理强度', 'enum', 'high', global, nextTurn, { enumValues: ['low', 'medium', 'high', 'xhigh'], help: '按 API 协议映射到对应推理参数；未提供推理强度参数的模型接口会忽略此设置。' }),
   field('agent.timeoutMs', '模型请求超时', 'number', 120_000, global, nextTurn, { min: 1_000, max: 3_600_000, unit: 'ms' }),
   field('agent.turnTimeoutMs', '单轮总超时', 'number', 180_000, global, nextTurn, { min: 1_000, max: 3_600_000, unit: 'ms' }),
     field('agent.finalizeTimeoutMs', '超时后收口预算', 'number', 15_000, global, nextTurn, { min: 500, max: 120_000, unit: 'ms' }),
@@ -371,6 +384,7 @@ export const CONFIG_V3_FIELD_METADATA: readonly ConfigFieldMetadata[] = [
   field('toolRegistry.defaultMaxRetries', '工具默认重试', 'number', 1, global, newJob, { min: 0, max: 20 }),
   field('toolRegistry.defaultMaxConcurrency', '工具默认并发', 'number', 2, global, newJob, { min: 1, max: 64 }),
   field('toolRegistry.exposure', '工具暴露策略', 'json', {}, global, nextTurn),
+  field('toolRegistry.queueConcurrency', '工具队列分类并发', 'json', {}, global, nextTurn, { help: '按工具队列类别限制并发，例如 {"image":2,"video":1}；0=不限制。每类范围为 0–256。' }),
   field('replyPolicy.enabled', '启用 Reply Policy', 'boolean', true, global, nextTurn),
   field('replyPolicy.allowModelOverride', '允许模型请求表现', 'boolean', true, global, nextTurn),
   field('replyPolicy.allowSessionPreferences', '允许会话偏好', 'boolean', true, global, nextTurn),

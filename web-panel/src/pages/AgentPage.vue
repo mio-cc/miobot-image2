@@ -70,12 +70,6 @@ const approvalFallbackOptions = [
     { value: 'reject', label: '拒绝（安全）' },
     { value: 'allow', label: '放行' },
 ];
-const hfRequestModeOptions = [
-    { value: 'openai-chat', label: 'openai-chat' },
-    { value: 'router-chat', label: 'router-chat' },
-    { value: 'legacy-inference', label: 'legacy-inference' },
-];
-
 interface ReplyPreferenceRecord {
     scope: 'session' | 'user';
     key: string;
@@ -297,16 +291,17 @@ function removeExposure(id: string) {
       </div>
     </SectionCard>
 
-    <!-- ═══ R21: HuggingFace 模型接入（此前无页面）═══ -->
-    <SectionCard v-if="huggingFace" title="HuggingFace 接入" hint="huggingFace · 免费推理 API 接入" class="mb-4">
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <ToggleField v-model="huggingFace.enabled" label="启用 HuggingFace" />
-        <FormField label="Token"><input v-model="huggingFace.token" type="password" class="input-field font-mono" placeholder="hf_…" /></FormField>
-        <FormField label="Base URL"><input v-model="huggingFace.baseUrl" class="input-field font-mono" /></FormField>
-        <FormField label="请求模式">
-          <AppSelect v-model="huggingFace.requestMode" :options="hfRequestModeOptions" />
+    <SectionCard v-if="huggingFace" title="HuggingFace 模型目录" hint="全局设置用于 Hub 模型目录查询与发现" class="mb-4">
+      <p class="text-xs text-[color:var(--ink-3)] mb-3 leading-relaxed">
+        此处的 Token 和 Hub API URL 用于读取 Hugging Face 模型目录。Bot 的聊天、工具与推理请求从模型节点配置读取 Base URL、API Key、协议和请求模式；旧的全局推理 Base URL、模式与超时字段不会覆盖节点设置，也不会参与 Bot 推理。
+      </p>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <FormField label="Hub 模型目录 URL" hint="默认 https://huggingface.co/api/models">
+          <input v-model="huggingFace.hubApiUrl" class="input-field font-mono" placeholder="https://huggingface.co/api/models" />
         </FormField>
-        <FormField label="超时 (ms)"><UiNumberField v-model="huggingFace.timeoutMs" :min="5000" /></FormField>
+        <FormField label="Hub Access Token" hint="用于读取需要登录权限的模型目录">
+          <input v-model="huggingFace.token" type="password" class="input-field font-mono" placeholder="hf_…" />
+        </FormField>
       </div>
     </SectionCard>
 

@@ -71,6 +71,8 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
         const result = await this.options.deps.generateImages({
           model: cfg.llm.imageModel,
           prompt,
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
           size: params.size,
           width: params.width,
           height: params.height,
@@ -78,7 +80,7 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
           quality: params.quality,
           templateId: params.templateId,
         });
-        return { kind: 'image.generate', decision, images: result.images, handled: true };
+        return { kind: 'image.generate', decision, images: result.images, partial: result.partial, handled: true };
       }
 
       if (kind === 'image.edit') {
@@ -144,5 +146,9 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
     } finally {
       before?.();
     }
+  }
+
+  clearSession(sessionId: string): void {
+    this.options.deps.clearSession?.(sessionId);
   }
 }

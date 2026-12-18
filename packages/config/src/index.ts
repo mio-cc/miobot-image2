@@ -88,7 +88,7 @@ export interface ComfyUiProfile {
 export interface ComfyUiNodeConfig { profiles: ComfyUiProfile[]; pollTimeoutMs: number; pollIntervalMs: number; maxBatchSize: number; maxConcurrent: number; maxQueue: number; queueTimeoutMs: number }
 export interface ComfyUiTransformConfig { enabled: boolean; nodeIndex: number; model: string; timeoutMs: number; maxTokens: number; promptTemplate: string; /** 用途级备用绑定（方案 6-P2）：model 空串/缺键 = 无备用。 */ fallbackNodeIndex?: number; fallbackModel?: string }
 
-export interface ApiNodeCustomConfig { chatPath?: string; imagePath?: string; editPath?: string; authHeader?: string; authPrefix?: string; textPath?: string; imagesPath?: string; imageResponseFormat?: string; reasoningEffortField?: string }
+export interface ApiNodeCustomConfig { chatPath?: string; imagePath?: string; editPath?: string; modelListPath?: string; authHeader?: string; authPrefix?: string; textPath?: string; imagesPath?: string; imageResponseFormat?: string; reasoningEffortField?: string }
 export interface ApiNode { name: string; baseUrl: string; /** 手动指定协议；空值时由 provider、endpoint 和模型名推断。 */ dialect?: string; /** Hugging Face legacy/provider-task 等请求模式。 */ requestMode?: HuggingFaceRequestMode; /** 自定义方言 endpoint/鉴权/字段映射。 */ custom?: ApiNodeCustomConfig; /** 推理基址（可选）：目录与推理分离的网关用，例如 fal 目录 https://fal.ai/api、推理 https://fal.run。空 = 与 baseUrl 相同。 */ inferenceBaseUrl?: string; key: string; enabled: boolean; models: string[]; /** 拉取模型列表时由目录返回的「每个模型的推理 URL」（如 fal 的 modelUrl）；推理时优先于 baseUrl 拼接。 */ modelsInvocationUrls?: Record<string, string>; modelsFetchedAt: string; provider?: string; kind?: 'llm' | 'comfyui'; comfyui?: ComfyUiNodeConfig; headers?: Record<string, string>; concurrency: number }
 /** 用户覆盖模型能力(配置层):把模型名/正则映射到自定义 operations,用于补 vision 等能力。 */
 export interface ConfigCapabilityOverride { model: string; operations?: string[] }
@@ -1160,10 +1160,22 @@ function normNodes(v: unknown, warnings: string[]): ApiNode[] {
 
 function normApiNodeCustom(value: unknown): ApiNodeCustomConfig | undefined {
   if (!isObj(value)) return undefined;
-  const fields = ['chatPath', 'imagePath', 'editPath', 'authHeader', 'authPrefix', 'textPath', 'imagesPath', 'imageResponseFormat', 'reasoningEffortField'] as const;
+  const fields = ['chatPath', 'imagePath', 'editPath', 'modelListPath', 'authHeader', 'authPrefix', 'textPath', 'imagesPath', 'imageResponseFormat', 'reasoningEffortField'] as const;
   const out: ApiNodeCustomConfig = {};
   for (const field of fields) {
     const raw = str(value[field], '', false);
+    if (field === 'modelListPath') {
+      const normalized = normalizeApiNodeModelListPath(raw);
+      if (normalized) out.modelListPath = normalized;
+      continue;
+    }
+    if (field === 'authHeader') {
+      const normalized = raw.trim();
+      // HTTP field names are RFC 9110 tokens. Invalid values are discarded so
+      // they cannot reach Headers/fetch later through the model runtime.
+      if (/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(normalized)) out.authHeader = normalized;
+      continue;
+    }
     // Auth prefixes often intentionally end with a space (for example `Key `)
     // and an empty prefix is valid for gateways that expect a bare key. Preserve
     // both exactly, while refusing line breaks that cannot appear in headers.
@@ -1175,6 +1187,17 @@ function normApiNodeCustom(value: unknown): ApiNodeCustomConfig | undefined {
     if (normalized) out[field] = normalized;
   }
   return Object.keys(out).length ? out : undefined;
+}
+
+/** Model discovery accepts only a relative, query-free URL path to prevent host/path injection. */
+function normalizeApiNodeModelListPath(value: unknown): string | undefined {
+  const raw = String(value ?? '').trim();
+  if (!raw) return undefined;
+  if (raw.length > 512 || /[\\?#%\u0000-\u001F\u007F]/.test(raw)) return undefined;
+  if (!/^\/?[A-Za-z0-9._~!$&'()*+,;=:@/-]+$/.test(raw) || raw.startsWith('//') || raw.includes('//')) return undefined;
+  const path = raw.startsWith('/') ? raw : `/${raw}`;
+  if (path.split('/').some((segment) => segment === '.' || segment === '..')) return undefined;
+  return path;
 }
 /**
  * 旧配置把并发限制按「节点 + 模型」逐条存。实际运维里没人真按模型限流——

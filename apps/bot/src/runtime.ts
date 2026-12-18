@@ -1184,6 +1184,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
       await options.waitAgentSession?.(sessionId);
       await consolidateSessionTail();
       options.app.sessions.clear(sessionId);
+      options.app.engine.clearSession?.(sessionId);
       await options.clearAgentSession?.(sessionId);
     });
 

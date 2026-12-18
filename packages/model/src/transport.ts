@@ -18,6 +18,7 @@ export const defaultFetchTransport: Transport = async (request: HttpRequest): Pr
     const data = contentType.includes('application/json') ? await response.json() : await response.text();
     return { status: response.status, data, headers: Object.fromEntries(response.headers.entries()) };
   } catch (error) {
+    if (request.signal?.aborted) throw new ModelError('Model request was cancelled', { category: 'cancelled', retryable: false, code: 'request_aborted' });
     if ((error as Error)?.name === 'AbortError') throw new ModelError(`request timed out after ${request.timeoutMs}ms`, { category: 'timeout', retryable: true });
     throw new ModelError(`fetch failed: ${(error as Error)?.message || error}`, { category: 'network', retryable: true });
   } finally {

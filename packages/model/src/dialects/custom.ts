@@ -2,8 +2,8 @@ import { ModelError, type ChatParseContext, type ChatRequest, type Dialect, type
 import { asRecord, flattenTextContent, getByPath, joinUrl, parseOpenAiImages } from './shared.js';
 import { hasToolMessages, openAiToolAdapter, toOpenAiMessages, type ProviderToolMessage } from '../../../provider-tools/src/index.js';
 import { applyJsonFallbackParse, jsonFallbackRequestMessages, nativeResult, normalizeToolChoice, requestToolNames, resolveToolProtocol } from './tool-support.js';
-import { normalizeReasoningEffort } from './reasoning.js';
-import { supportsReasoningEffort, supportsTemperature } from '../capability/params.js';
+import { openAiReasoningEffort } from './reasoning.js';
+import { supportsReasoningEffort, supportsTemperature, tokenParamFor } from '../capability/params.js';
 
 const OPS: ModelOperation[] = ['chat', 'vision', 'image.generate', 'image.edit', 'interrogate'];
 
@@ -22,9 +22,9 @@ export const customDialect: Dialect = {
         ? toOpenAiMessages(req.messages as ProviderToolMessage[], { toolNames })
         : req.messages;
     const body: Record<string, unknown> = { model: req.model, messages };
-    if (req.maxTokens !== undefined) body.max_tokens = req.maxTokens;
+    if (req.maxTokens !== undefined) body[tokenParamFor(req.model)] = req.maxTokens;
     if (req.temperature !== undefined && supportsTemperature(req.model)) body.temperature = req.temperature;
-    const reasoningEffort = normalizeReasoningEffort(req.reasoningEffort);
+    const reasoningEffort = openAiReasoningEffort(req.model, req.reasoningEffort);
     const reasoningEffortField = spec.reasoningEffortField || 'reasoning_effort';
     if (reasoningEffort && (spec.reasoningEffortField || supportsReasoningEffort(req.model))) {
       body[reasoningEffortField] = reasoningEffort;
@@ -107,8 +107,20 @@ function customHeaders(node: ModelNode): Record<string, string> {
   const spec = node.custom || {};
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(node.headers || {}) };
   if (node.apiKey) {
-    // Keep intentional empty prefixes and trailing whitespace (for example, Key plus a space).
-    headers[spec.authHeader || 'Authorization'] = String(spec.authPrefix ?? 'Bearer ') + node.apiKey;
+    // Header names are case-insensitive. Preserve any caller-supplied auth
+    // header instead of adding a second differently-cased value.
+    const authHeader = String(spec.authHeader || 'Authorization').trim() || 'Authorization';
+    const hasAuth = Object.keys(headers).some((key) => {
+      const normalized = key.toLowerCase();
+      return normalized === authHeader.toLowerCase()
+        || normalized === 'authorization'
+        || normalized === 'x-api-key'
+        || normalized === 'api-key';
+    });
+    if (!hasAuth) {
+      // Keep intentional empty prefixes and trailing whitespace (for example, Key plus a space).
+      headers[authHeader] = String(spec.authPrefix ?? 'Bearer ') + node.apiKey;
+    }
   }
   return headers;
 }

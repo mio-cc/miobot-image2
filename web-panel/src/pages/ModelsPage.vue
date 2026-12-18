@@ -9,6 +9,7 @@ import AppSelect, { type AppSelectOption } from '../components/AppSelect.vue';
 import NodeCard from '../components/NodeCard.vue';
 import NodeEditDrawer from '../components/NodeEditDrawer.vue';
 import UiCheckbox from '../components/ui/UiCheckbox.vue';
+import { detectDialect } from '../../../packages/model/src/dialect-detection.js';
 import { ROLES, isRoleInherit, getRoleNode as getRoleNodeOf, getRoleModel as getRoleModelOf, setRoleValue as setRoleValueOf, getRoleFallback as getRoleFallbackOf, setRoleFallbackValue as setRoleFallbackValueOf, clearRoleFallbackValue as clearRoleFallbackValueOf, setMainBinding, roleUsageHint, type RoleDef } from '../shared/roles';
 
 /**
@@ -39,6 +40,27 @@ const search = ref('');
 const editingNode = ref<number | null>(null);
 
 const nodes = computed(() => config.value?.llm?.apiKeys || []);
+function isCustomDiscoveryNode(node: any): boolean {
+    const detected = detectDialect({
+        dialect: typeof node?.dialect === 'string' ? node.dialect : undefined,
+        provider: typeof node?.provider === 'string' ? node.provider : undefined,
+        url: typeof node?.inferenceBaseUrl === 'string' ? node.inferenceBaseUrl : undefined,
+        baseUrl: typeof node?.baseUrl === 'string' ? node.baseUrl : undefined,
+    });
+    return detected.dialect === 'custom'
+        || (Boolean(node?.custom) && (detected.source === 'default' || detected.source === 'model'));
+}
+
+function updateModelListPath(node: any, event: Event) {
+    if (!node) return;
+    const custom = node.custom && typeof node.custom === 'object' && !Array.isArray(node.custom)
+        ? node.custom
+        : (node.custom = {});
+    const path = (event.target as HTMLInputElement).value;
+    if (path.trim()) custom.modelListPath = path;
+    else delete custom.modelListPath;
+}
+
 const rows = computed(() => {
     const kw = search.value.trim().toLowerCase();
     const all = nodes.value.map((node: any, idx: number) => ({ node, idx }));
@@ -238,10 +260,33 @@ async function fetchModels(idx: number) {
     fetchingNode.value = idx;
     const startedAt = Date.now();
     // 后端要明文 key；面板上是打码值，仅在用户刚改过（不含圆点）时才带上。
-    const key = String(node.key || '').includes('••••') ? '' : node.key;
-    const keyRef = Number.isInteger((node as any).keyRef) ? (node as any).keyRef : idx;
+    const rawKey = String(node.key || '');
+    const key = rawKey.includes('••••') ? '' : rawKey;
+    // A newly created node has no server-side credential reference. Never fall
+    // back to its live array index: that could select another node's secret.
+    const keyRef = Number.isInteger((node as any).keyRef) ? (node as any).keyRef : -1;
     try {
-        const res = await client.post('/fetch-models', { baseUrl: node.baseUrl, key, keyRef, nodeIndex: keyRef, headers: node.headers || {} });
+        const customDiscovery = isCustomDiscoveryNode(node);
+        const payload: Record<string, unknown> = {
+            baseUrl: node.baseUrl,
+            keyRef,
+            nodeIndex: keyRef,
+            headers: node.headers || {},
+            // Always send the current selection. Empty values intentionally
+            // clear stale server-side dialect/provider inference for this call.
+            dialect: String(node.dialect || ''),
+            provider: String(node.provider || ''),
+            inferenceBaseUrl: String(node.inferenceBaseUrl || ''),
+            // An empty custom object is an intentional clear when the node is
+            // currently using a standard dialect.
+            custom: customDiscovery ? {
+                modelListPath: String(node.custom?.modelListPath ?? ''),
+                authHeader: node.custom?.authHeader,
+                authPrefix: node.custom?.authPrefix,
+            } : {},
+        };
+        if (key) payload.key = key; // Saved credentials stay server-side unless the user entered a replacement.
+        const res = await client.post('/fetch-models', payload);
         const fetched: string[] = res.data?.models || [];
         if (!fetched.length && res.data?.warning) {
             // 上游 200 但解析不出：保留原列表，提示 warning，不当成功。
@@ -609,15 +654,23 @@ onMounted(() => { void capabilityStore.refresh(); });
       </div>
 
       <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-        <NodeCard v-for="{ node, idx } in rows" :key="idx"
-          :node="node" :idx="idx"
-          :fetching="fetchingNode === idx"
-          :summary="fetchSummaries[idx] || ''"
-          :error="fetchErrors[idx] || ''"
-          :model-options="nodeModelOptions(node)"
-          @open="editingNode = idx"
-          @fetch="fetchModels(idx)"
-          @remove="removeNode(idx)" />
+        <div v-for="{ node, idx } in rows" :key="idx" class="space-y-2">
+          <NodeCard
+            :node="node" :idx="idx"
+            :fetching="fetchingNode === idx"
+            :summary="fetchSummaries[idx] || ''"
+            :error="fetchErrors[idx] || ''"
+            :model-options="nodeModelOptions(node)"
+            @open="editingNode = idx"
+            @fetch="fetchModels(idx)"
+            @remove="removeNode(idx)" />
+          <div v-if="isCustomDiscoveryNode(node)" class="rounded-xl border border-[color:var(--hairline-2)] bg-[color:var(--surface)] px-3 py-2.5" @click.stop>
+            <FormField label="自定义模型列表路径" hint="仅自定义渠道使用；仅支持相对路径，留空默认 /models。修改后点「保存并热重载」保存。">
+              <input :value="node.custom?.modelListPath || ''" class="input-field font-mono text-xs" placeholder="/v1/models"
+                @input="updateModelListPath(node, $event)" @keydown.stop />
+            </FormField>
+          </div>
+        </div>
       </div>
 
       <!-- 节点编辑抽屉：点卡片主体打开；字段直写节点对象，关闭不丢改动，顶栏「保存并热重载」生效 -->

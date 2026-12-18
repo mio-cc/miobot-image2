@@ -108,6 +108,7 @@ export interface VisionRequest {
   timeoutMs?: number;
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
+  signal?: AbortSignal;
 }
 
 /** CloudBase Hy-Image 请求支持的可选字段（统一请求使用 camelCase，方言负责映射为 snake_case）。 */
@@ -142,6 +143,7 @@ export interface ImageGenerationRequest extends CloudBaseImageOptions {
   moderation?: string;
   reasoningEffort?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface ImageEditRequest extends CloudBaseImageOptions {
@@ -160,6 +162,7 @@ export interface ImageEditRequest extends CloudBaseImageOptions {
   moderation?: string;
   reasoningEffort?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
   /**
    * 用户在后台强制指定的请求形态。auto = 按模型自动排序（默认）。
    * 中转的兼容性千奇百怪，自动判断必然有猜错的时候，得给用户一个手动挡。
@@ -244,7 +247,7 @@ export interface TextResult {
 
 export type ImageArtifactKind = 'base64' | 'url';
 export interface ImageArtifact { kind: ImageArtifactKind; data: string; mimeType?: string; revisedPrompt?: string; index: number }
-export interface ImageResult { images: ImageArtifact[]; raw: unknown; status?: number; assembledHistory?: unknown[]; session?: string }
+export interface ImageResult { images: ImageArtifact[]; raw: unknown; status?: number; assembledHistory?: unknown[]; session?: string; partial?: boolean }
 
 export type VideoArtifactKind = 'url' | 'base64';
 export interface VideoArtifact {

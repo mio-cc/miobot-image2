@@ -1,6 +1,7 @@
 import type { ReasoningEffort } from '../ports.js';
 
 const MIN_ANTHROPIC_BUDGET = 1_024;
+const MIN_ANTHROPIC_VISIBLE_OUTPUT = 1_024;
 const ANTHROPIC_BUDGETS: Record<ReasoningEffort, number> = {
   low: 1_024,
   medium: 4_096,
@@ -122,7 +123,7 @@ export function buildAnthropicReasoning(
   const limit = Number.isFinite(maxTokens) ? Math.trunc(maxTokens) : 0;
   // Thinking shares max_tokens with the visible answer. Keep at least 1,024
   // tokens available for the answer instead of letting high consume the limit.
-  const budget = Math.min(ANTHROPIC_BUDGETS[normalizedEffort], limit - MIN_ANTHROPIC_BUDGET);
+  const budget = Math.min(ANTHROPIC_BUDGETS[normalizedEffort], limit - MIN_ANTHROPIC_VISIBLE_OUTPUT);
   if (budget < MIN_ANTHROPIC_BUDGET) return undefined;
 
   const result: AnthropicReasoning = {
@@ -133,6 +134,19 @@ export function buildAnthropicReasoning(
     result.output_config = { effort: anthropicEffort(model, normalizedEffort) };
   }
   return result;
+}
+
+/**
+ * Default Anthropic output budget when the caller selected reasoning but did
+ * not provide maxTokens. Thinking and the visible answer share max_tokens,
+ * so the default must include both the requested thinking budget and a
+ * visible-answer reserve. Explicitly supplied small budgets remain caller
+ * controlled and are handled by buildAnthropicReasoning above.
+ */
+export function defaultAnthropicMaxTokens(model: string, effort: ReasoningEffort | undefined): number {
+  const normalizedEffort = normalizeReasoningEffort(effort);
+  if (!normalizedEffort) return MIN_ANTHROPIC_VISIBLE_OUTPUT;
+  return ANTHROPIC_BUDGETS[normalizedEffort] + MIN_ANTHROPIC_VISIBLE_OUTPUT;
 }
 
 function isGemini25Model(model: string): boolean {

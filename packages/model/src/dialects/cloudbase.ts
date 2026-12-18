@@ -60,7 +60,8 @@ function applyImageOptions(
 ): void {
   const size = String(options.size ?? '').trim();
   if (size && size.toLowerCase() !== 'auto') body.size = size;
-  if (options.session !== undefined) body.session = options.session;
+  const session = typeof options.session === 'string' ? options.session.trim() : '';
+  if (session) body.session = session;
   if (options.seed !== undefined) {
     if (!Number.isSafeInteger(options.seed) || options.seed < 0) {
       throw new ModelError('CloudBase seed must be a non-negative safe integer', { category: 'validation', retryable: false, code: 'invalid_seed' });
@@ -105,16 +106,9 @@ function buildBody(
     const url = String(image || '').trim();
     if (url) content.push({ type: 'image_url', image_url: { url } });
   }
-  const unsupported: string[] = [];
-  const quality = String(req.quality ?? '').trim().toLowerCase();
-  if (quality && quality !== 'auto') unsupported.push('quality');
-  if (req.aspectRatio) unsupported.push('aspectRatio');
-  if (req.resolution) unsupported.push('resolution');
-  if (unsupported.length) {
-    throw new ModelError(`CloudBase does not support ${unsupported.join(', ')}; use size or generateMaxPixels for output dimensions`, {
-      category: 'validation', retryable: false, code: 'unsupported_image_parameter',
-    });
-  }
+  // Shared canvas requests can include quality/aspectRatio/resolution for
+  // other providers. CloudBase exposes size/generate_max_pixels instead, so
+  // only its supported options are sent by applyImageOptions below.
   const conversationHistory = req.conversationHistory ?? [];
   const assembledHistory = req.assembledHistory ?? [];
   if (!Array.isArray(conversationHistory) || !Array.isArray(assembledHistory)) {
@@ -162,50 +156,106 @@ function stringOrUndefined(value: unknown): string | undefined {
   return text || undefined;
 }
 
-function artifactFromValue(value: string, index: number, mimeType?: string): ImageArtifact | undefined {
+function artifactFromValue(value: string, index: number, mimeType?: string, revisedPrompt?: string): ImageArtifact | undefined {
   const text = value.trim();
   if (!text) return undefined;
+  const metadata = revisedPrompt ? { revisedPrompt } : {};
 
-  const dataUrl = text.match(/^data:([^;,]+);base64,(.*)$/is);
+  const dataUrl = text.match(/^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/is);
   if (dataUrl) {
-    return { kind: 'base64', data: dataUrl[2], mimeType: mimeType || dataUrl[1], index };
+    return { kind: 'base64', data: dataUrl[2], mimeType: mimeType || dataUrl[1], index, ...metadata };
   }
-  if (text.startsWith('base64://')) {
-    return { kind: 'base64', data: text.slice('base64://'.length), mimeType, index };
+  if (/^base64:\/\//i.test(text)) {
+    return { kind: 'base64', data: text.slice('base64://'.length), mimeType, index, ...metadata };
   }
-  if (/^(?:https?|blob):\/\//i.test(text)) return { kind: 'url', data: text, mimeType, index };
-  return { kind: 'base64', data: text, mimeType, index };
+  if (/^(?:https?|blob):\/\//i.test(text)) return { kind: 'url', data: text, mimeType, index, ...metadata };
+  return { kind: 'base64', data: text, mimeType, index, ...metadata };
 }
 
 function parseImageValue(value: unknown, index: number): ImageArtifact | undefined {
   if (typeof value === 'string') return artifactFromValue(value, index);
   const image = asRecord(value);
   const nestedUrl = asRecord(image.image_url);
+  const nestedData = asRecord(image.data);
+  const nestedImage = asRecord(image.image);
   const mimeType = stringOrUndefined(image.mime_type ?? image.mimeType)
-    || stringOrUndefined(nestedUrl.mime_type ?? nestedUrl.mimeType);
-  const url = stringOrUndefined(image.url) || stringOrUndefined(nestedUrl.url);
-  if (url) return artifactFromValue(url, index, mimeType);
-  const base64 = stringOrUndefined(image.base64);
-  if (base64) return artifactFromValue(base64, index, mimeType);
-  const data = stringOrUndefined(image.data);
-  return data ? artifactFromValue(data, index, mimeType) : undefined;
+    || stringOrUndefined(nestedUrl.mime_type ?? nestedUrl.mimeType)
+    || stringOrUndefined(nestedData.mime_type ?? nestedData.mimeType)
+    || stringOrUndefined(nestedImage.mime_type ?? nestedImage.mimeType);
+  const revisedPrompt = stringOrUndefined(image.revised_prompt ?? image.revisedPrompt)
+    || stringOrUndefined(nestedImage.revised_prompt ?? nestedImage.revisedPrompt);
+  const url = stringOrUndefined(image.url)
+    || stringOrUndefined(image.image_url)
+    || stringOrUndefined(nestedUrl.url)
+    || stringOrUndefined(nestedData.url)
+    || stringOrUndefined(nestedImage.url);
+  if (url) return artifactFromValue(url, index, mimeType, revisedPrompt);
+  const directImage = stringOrUndefined(image.image);
+  if (directImage) return artifactFromValue(directImage, index, mimeType, revisedPrompt);
+  const base64 = stringOrUndefined(image.b64_json)
+    || stringOrUndefined(image.base64)
+    || stringOrUndefined(image.image_base64)
+    || stringOrUndefined(nestedData.b64_json ?? nestedData.base64)
+    || stringOrUndefined(nestedImage.b64_json ?? nestedImage.base64);
+  if (base64) return artifactFromValue(base64, index, mimeType, revisedPrompt);
+  const data = stringOrUndefined(image.data)
+    || stringOrUndefined(image.image_data)
+    || stringOrUndefined(nestedData.data)
+    || stringOrUndefined(nestedImage.data);
+  return data ? artifactFromValue(data, index, mimeType, revisedPrompt) : undefined;
 }
 
-/** Parse CloudBase choices[0].delta.image.{url,base64,data}. */
+function imageValuesFromChoice(value: unknown): unknown[] {
+  const choice = asRecord(value);
+  const delta = asRecord(choice.delta);
+  const message = asRecord(choice.message);
+  const rawImage = delta.image ?? message.image ?? choice.image;
+  if (rawImage !== undefined && rawImage !== null) return Array.isArray(rawImage) ? rawImage : [rawImage];
+
+  // Some compatible gateways put OpenAI-style image content parts under
+  // choices[].message.content instead of CloudBase's delta.image field.
+  return Array.isArray(message.content) ? message.content.filter((part) => {
+    const item = asRecord(part);
+    return /image/i.test(String(item.type || ''))
+      || item.image_url !== undefined || item.url !== undefined
+      || item.b64_json !== undefined || item.base64 !== undefined
+      || item.image_base64 !== undefined || item.image_data !== undefined;
+  }) : [];
+}
+
+/** Parse CloudBase choices[].delta.image and compatible image response envelopes. */
 export function parseCloudBaseImages(data: unknown): ImageResult {
   assertNoTopLevelError(data);
   const root = asRecord(data);
-  const choices = Array.isArray(root.choices) ? root.choices : [];
+  const dataEnvelope = asRecord(root.data);
+  const resultEnvelope = asRecord(root.result);
+  const envelopes = [root, dataEnvelope, resultEnvelope, asRecord(dataEnvelope.result)];
+  for (const envelope of envelopes) {
+    if (envelope !== root) assertNoTopLevelError(envelope);
+  }
+  const choices = envelopes.flatMap((envelope) => Array.isArray(envelope.choices) ? envelope.choices : []);
   const images: ImageArtifact[] = [];
 
   for (const choice of choices) {
-    const record = asRecord(choice);
-    const delta = asRecord(record.delta);
-    const rawImage = delta.image ?? record.image;
-    const values = Array.isArray(rawImage) ? rawImage : [rawImage];
-    for (const value of values) {
+    for (const value of imageValuesFromChoice(choice)) {
       const artifact = parseImageValue(value, images.length);
       if (artifact) images.push(artifact);
+    }
+  }
+
+  // Accept common non-choices wrappers (OpenAI `data[]`, `images[]`, or a
+  // single root image) as a fallback, without duplicating choice results.
+  if (!images.length) {
+    for (const envelope of envelopes) {
+      const rawImages = Array.isArray(envelope.images) ? envelope.images
+        : Array.isArray(envelope.data) ? envelope.data
+          : envelope.image !== undefined ? [envelope.image]
+            : [];
+      for (const value of rawImages) {
+        const artifact = parseImageValue(value, images.length);
+        if (artifact) images.push(artifact);
+      }
+      if (images.length) break;
     }
   }
 
@@ -216,9 +266,25 @@ export function parseCloudBaseImages(data: unknown): ImageResult {
       code: 'empty_image_response',
     });
   }
-  const assembledHistory = Array.isArray(root.assembled_history) ? root.assembled_history : undefined;
-  const session = stringOrUndefined(root.session);
-  return { images, raw: data, ...(assembledHistory ? { assembledHistory } : {}), ...(session ? { session } : {}) };
+  const choiceMetadata = choices.flatMap((value) => {
+    const choice = asRecord(value);
+    return [choice, asRecord(choice.delta), asRecord(choice.message)];
+  });
+  const metadataSources = [...envelopes, ...choiceMetadata];
+  const assembledHistory = metadataSources
+    .map((envelope) => envelope.assembled_history ?? envelope.assembledHistory)
+    .find((value): value is unknown[] => Array.isArray(value));
+  const session = metadataSources
+    .map((envelope) => stringOrUndefined(envelope.session ?? envelope.session_id))
+    .find((value): value is string => Boolean(value));
+  const partial = metadataSources.some((envelope) => envelope.partial === true || envelope.is_partial === true
+    || ['partial', 'incomplete'].includes(String(envelope.status || '').toLowerCase()));
+  return {
+    images, raw: data,
+    ...(assembledHistory ? { assembledHistory } : {}),
+    ...(session ? { session } : {}),
+    ...(partial ? { partial: true } : {}),
+  };
 }
 
 export const cloudbaseDialect: Dialect = {

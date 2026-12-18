@@ -3,9 +3,10 @@ import type { ImageArtifact, ImageResult, ModelClient } from '../../../packages/
 import { ComfyUiError, runComfyUiWorkflow, validateComfyUiProfile } from '../../../packages/comfyui/src/index.js';
 import { stitchImages } from '../../../packages/image-compose/src/index.js';
 import { runInComfyUiQueue } from './comfyui-queue.js';
-import { withPurposeFallback, type ModelFallbackController } from './model-fallback.js';
+import { isContentRejectionError, withPurposeFallback, type ModelFallbackController } from './model-fallback.js';
 import { toMainModelSelection } from './config-bridge.js';
 import { reportExternalTaskFromHandler } from '../../../packages/orchestration/src/external-task-context.js';
+import { runWithAbort, throwIfAborted } from './image-abort.js';
 
 export interface ComfyUiGenerateOptions {
   getConfig: () => AppConfig;
@@ -24,6 +25,7 @@ export interface ComfyUiGenerateRequest {
   width?: number;
   height?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 interface TransformResult {
@@ -286,7 +288,8 @@ function mergeTransformConfig(global: ComfyUiTransformConfig, profile: ComfyUiPr
   };
 }
 
-async function enhancePrompt(options: ComfyUiGenerateOptions, profile: ComfyUiProfile, prompt: string): Promise<PromptEnhancementResult> {
+async function enhancePrompt(options: ComfyUiGenerateOptions, profile: ComfyUiProfile, prompt: string, signal?: AbortSignal): Promise<PromptEnhancementResult> {
+  throwIfAborted(signal);
   const cfg = options.getConfig();
   const transform = mergeTransformConfig(cfg.comfyuiTransform, profile);
   const raw = sanitizePromptText(prompt, promptPolicyFor(profile));
@@ -305,17 +308,21 @@ async function enhancePrompt(options: ComfyUiGenerateOptions, profile: ComfyUiPr
   const attemptLoop = async (target: { nodeIndex: number; model: string }): Promise<PromptEnhancementResult> => {
     let lastError = '';
     for (let attempt = 1; attempt <= 2; attempt += 1) {
+      throwIfAborted(signal);
       try {
-        const result = await options.client.chat(target.nodeIndex, {
+        const result = await runWithAbort(() => options.client.chat(target.nodeIndex, {
           model: target.model,
           messages: [{ role: 'user', content: renderedPrompt }],
           timeoutMs: transform.timeoutMs,
           maxTokens: transform.maxTokens,
-        });
+          ...(signal ? { signal } : {}),
+        }), signal);
+        throwIfAborted(signal);
         const enhanced = sanitizePromptText(normalizePromptOutput(result.text), promptPolicyFor(profile));
         if (!enhanced) throw new Error('ComfyUI prompt enhancement returned empty text');
         return { prompt: enhanced, source: 'model' };
       } catch (error) {
+        if (signal?.aborted) throw error;
         lastError = String((error as Error)?.message || error);
         options.logger?.warn('ComfyUI prompt enhancement attempt failed', {
           attempt,
@@ -331,9 +338,23 @@ async function enhancePrompt(options: ComfyUiGenerateOptions, profile: ComfyUiPr
   const binding = { nodeIndex: bindingNodeIndex, model: bindingModel };
   try {
     return options.fallback
-      ? await withPurposeFallback(options.fallback, 'comfyui', binding, attemptLoop)
+      ? await withPurposeFallback(options.fallback, 'comfyui', binding, attemptLoop, {
+          shouldFailover: (error) => {
+            if (signal?.aborted || !error || typeof error !== 'object') return false;
+            const value = error as { category?: unknown; status?: unknown; code?: unknown; name?: unknown; message?: unknown };
+            const category = String(value.category || '').toLowerCase();
+            const status = Number(value.status || 0);
+            const detail = `${String(value.code || '')} ${String(value.message || '')}`;
+            if (String(value.name || '').toLowerCase() === 'aborterror' || category === 'cancelled'
+              || category === 'timeout' || category === 'network'
+              || status === 408 || status >= 500
+              || /timeout|timed out|etimedout|incomplete[_ -].*(response|stream)|truncated.*(response|stream)/i.test(detail)) return false;
+            return isContentRejectionError(error) || status === 404 || status === 429;
+          },
+        })
       : await attemptLoop(binding);
   } catch (error) {
+    if (signal?.aborted) throw error;
     options.logger?.warn('ComfyUI prompt enhancement failed; using raw prompt', {
       error: String((error as Error)?.message || error),
       attempts: 2,
@@ -357,8 +378,8 @@ function findProfile(node: ApiNode, profileId: string): ComfyUiProfile | undefin
   return profiles.find((item) => item.id === profileId || item.name === profileId) || profiles[0];
 }
 
-export async function enhanceComfyUiPrompt(options: ComfyUiGenerateOptions, profile: ComfyUiProfile, prompt: string): Promise<{ prompt: string; source: 'model' | 'fallback' }> {
-  return enhancePrompt(options, profile, prompt);
+export async function enhanceComfyUiPrompt(options: ComfyUiGenerateOptions, profile: ComfyUiProfile, prompt: string, signal?: AbortSignal): Promise<{ prompt: string; source: 'model' | 'fallback' }> {
+  return enhancePrompt(options, profile, prompt, signal);
 }
 
 function comfyProfileFingerprint(profile: ComfyUiProfile): string {
@@ -387,14 +408,19 @@ function resolveFallbackProfile(node: ApiNode, primary: ComfyUiProfile): ComfyUi
 
 function isFallbackEligibleError(error: unknown): boolean {
   if (error instanceof ComfyUiError) {
+    const status = Number(error.status || 0);
+    const detail = String(error.code || '') + ' ' + error.message;
+    if (status === 408 || status === 429 || status >= 500 || /timeout|timed out|cancel|abort/i.test(detail)) return false;
     if (['node_errors', 'execution_error', 'no_images', 'invalid_profile', 'output_node_missing'].includes(String(error.code || ''))) return true;
-    if (error.code === 'http_error' && Number(error.status || 0) >= 400 && Number(error.status || 0) < 500) return true;
+    if (error.code === 'http_error' && status >= 400 && status < 500) return true;
+    return false;
   }
   const message = String((error as Error)?.message || error);
   return /提示词节点不存在|负向提示词节点|输出节点|node_errors|execution_error|没有生成图片|没有返回图片|workflow|workflow invalid/i.test(message);
 }
 
 export async function generateComfyUiImages(options: ComfyUiGenerateOptions, req: ComfyUiGenerateRequest): Promise<ImageResult> {
+  throwIfAborted(req.signal);
   const startedAt = Date.now();
   const cfg = options.getConfig();
   const node = cfg.llm.apiKeys[req.nodeIndex];
@@ -403,7 +429,8 @@ export async function generateComfyUiImages(options: ComfyUiGenerateOptions, req
   const primaryProfile = findProfile(node, req.profileId);
   if (!primaryProfile) throw new Error('ComfyUI 节点没有可用 profile');
   const fallbackProfile = resolveFallbackProfile(node, primaryProfile);
-  const enhanced = await enhancePrompt(options, primaryProfile, req.prompt);
+  const enhanced = await enhancePrompt(options, primaryProfile, req.prompt, req.signal);
+  throwIfAborted(req.signal);
 
   const executeProfile = async (profile: ComfyUiProfile, isFallback: boolean): Promise<ImageResult> => {
     const validation = validateComfyUiProfile(profile);
@@ -462,6 +489,7 @@ export async function generateComfyUiImages(options: ComfyUiGenerateOptions, req
         maxImageBytes: 20 * 1024 * 1024,
         // T2.8：prompt_id 一到手立即上报（经 ALS 绑定到当前编排步骤），崩溃恢复可对账。
         onSubmitted: (promptId) => reportExternalTaskFromHandler(promptId),
+        signal: req.signal,
       });
       const images = result.images;
       if (!images.length) throw new ComfyUiError('ComfyUI 没有生成图片', { code: 'no_images' });
@@ -507,6 +535,7 @@ export async function generateComfyUiImages(options: ComfyUiGenerateOptions, req
   try {
     result = await executeProfile(primaryProfile, false);
   } catch (primaryError) {
+    if (req.signal?.aborted) throw primaryError;
     const primaryMessage = String((primaryError as Error)?.message || primaryError);
     options.logger?.warn('ComfyUI 主 workflow 失败', { profile: primaryProfile.id, error: primaryMessage, fallbackProfile: fallbackProfile?.id });
     if (!fallbackProfile || !isFallbackEligibleError(primaryError)) throw primaryError;

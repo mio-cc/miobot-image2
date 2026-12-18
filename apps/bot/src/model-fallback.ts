@@ -333,7 +333,7 @@ export async function withPurposeFallback<T>(
   purpose: string,
   primary: { nodeIndex: number; model: string },
   invoke: (target: { nodeIndex: number; model: string; probeTimeoutMs?: number }) => Promise<T>,
-  options?: { turn?: boolean; timeoutMs?: number },
+  options?: { turn?: boolean; timeoutMs?: number; shouldFailover?: (error: unknown) => boolean },
 ): Promise<T> {
   const decision = controller.selectSlot(purpose, options?.turn ?? true);
   const secondary = decision.secondary
@@ -354,7 +354,8 @@ export async function withPurposeFallback<T>(
     controller.onPrimarySuccess(decision);
     return result;
   } catch (error) {
-    if (!secondary || !isFailoverWorthyError(error)) throw error;
+    const eligible = options?.shouldFailover ? options.shouldFailover(error) : isFailoverWorthyError(error);
+    if (!secondary || !eligible) throw error;
     const { retryWithSecondary } = controller.onPrimaryFailure(decision, error);
     if (!retryWithSecondary) throw error;
     // 立即切备用重试**本次请求**（由备产生结果；备也失败则按现状抛出）。

@@ -239,6 +239,7 @@ export class OrchestrationEnforcer {
             }));
           } catch { /* 尽力而为 */ }
           this.options.app.sessions?.clear?.(sessionId);
+          this.options.app.engine.clearSession?.(sessionId);
           await this.options.clearAgentSession?.(sessionId);
         });
         return {

@@ -47,8 +47,87 @@ function trimBase(value: string): string {
   return String(value || '').trim().replace(/\/+$/, '');
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function cancellationError(signal?: AbortSignal): ComfyUiError {
+  const reason = signal?.reason;
+  const message = reason instanceof Error && reason.message
+    ? reason.message
+    : typeof reason === 'string' && reason
+      ? reason
+      : 'ComfyUI 任务已取消';
+  const error = new ComfyUiError(message, { code: 'cancelled' });
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw cancellationError(signal);
+}
+
+interface RequestSignalHandle {
+  signal: AbortSignal;
+  cleanup: () => void;
+}
+
+/** Combine the caller's cancellation with a per-request timeout without losing either one. */
+function createRequestSignal(timeoutMs: number, externalSignal?: AbortSignal): RequestSignalHandle {
+  const controller = new AbortController();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let externalAbortListener: (() => void) | undefined;
+  const abortFromExternal = (): void => {
+    if (!controller.signal.aborted) controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    externalAbortListener = abortFromExternal;
+    externalSignal.addEventListener('abort', externalAbortListener, { once: true });
+    if (externalSignal.aborted) abortFromExternal();
+  }
+  if (Number.isFinite(timeoutMs) && timeoutMs >= 0) {
+    timeout = setTimeout(() => {
+      if (!controller.signal.aborted) controller.abort();
+    }, timeoutMs);
+    timeout.unref?.();
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timeout) clearTimeout(timeout);
+      if (externalSignal && externalAbortListener) {
+        externalSignal.removeEventListener('abort', externalAbortListener);
+      }
+      externalAbortListener = undefined;
+    },
+  };
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let abortListener: (() => void) | undefined;
+    const cleanup = (): void => {
+      if (timer) clearTimeout(timer);
+      if (signal && abortListener) signal.removeEventListener('abort', abortListener);
+      abortListener = undefined;
+    };
+    const resolveSleep = (): void => {
+      cleanup();
+      resolve();
+    };
+    const rejectCancelled = (): void => {
+      cleanup();
+      reject(cancellationError(signal));
+    };
+    abortListener = rejectCancelled;
+    signal?.addEventListener('abort', abortListener, { once: true });
+    if (signal?.aborted) {
+      rejectCancelled();
+      return;
+    }
+    timer = setTimeout(resolveSleep, Math.max(0, ms));
+    timer.unref?.();
+  });
 }
 
 // 不在模块加载时抓住 fetch 引用：既有测试会事后替换 globalThis.fetch，
@@ -68,13 +147,25 @@ function mergeHeaders(options: Pick<ComfyUiRunOptions, 'apiKey' | 'headers'>): R
   return headers;
 }
 
-async function fetchText(url: string, init: RequestInit, timeoutMs: number): Promise<{ response: Response; text: string }> {
-  const response = await (fetchImpl || fetch)(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-  return { response, text: await response.text() };
+async function fetchText(url: string, init: RequestInit, timeoutMs: number, signal?: AbortSignal): Promise<{ response: Response; text: string }> {
+  throwIfAborted(signal);
+  const requestSignal = createRequestSignal(timeoutMs, signal);
+  try {
+    const response = await (fetchImpl || fetch)(url, { ...init, signal: requestSignal.signal });
+    const text = await response.text();
+    throwIfAborted(signal);
+    return { response, text };
+  } catch (error) {
+    if (signal?.aborted) throw cancellationError(signal);
+    throw error;
+  } finally {
+    requestSignal.cleanup();
+  }
 }
 
-async function fetchJson(url: string, init: RequestInit, timeoutMs: number): Promise<unknown> {
-  const { response, text } = await fetchText(url, init, timeoutMs);
+async function fetchJson(url: string, init: RequestInit, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+  const { response, text } = await fetchText(url, init, timeoutMs, signal);
+  throwIfAborted(signal);
   let body: unknown = text;
   try { body = text ? JSON.parse(text) : null; } catch { /* keep text */ }
   if (!response.ok) {
@@ -390,15 +481,25 @@ export async function fetchComfyUiObjectInfo(baseUrl: string, options: { apiKey?
   return fetchJson(`${trimBase(baseUrl)}/object_info`, { method: 'GET', headers: mergeHeaders(options) }, options.timeoutMs || 20000);
 }
 
-async function downloadImage(baseUrl: string, image: Record<string, any>, headers: Record<string, string>, timeoutMs: number, maxBytes: number): Promise<ComfyUiGeneratedImage> {
+async function downloadImage(baseUrl: string, image: Record<string, any>, headers: Record<string, string>, timeoutMs: number, maxBytes: number, signal?: AbortSignal): Promise<ComfyUiGeneratedImage> {
+  throwIfAborted(signal);
   const filename = String(image.filename || '');
   if (!filename) throw new ComfyUiError('ComfyUI 输出缺少 filename');
   const query = new URLSearchParams({ filename, subfolder: String(image.subfolder || ''), type: String(image.type || 'output') });
-  const response = await (fetchImpl || fetch)(`${trimBase(baseUrl)}/view?${query.toString()}`, { headers, signal: AbortSignal.timeout(timeoutMs) });
-  if (!response.ok) throw new ComfyUiError(`ComfyUI 图片下载失败 HTTP ${response.status}`, { status: response.status });
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length > maxBytes) throw new ComfyUiError(`ComfyUI 单张图片超过上限 ${maxBytes} bytes`, { code: 'image_too_large' });
-  return { filename, subfolder: String(image.subfolder || ''), type: String(image.type || 'output'), mime: response.headers.get('content-type') || 'image/png', buffer };
+  const requestSignal = createRequestSignal(timeoutMs, signal);
+  try {
+    const response = await (fetchImpl || fetch)(`${trimBase(baseUrl)}/view?${query.toString()}`, { headers, signal: requestSignal.signal });
+    if (!response.ok) throw new ComfyUiError(`ComfyUI 图片下载失败 HTTP ${response.status}`, { status: response.status });
+    const buffer = Buffer.from(await response.arrayBuffer());
+    throwIfAborted(signal);
+    if (buffer.length > maxBytes) throw new ComfyUiError(`ComfyUI 单张图片超过上限 ${maxBytes} bytes`, { code: 'image_too_large' });
+    return { filename, subfolder: String(image.subfolder || ''), type: String(image.type || 'output'), mime: response.headers.get('content-type') || 'image/png', buffer };
+  } catch (error) {
+    if (signal?.aborted) throw cancellationError(signal);
+    throw error;
+  } finally {
+    requestSignal.cleanup();
+  }
 }
 
 async function cancelQueuedComfyPrompt(baseUrl: string, headers: Record<string, string>, promptId: string): Promise<void> {
@@ -409,6 +510,18 @@ async function cancelQueuedComfyPrompt(baseUrl: string, headers: Record<string, 
       body: JSON.stringify({ delete: [promptId] }),
     }, 10000);
   } catch { /* 取消失败不能掩盖原始超时 */ }
+}
+
+function isTransientPollError(error: unknown): boolean {
+  if (!(error instanceof ComfyUiError)) return false;
+  const status = Number(error.status || 0);
+  return status === 429 || status >= 500;
+}
+
+function isSubmittedPromptCancellation(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (error instanceof ComfyUiError && error.code === 'cancelled') return true;
+  return Boolean(error && typeof error === 'object' && String((error as { name?: unknown }).name || '').toLowerCase() === 'aborterror');
 }
 /**
  * T2.8 崩溃恢复对账探针：按 promptId 单次查询 ComfyUI history。
@@ -424,11 +537,14 @@ export async function probeComfyUiPrompt(options: {
   promptId: string;
   timeoutMs?: number;
   maxImageBytes?: number;
+  signal?: AbortSignal;
 }): Promise<{ status: 'running' | 'success' | 'failed'; images: ComfyUiGeneratedImage[]; error?: string }> {
   const baseUrl = trimBase(options.baseUrl);
   if (!baseUrl) throw new ComfyUiError('ComfyUI 节点缺少 Base URL');
+  throwIfAborted(options.signal);
   const headers = mergeHeaders(options);
-  const data = asRecord(await fetchJson(`${baseUrl}/history/${encodeURIComponent(options.promptId)}`, { method: 'GET', headers }, options.timeoutMs || 30000));
+  const data = asRecord(await fetchJson(`${baseUrl}/history/${encodeURIComponent(options.promptId)}`, { method: 'GET', headers }, options.timeoutMs || 30000, options.signal));
+  throwIfAborted(options.signal);
   const entry = asRecord(data[options.promptId]);
   if (!entry || !Object.keys(entry).length) return { status: 'running', images: [] };
   const status = asRecord(entry.status);
@@ -442,12 +558,15 @@ export async function probeComfyUiPrompt(options: {
   if (!imageNodes.length) return { status: 'running', images: [] };
   const images: ComfyUiGeneratedImage[] = [];
   for (const item of imageNodes.slice(0, 16)) {
-    images.push(await downloadImage(baseUrl, item, headers, options.timeoutMs || 30000, options.maxImageBytes || 20 * 1024 * 1024));
+    throwIfAborted(options.signal);
+    images.push(await downloadImage(baseUrl, item, headers, options.timeoutMs || 30000, options.maxImageBytes || 20 * 1024 * 1024, options.signal));
   }
+  throwIfAborted(options.signal);
   return { status: 'success', images };
 }
 
 export async function runComfyUiWorkflow(options: ComfyUiRunOptions): Promise<ComfyUiRunResult> {
+  throwIfAborted(options.signal);
   const baseUrl = trimBase(options.baseUrl);
   if (!baseUrl) throw new ComfyUiError('ComfyUI 节点缺少 Base URL');
   if (!options.profile?.workflow || !Object.keys(options.profile.workflow).length) throw new ComfyUiError('ComfyUI profile 没有 workflow');
@@ -460,30 +579,46 @@ export async function runComfyUiWorkflow(options: ComfyUiRunOptions): Promise<Co
     method: 'POST',
     headers,
     body: JSON.stringify({ prompt: built.workflow, client_id: clientId }),
-  }, submitTimeoutMs);
+  }, submitTimeoutMs, options.signal);
   const nodeErrors = asRecord(submitted).node_errors;
   if (nodeErrors && Object.keys(nodeErrors).length) {
     throw new ComfyUiError('ComfyUI workflow 节点参数错误', { code: 'node_errors' });
   }
   const promptId = String(asRecord(submitted).prompt_id || '');
   if (!promptId) throw new ComfyUiError('ComfyUI 没有返回 prompt_id', { code: 'node_errors' });
-  try { options.onSubmitted?.(promptId); } catch { /* 上报失败不影响生成 */ }
+  try {
+    try { options.onSubmitted?.(promptId); } catch { /* 上报失败不影响生成 */ }
+    throwIfAborted(options.signal);
 
     // pollTimeoutMs=0 表示由 ComfyUI 完成驱动，不设本地生成总上限；仍保留有限值 watchdog。
     const deadline = options.node.pollTimeoutMs > 0 ? Date.now() + options.node.pollTimeoutMs : 0;
-  let history: Record<string, any> = {};
-    while (!options.signal?.aborted && (deadline <= 0 || Date.now() < deadline)) {
-    const data = asRecord(await fetchJson(`${baseUrl}/history/${encodeURIComponent(promptId)}`, { headers }, 30000));
-    const entry = asRecord(data[promptId]);
-    if (entry.outputs && Object.keys(asRecord(entry.outputs)).length) { history = entry; break; }
-    const status = asRecord(entry.status);
-    if (status.status_str === 'error' || status.completed === false && status.status_str === 'error') {
-      throw new ComfyUiError('ComfyUI 任务执行失败', { code: 'execution_error' });
+    let history: Record<string, any> = {};
+    let transientPollFailures = 0;
+    while (deadline <= 0 || Date.now() < deadline) {
+      throwIfAborted(options.signal);
+      let data: Record<string, any>;
+      try {
+        data = asRecord(await fetchJson(`${baseUrl}/history/${encodeURIComponent(promptId)}`, { headers }, 30000, options.signal));
+        transientPollFailures = 0;
+      } catch (error) {
+        // 轮询阶段的短暂限流/网关故障不能被当作 workflow 失败，否则上层会重复提交同一任务。
+        if (!isTransientPollError(error) || transientPollFailures >= 3) throw error;
+        transientPollFailures += 1;
+        const retryDelay = Math.min(5000, Math.max(250, options.node.pollIntervalMs) * transientPollFailures);
+        await sleep(retryDelay, options.signal);
+        continue;
+      }
+      throwIfAborted(options.signal);
+      const entry = asRecord(data[promptId]);
+      if (entry.outputs && Object.keys(asRecord(entry.outputs)).length) { history = entry; break; }
+      const status = asRecord(entry.status);
+      if (status.status_str === 'error' || status.completed === false && status.status_str === 'error') {
+        throw new ComfyUiError('ComfyUI 任务执行失败', { code: 'execution_error' });
+      }
+      await sleep(options.node.pollIntervalMs, options.signal);
     }
-    await sleep(options.node.pollIntervalMs);
-  }
     if (!history.outputs) {
-      if (options.signal?.aborted) throw new ComfyUiError('ComfyUI 任务已取消', { code: 'cancelled' });
+      throwIfAborted(options.signal);
       if (options.node.pollTimeoutMs > 0) {
         await cancelQueuedComfyPrompt(baseUrl, headers, promptId);
         throw new ComfyUiError('ComfyUI 任务轮询超时', { code: 'poll_timeout' });
@@ -491,22 +626,29 @@ export async function runComfyUiWorkflow(options: ComfyUiRunOptions): Promise<Co
       throw new ComfyUiError('ComfyUI 任务结束但没有返回结果', { code: 'no_images' });
     }
 
-  const outputs = asRecord(history.outputs);
-  let imageNodes: Record<string, any>[] = [];
-  if (options.outputNodeId) {
-    const selected = asRecord(outputs[options.outputNodeId]);
-    imageNodes = Array.isArray(selected.images) ? selected.images : [];
-  } else {
-    for (const output of Object.values(outputs)) {
-      const images = asRecord(output).images;
-      if (Array.isArray(images)) imageNodes.push(...images);
+    const outputs = asRecord(history.outputs);
+    let imageNodes: Record<string, any>[] = [];
+    if (options.outputNodeId) {
+      const selected = asRecord(outputs[options.outputNodeId]);
+      imageNodes = Array.isArray(selected.images) ? selected.images : [];
+    } else {
+      for (const output of Object.values(outputs)) {
+        const images = asRecord(output).images;
+        if (Array.isArray(images)) imageNodes.push(...images);
+      }
     }
-  }
-  if (!imageNodes.length) throw new ComfyUiError('ComfyUI 没有返回图片', { code: 'no_images' });
-  const images: ComfyUiGeneratedImage[] = [];
-  for (const item of imageNodes.slice(0, options.node.maxBatchSize)) {
+    if (!imageNodes.length) throw new ComfyUiError('ComfyUI 没有返回图片', { code: 'no_images' });
+    const images: ComfyUiGeneratedImage[] = [];
+    for (const item of imageNodes.slice(0, options.node.maxBatchSize)) {
+      throwIfAborted(options.signal);
       const downloadTimeoutMs = options.node.pollTimeoutMs > 0 ? Math.min(120000, options.node.pollTimeoutMs) : 120000;
-    images.push(await downloadImage(baseUrl, item, headers, downloadTimeoutMs, options.maxImageBytes || 20 * 1024 * 1024));
+      images.push(await downloadImage(baseUrl, item, headers, downloadTimeoutMs, options.maxImageBytes || 20 * 1024 * 1024, options.signal));
+    }
+    throwIfAborted(options.signal);
+    return { promptId, seed: built.seed, seeds: built.seeds, images, raw: history };
+  } catch (error) {
+    // prompt_id 已经提交后，取消或请求中止必须清理队列，避免用户重试时留下孤儿任务。
+    if (isSubmittedPromptCancellation(error, options.signal)) await cancelQueuedComfyPrompt(baseUrl, headers, promptId);
+    throw error;
   }
-  return { promptId, seed: built.seed, seeds: built.seeds, images, raw: history };
 }

@@ -5,6 +5,7 @@ import FormField from './FormField.vue';
 import ToggleField from './ToggleField.vue';
 import AppSelect from './AppSelect.vue';
 import UiNumberField from '../components/ui/UiNumberField.vue';
+import { detectDialect } from '../../../packages/model/src/dialect-detection.js';
 
 /**
  * 节点编辑抽屉（节点级字段的唯一编辑入口，替代旧折叠区）。
@@ -49,10 +50,8 @@ const PROVIDERS = [
     { value: 'fal', label: 'fal' },
 ];
 const HF_REQUEST_MODES = [
-    { value: 'openai-chat', label: 'OpenAI Chat 兼容' },
-    { value: 'router-chat', label: 'HF Router Chat' },
-    { value: 'provider-task', label: 'Provider Task' },
-    { value: 'legacy-inference', label: 'Legacy Inference' },
+    { value: 'openai-chat', label: 'OpenAI 兼容 Chat（含 HF Router）' },
+    { value: 'legacy-inference', label: 'Legacy 文本生成' },
 ];
 const IMAGE_RESPONSE_FORMATS = [
     { value: '', label: '自动（不传，兼容性最好）' },
@@ -65,11 +64,52 @@ const isComfyui = computed(() => props.node?.kind === 'comfyui');
 /* 显示值兜底：老节点未写 kind 按 llm 呈现；comfyui 方言在显示层锁定 custom——
    仅呈现口径，不回写配置，避免「只是打开看看」就产生脏标记。 */
 const kindValue = computed(() => (isComfyui.value ? 'comfyui' : 'llm'));
-const providerValue = computed(() => (isComfyui.value
-    ? 'custom'
-    : String(props.node?.dialect || props.node?.provider || '')));
-const isHuggingFace = computed(() => providerValue.value === 'huggingface');
-const isCustomDialect = computed(() => providerValue.value === 'custom');
+const dialectDetectionInput = computed(() => ({
+    dialect: typeof props.node?.dialect === 'string' ? props.node.dialect : undefined,
+    provider: typeof props.node?.provider === 'string' ? props.node.provider : undefined,
+    url: typeof props.node?.inferenceBaseUrl === 'string' ? props.node.inferenceBaseUrl : undefined,
+    baseUrl: typeof props.node?.baseUrl === 'string' ? props.node.baseUrl : undefined,
+}));
+const effectiveDialect = computed(() => {
+    if (isComfyui.value) return 'custom';
+    const detected = detectDialect(dialectDetectionInput.value);
+    // Match dialectFor(): a per-node custom map wins when protocol detection has
+    // no explicit/provider/URL signal (including model-only or fallback results).
+    if (props.node?.custom && (detected.source === 'default' || detected.source === 'model')) return 'custom';
+    return detected.dialect;
+});
+const providerValue = computed(() => {
+    if (isComfyui.value) return 'custom';
+    const detected = detectDialect(dialectDetectionInput.value);
+    if (props.node?.custom && (detected.source === 'default' || detected.source === 'model')) return 'custom';
+    // Display recognized aliases and URL detection in their canonical form. This
+    // is presentation only; the computed value never normalizes config on open.
+    return detected.source === 'default' ? '' : detected.dialect;
+});
+const isHuggingFace = computed(() => {
+    if (isComfyui.value || !props.node) return false;
+    const detected = detectDialect(dialectDetectionInput.value);
+    if (detected.source !== 'default') return effectiveDialect.value === 'huggingface';
+    // Runtime protocol detection also receives the model being invoked. The drawer
+    // has the node's catalog, so surface HF options if one of its model IDs signals HF.
+    return (Array.isArray(props.node.models) ? props.node.models : [])
+        .some((model: unknown) => {
+            const modelDetection = detectDialect({ ...dialectDetectionInput.value, model: String(model || '') });
+            // Model-only signals are overridden by a node's explicit custom mapping
+            // in the runtime resolver, matching its effective protocol.
+            return modelDetection.dialect === 'huggingface'
+                && !(props.node.custom && modelDetection.source === 'model');
+        });
+});
+const isCustomDialect = computed(() => effectiveDialect.value === 'custom');
+const hfRequestModeValue = computed(() => props.node?.requestMode === 'legacy-inference'
+    ? 'legacy-inference'
+    : 'openai-chat');
+
+function setHfRequestMode(value: unknown) {
+    if (!props.node) return;
+    props.node.requestMode = value === 'legacy-inference' ? 'legacy-inference' : 'openai-chat';
+}
 
 function setProtocol(value: unknown) {
     if (!props.node || isComfyui.value) return;
@@ -189,8 +229,8 @@ onBeforeUnmount(() => {
             </FormField>
 
             <FormField v-if="!isComfyui && isHuggingFace" label="Hugging Face 请求模式"
-              hint="只影响 HF 节点：legacy 使用 /models/{model}；其它模式使用兼容 Chat Completions 的请求体。">
-              <AppSelect v-model="node.requestMode" :options="HF_REQUEST_MODES" />
+              hint="HF Router 使用 OpenAI 兼容 Chat；Legacy 文本生成调用 /models/{model}。旧 router-chat/provider-task 配置仍按 OpenAI 兼容处理。">
+              <AppSelect :model-value="hfRequestModeValue" :options="HF_REQUEST_MODES" @update:model-value="setHfRequestMode" />
             </FormField>
 
             <details v-if="!isComfyui && isCustomDialect" class="node-drawer-section">

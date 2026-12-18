@@ -28,6 +28,8 @@ export interface RuntimeDecision {
 
 export interface RuntimeInput {
   text: string;
+  /** Capability-level cancellation; passed through to long-running model work. */
+  signal?: AbortSignal;
   images?: string[];
   videos?: string[];
   hasReferencedImage?: boolean;
@@ -67,6 +69,7 @@ export interface RuntimeResult {
   decision: RuntimeDecision;
   text?: string;
   images?: string[];
+  partial?: boolean;
   skipGallerySync?: boolean;
   videos?: string[];
   files?: Array<string | { file: string; name?: string }>;
@@ -77,4 +80,6 @@ export interface RuntimeResult {
 
 export interface RuntimeExplicitEngine {
   handleExplicit(kind: RuntimeIntentKind, input: RuntimeInput, params: RuntimeExplicitParams): Promise<RuntimeResult>;
+  /** Clear Bot-side state associated with a conversation. */
+  clearSession?(sessionId: string): void;
 }

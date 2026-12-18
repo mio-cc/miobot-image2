@@ -155,6 +155,7 @@ export interface InterrogateRequest {
   prompt?: string;
   timeoutMs?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_INTERROGATE_PROMPT = '请分析这张图片，并反推一段适合图像生成模型复现它的提示词。';
@@ -228,57 +229,165 @@ export class ModelClient {
     };
   }
   async vision(nodeIndex: number, req: VisionRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
+    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs, req.signal);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('vision', nodeIndex, r.model, r.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildVision', n, r), ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)));
+      (d, n) => requireBuilder(d, 'buildVision', n, r), ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)), r.signal);
   }
   async interrogate(nodeIndex: number, req: InterrogateRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
+    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs, req.signal);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('interrogate', nodeIndex, r.model, r.timeoutMs,
       (d, n) => requireBuilder(d, 'buildVision', n, { model: r.model, prompt: r.prompt || DEFAULT_INTERROGATE_PROMPT, imageUrls: r.imageUrls, maxTokens: r.maxTokens, timeoutMs: r.timeoutMs }),
-      ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)));
+      ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)), r.signal);
   }
   async generateImages(nodeIndex: number, req: ImageGenerationRequest): Promise<ImageResult> {
-    const primaryNode = this.nodes[this.resolveIndex(nodeIndex)];
-    const shaped = this.shapeImageGeneration(req, primaryNode);
-    if (primaryNode && dialectFor(primaryNode, shaped.model).id === 'cloudbase') {
-      const count = clampImageCount(shaped.count, 4);
-      if (count > 1) return this.generateCloudBaseImageBatch(nodeIndex, { ...shaped, count }, count);
-    }
-    return this.run('image.generate', nodeIndex, shaped.model, shaped.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildImageGeneration', n, shaped), (d, data, n) => requireImageParser(d, data, n));
+    const primaryIndex = this.resolveIndex(nodeIndex);
+    // Keep the caller's requested count intact until the actual node is known.
+    // A primary and its fallback can speak different protocols and may have
+    // different native count limits.
+    return this.runImageGeneration(primaryIndex, { ...req, count: clampImageCount(req.count) });
   }
 
-  /** CloudBase returns one image per call; serialize bounded multi-image requests
-   * and carry forward its session/history so each image stays in the same turn. */
-  private async generateCloudBaseImageBatch(
-    nodeIndex: number,
-    req: ImageGenerationRequest,
-    count: number,
-  ): Promise<ImageResult> {
+  /** Resolve the image dialect for each primary/failover node before choosing
+   * its request shape. CloudBase accepts one image per call, while OpenAI-style
+   * endpoints accept n; the same model may be served through either protocol. */
+  private async runImageGeneration(primary: number, req: ImageGenerationRequest): Promise<ImageResult> {
+    const primaryNode = this.nodes[primary];
+    try {
+      if (!this.registry.shouldAttempt(req.model, 'image.generate', primaryNode)) {
+        throw new ModelError(`模型 "${req.model}" 不具备能力 image.generate`, { category: 'validation', retryable: false, code: 'capability_unsupported' });
+      }
+      const result = await this.generateImagesOnNode(primary, req);
+      this.registry.learnSupported(primaryNode, req.model, 'image.generate');
+      return result;
+    } catch (error) {
+      const partial = partialImageResult(error);
+      const cause = unwrapPartialImageError(error);
+      const status = Number((cause as { status?: number })?.status || 0);
+      const payload = (cause as { payload?: unknown })?.payload ?? (cause as Error)?.message;
+      const rejection = status ? diagnoseCapabilityRejection(status, payload) : undefined;
+      if (rejection) this.registry.learnUnsupported(primaryNode, req.model, 'image.generate', rejection.evidence);
+      if (req.signal?.aborted) {
+        if (partial) return { ...partial, partial: true };
+        throw cause;
+      }
+      if (!this.failover || !isImageFailoverSafe(cause)) {
+        if (partial) return { ...partial, partial: true };
+        throw cause;
+      }
+
+      let accumulated = partial;
+      let lastError: unknown = cause;
+      for (const index of this.failoverCandidates(primary, req.model)) {
+        const remaining = Math.max(0, clampImageCount(req.count) - (accumulated?.images.length || 0));
+        if (remaining === 0) break;
+        const candidateRequest: ImageGenerationRequest = {
+          ...req, count: remaining,
+          // CloudBase sessions are scoped to their endpoint. Do not send a primary
+          // node's state to an unrelated failover node.
+          session: undefined,
+          assembledHistory: undefined,
+        };
+        try {
+          const result = await this.generateImagesOnNode(index, candidateRequest);
+          this.registry.learnSupported(this.nodes[index], req.model, 'image.generate');
+          const combined = withoutImageSession(combineImageResults(accumulated, result));
+          this.onFailover?.({ op: 'image.generate', model: req.model, fromIndex: primary, toIndex: index, error: cause });
+          this.logger?.warn?.('model failover succeeded', { op: 'image.generate', model: req.model, fromIndex: primary, toIndex: index });
+          const { partial: _previousPartial, ...completed } = combined;
+          return { ...completed, ...(result.partial || combined.images.length < clampImageCount(req.count) ? { partial: true } : {}) };
+        } catch (candidateError) {
+          const candidatePartial = partialImageResult(candidateError);
+          if (candidatePartial) accumulated = withoutImageSession(combineImageResults(accumulated, candidatePartial));
+          const candidateCause = unwrapPartialImageError(candidateError);
+          const candidateStatus = Number((candidateCause as { status?: number })?.status || 0);
+          const candidatePayload = (candidateCause as { payload?: unknown })?.payload ?? (candidateCause as Error)?.message;
+          const candidateRejection = candidateStatus ? diagnoseCapabilityRejection(candidateStatus, candidatePayload) : undefined;
+          if (candidateRejection) this.registry.learnUnsupported(this.nodes[index], req.model, 'image.generate', candidateRejection.evidence);
+          lastError = candidateCause;
+          if (req.signal?.aborted || !isImageFailoverSafe(lastError)) break;
+        }
+      }
+      if (accumulated) {
+        this.logger?.warn?.('image generation returned partial results after failover exhaustion', { model: req.model, requested: req.count, received: accumulated.images.length });
+        return { ...accumulated, partial: true };
+      }
+      throw lastError;
+    }
+  }
+
+  /** Send batches using the selected node's dialect and model contract.
+   * Single-image providers are called serially; completed images survive a
+   * later batch failure so failover only ever asks for the remainder. */
+  private async generateImagesOnNode(index: number, req: ImageGenerationRequest): Promise<ImageResult> {
+    const node = this.nodes[index];
+    if (!node) throw new ModelError('节点索引 ' + index + ' 不存在', { category: 'validation', retryable: false });
+    if (!this.registry.shouldAttempt(req.model, 'image.generate', node)) {
+      throw new ModelError('模型 "' + req.model + '" 不具备能力 image.generate', { category: 'validation', retryable: false, code: 'capability_unsupported' });
+    }
+    const dialect = dialectFor(node, req.model);
+    const profile = this.registry.profileOf(req.model);
+    const maxPerRequest = dialect.id === 'cloudbase' || dialect.id === 'gemini' || profile.supportsCount === false
+      ? 1
+      : Math.min(dialect.id === 'fal' ? 4 : 16, Math.max(1, Math.trunc(profile.maxImagesPerRequest ?? 16)));
+    const wanted = clampImageCount(req.count);
     const images: ImageResult['images'] = [];
     const raw: unknown[] = [];
-    let session = req.session;
-    let assembledHistory = req.assembledHistory;
-    while (images.length < count) {
-      const result = await this.run('image.generate', nodeIndex, req.model, req.timeoutMs,
-        (d, n) => requireBuilder(d, 'buildImageGeneration', n, { ...req, count: 1, session, assembledHistory }),
-        (d, data, n) => requireImageParser(d, data, n));
+    let session = dialect.id === 'cloudbase' ? req.session : undefined;
+    let assembledHistory = dialect.id === 'cloudbase' ? req.assembledHistory : undefined;
+    let status: number | undefined;
+
+    while (images.length < wanted) {
+      if (req.signal?.aborted) {
+        const aborted = requestAbortedError();
+        if (images.length) throw new PartialImageGenerationError(aborted, { images, raw, ...(session ? { session } : {}), ...(assembledHistory ? { assembledHistory } : {}), partial: true });
+        throw aborted;
+      }
+      const requestedThisCall = Math.min(maxPerRequest, wanted - images.length);
+      let result: ImageResult;
+      let submittedCount = requestedThisCall;
+      try {
+        const shaped = this.shapeImageGeneration({
+          ...req, count: requestedThisCall,
+          ...(dialect.id === 'cloudbase' ? { session, assembledHistory } : {}),
+        }, node);
+        shaped.count = Math.min(requestedThisCall, clampImageCount(shaped.count, requestedThisCall));
+        submittedCount = shaped.count;
+        result = await this.execute('image.generate', index, req.model, req.timeoutMs,
+          (selectedDialect, selectedNode) => requireBuilder(selectedDialect, 'buildImageGeneration', selectedNode, shaped),
+          (selectedDialect, data, selectedNode) => requireImageParser(selectedDialect, data, selectedNode), req.signal);
+      } catch (error) {
+        if (images.length) {
+          throw new PartialImageGenerationError(error, { images, raw, ...(session ? { session } : {}), ...(assembledHistory ? { assembledHistory } : {}), partial: true });
+        }
+        throw error;
+      }
       raw.push(result.raw);
-      const remaining = count - images.length;
-      images.push(...result.images.slice(0, remaining).map((image) => ({ ...image, index: images.length })));
-      session = result.session || session;
-      assembledHistory = result.assembledHistory || assembledHistory;
+      status = result.status ?? status;
+      const available = wanted - images.length;
+      const newImages = result.images.slice(0, Math.min(submittedCount, available));
+      if (!newImages.length) {
+        const empty = new ModelError('Image provider returned no images', { category: 'validation', retryable: false, code: 'empty_image_response' });
+        if (images.length) throw new PartialImageGenerationError(empty, { images, raw, ...(session ? { session } : {}), ...(assembledHistory ? { assembledHistory } : {}), partial: true });
+        throw empty;
+      }
+      const offset = images.length;
+      images.push(...newImages.map((image, imageIndex) => ({ ...image, index: offset + imageIndex })));
+      if (dialect.id === 'cloudbase') {
+        session = result.session || session;
+        assembledHistory = result.assembledHistory || assembledHistory;
+      }
+      if (result.partial || newImages.length < submittedCount) {
+        return { images, raw: raw.length === 1 ? raw[0] : raw, ...(status !== undefined ? { status } : {}),
+          ...(session ? { session } : {}), ...(assembledHistory ? { assembledHistory } : {}), partial: true };
+      }
     }
-    return {
-      images,
-      raw,
-      ...(session ? { session } : {}),
-      ...(assembledHistory ? { assembledHistory } : {}),
-    };
+
+    return { images, raw: raw.length === 1 ? raw[0] : raw, ...(status !== undefined ? { status } : {}),
+      ...(session ? { session } : {}), ...(assembledHistory ? { assembledHistory } : {}) };
   }
+
   /**
    * 改图。请求体形态按模型决定：
    * 官方 /images/edits 只接受 multipart/form-data（JSON 会被直接拒），
@@ -292,17 +401,24 @@ export class ModelClient {
     const primary = this.resolveIndex(nodeIndex);
     const node = this.nodes[primary];
     const dialect = node ? dialectFor(node, shaped.model) : undefined;
+    const resolvedImages = await this.resolveImageUrls(primary, shaped.model, shaped.images, shaped.timeoutMs ?? this.timeoutMs, shaped.signal);
+    const resolvedMask = shaped.mask
+      ? (await this.resolveImageUrls(primary, shaped.model, [shaped.mask], shaped.timeoutMs ?? this.timeoutMs, shaped.signal))[0]
+      : undefined;
+    const prepared = resolvedImages !== shaped.images || resolvedMask !== shaped.mask
+      ? { ...shaped, images: resolvedImages, ...(shaped.mask ? { mask: resolvedMask } : {}) }
+      : shaped;
 
     // 只有 OpenAI 兼容方言存在 JSON / multipart 之分；其它方言（gemini 原生等）走自己的实现。
     // requestMode 是用户在后台的手动挡：面板上那个下拉框以前对这里完全无效，
     // 中转把形态猜错时用户没有任何办法纠正。
-    const mode = shaped.requestMode || 'auto';
+    const mode = prepared.requestMode || 'auto';
     const wantsMultipartFirst = dialect?.id === 'openai'
-      && (mode === 'multipart' || (mode === 'auto' && imageEditTransportsFor(shaped.model)[0] === 'multipart'));
+      && (mode === 'multipart' || (mode === 'auto' && imageEditTransportsFor(prepared.model)[0] === 'multipart'));
 
     if (wantsMultipartFirst && node) {
       try {
-        return await this.editImageMultipart(primary, shaped, node);
+        return await this.editImageMultipart(primary, prepared, node);
       } catch (error) {
         // 用户明确点了 multipart 就别自作主张退回——那会让「我就要 multipart」失去意义，
         // 也会把真正的失败原因掩盖在一次 JSON 重试后面。
@@ -316,8 +432,8 @@ export class ModelClient {
       }
     }
 
-    return this.run('image.edit', nodeIndex, shaped.model, shaped.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildImageEdit', n, shaped), (d, data, n) => requireImageParser(d, data, n));
+    return this.run('image.edit', nodeIndex, prepared.model, prepared.timeoutMs,
+      (d, n) => requireBuilder(d, 'buildImageEdit', n, prepared), (d, data, n) => requireImageParser(d, data, n), prepared.signal);
   }
 
   /** multipart 改图：先把图片解析成字节（异步），再交给纯函数拼装请求。 */
@@ -327,6 +443,9 @@ export class ModelClient {
     }
     const downloadTimeoutMs = Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs));
     const downloadController = new AbortController();
+    const abortDownloads = () => downloadController.abort(req.signal?.reason);
+    req.signal?.addEventListener('abort', abortDownloads, { once: true });
+    if (req.signal?.aborted) abortDownloads();
     let images: ResolvedImage[];
     let mask: ResolvedImage | undefined;
     try {
@@ -342,10 +461,12 @@ export class ModelClient {
       // 一个参考图失败时，停止同一批次中仍在进行的其它下载，避免悬挂连接继续占用资源。
       downloadController.abort();
       throw error;
+    } finally {
+      req.signal?.removeEventListener('abort', abortDownloads);
     }
     const plan = buildMultipartImageEdit(node, req, images, mask);
 
-    const response = await this.gated(nodeIndex, () => this.transport({ ...plan, timeoutMs: Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs)) }));
+    const response = await this.gated(nodeIndex, () => this.transport({ ...plan, timeoutMs: Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs)), ...(req.signal ? { signal: req.signal } : {}) }), req.signal);
     if (response.status >= 400) throw errorFromResponse(response);
     return requireImageParser(dialectFor(node, req.model), response.data, node);
   }
@@ -574,6 +695,7 @@ export class ModelClient {
     parse: (dialect: Dialect, data: unknown, node: ModelNode) => T,
     signal?: AbortSignal,
   ): Promise<T> {
+    if (signal?.aborted) throw requestAbortedError();
     // 能力校验：只在「我们确实知道这个模型不支持该操作」时本地拦下（快速失败，省一次上游往返）。
     // 不认识的名字不再拦——未知不等于不能。发出去让上游说话，结论由下方 learn 记入能力记忆，
     // 下次才有依据。旧实现把未知当 TEXT_ONLY 直接拒，导致填了新模型却连请求都发不出去。
@@ -593,7 +715,7 @@ export class ModelClient {
       const payload = (error as { payload?: unknown })?.payload ?? (error as Error)?.message;
       const rejection = status ? diagnoseCapabilityRejection(status, payload) : undefined;
       if (rejection) this.registry.learnUnsupported(primaryNode, model, op, rejection.evidence);
-      if (!this.failover || !shouldFailover(error)) throw error;
+      if (signal?.aborted || !this.failover || !shouldFailover(error)) throw error;
       if (isGenerationTimeout(op, error)) throw error;
       const candidates = this.failoverCandidates(primary, model);
       let lastError = error;
@@ -605,6 +727,7 @@ export class ModelClient {
           return result;
         } catch (candidateError) {
           lastError = candidateError;
+          if (signal?.aborted) break;
         }
       }
       throw lastError;
@@ -620,6 +743,7 @@ export class ModelClient {
     parse: (dialect: Dialect, data: unknown, node: ModelNode) => T,
     signal?: AbortSignal,
   ): Promise<T> {
+    if (signal?.aborted) throw requestAbortedError();
     const node = this.nodes[nodeIndex];
     if (!node) throw new ModelError(`节点索引 ${nodeIndex} 不存在`, { category: 'validation', retryable: false });
     const dialect = dialectFor(node, model);
@@ -638,7 +762,11 @@ export class ModelClient {
 
     for (;;) {
       try {
-        const response = await this.gated(nodeIndex, () => this.transport({ ...plan, body, timeoutMs: resolvedTimeout, ...(signal ? { signal } : {}) }));
+        const response = await this.gated(nodeIndex, () => {
+          // A request can be cancelled while waiting for a node's slot.
+          if (signal?.aborted) throw requestAbortedError();
+          return this.transport({ ...plan, body, timeoutMs: resolvedTimeout, ...(signal ? { signal } : {}) });
+        }, signal);
         if (response.status >= 400) {
           // 参数问题：剔除或按上游提示改名后重试，并记住结论，之后不再犯同样的错。
           // 2026-11-19：multipart 也参与自愈了。以前 FormData 一律跳过，
@@ -652,6 +780,7 @@ export class ModelClient {
               })
             : undefined;
           if (fix && healed < MAX_PARAM_HEALING_ATTEMPTS) {
+            if (signal?.aborted) throw requestAbortedError();
             healed += 1;
             rememberFix(healKey, fix);
             body = plan.multipart
@@ -669,9 +798,12 @@ export class ModelClient {
         }
         return parse(dialect, response.data, node);
       } catch (error) {
-        if (attempt < this.retries && shouldFailover(error)) {
+        const safeToRetry = op === 'image.generate' ? isImageRetrySafe(error) : shouldFailover(error);
+        if (attempt < this.retries && safeToRetry) {
+          if (signal?.aborted) throw requestAbortedError();
           attempt += 1;
-          if (this.retryDelayMs) await delay(this.retryDelayMs);
+          if (this.retryDelayMs) await delay(this.retryDelayMs, signal);
+          if (signal?.aborted) throw requestAbortedError();
           continue;
         }
         throw error;
@@ -680,9 +812,9 @@ export class ModelClient {
   }
 
   /** 所有真正发出去的请求都从这里过一遍节点并发闸门。 */
-  private gated<T>(nodeIndex: number, task: () => Promise<T>): Promise<T> {
+  private gated<T>(nodeIndex: number, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     // 传解析器而不是当下的数值：请求可能在队列里等很久，期间用户改了上限也要跟着生效。
-    return this.gate.run(nodeIndex, () => this.concurrencyOf(nodeIndex), task);
+    return this.gate.run(nodeIndex, () => this.concurrencyOf(nodeIndex), task, signal);
   }
 
   private concurrencyOf(nodeIndex: number): number {
@@ -709,13 +841,22 @@ export class ModelClient {
    * 其它方言(OpenAI/Anthropic/custom)直接收 http URL,无需下载。
    * 下载失败时保留原 URL(让上游报错,至少有明确错误信息)。
    */
-  private async resolveImageUrls(nodeIndex: number, model: string, imageUrls: string[] | undefined, timeoutMs?: number): Promise<string[]> {
+  private async resolveImageUrls(
+    nodeIndex: number,
+    model: string,
+    imageUrls: string[] | undefined,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
     if (!Array.isArray(imageUrls) || !imageUrls.length) return imageUrls || [];
     const idx = this.resolveIndex(nodeIndex);
-    const node = this.nodes[idx];
-    if (!node) return imageUrls;
-    const dialect = dialectFor(node, model);
-    if (dialect.id !== 'gemini') return imageUrls;
+    const candidateIndexes = [idx, ...this.failoverCandidates(idx, model)];
+    const hasGeminiCandidate = candidateIndexes.some((candidateIndex) => {
+      const candidate = this.nodes[candidateIndex];
+      return Boolean(candidate && dialectFor(candidate, model).id === 'gemini');
+    });
+    if (!hasGeminiCandidate) return imageUrls;
+    if (signal?.aborted) throw requestAbortedError();
     // Gemini: 把 http(s):// URL 下载为 data: base64,非 http 的(data:/base64:/file:)原样保留。
     const needsDownload = imageUrls.some((u) => /^https?:\/\//i.test(String(u || '')));
     if (!needsDownload) return imageUrls;
@@ -725,7 +866,7 @@ export class ModelClient {
       if (!u) continue;
       if (!/^https?:\/\//i.test(u)) { resolved.push(u); continue; }
       try {
-        const image = await resolveImageBytes(u, globalThis.fetch, { timeoutMs });
+        const image = await resolveImageBytes(u, globalThis.fetch, { timeoutMs, signal });
         resolved.push(`data:${image.mimeType};base64,${Buffer.from(image.bytes).toString('base64')}`);
       } catch (error) {
         if (error instanceof ModelError && error.category === 'timeout') throw error;
@@ -756,8 +897,64 @@ export function createModelClient(options: ModelClientOptions): ModelClient {
 }
 
 function clampImageCount(count: number | undefined, max?: number): number {
-  const ceiling = Math.max(1, Math.trunc(max ?? 16));
-  return Math.min(ceiling, Math.max(1, Math.trunc(count ?? 1)));
+  const limit = Number(max ?? 16);
+  const ceiling = Number.isFinite(limit) ? Math.min(16, Math.max(1, Math.trunc(limit))) : 16;
+  const value = Number(count ?? 1);
+  return Number.isFinite(value) ? Math.min(ceiling, Math.max(1, Math.trunc(value))) : 1;
+}
+
+class PartialImageGenerationError extends Error {
+  readonly result: ImageResult;
+  readonly originalError: unknown;
+
+  constructor(originalError: unknown, result: ImageResult) {
+    super(originalError instanceof Error ? originalError.message : String(originalError));
+    this.name = 'PartialImageGenerationError';
+    this.originalError = originalError;
+    this.result = result;
+  }
+}
+
+function partialImageResult(error: unknown): ImageResult | undefined {
+  return error instanceof PartialImageGenerationError ? error.result : undefined;
+}
+
+function unwrapPartialImageError(error: unknown): unknown {
+  return error instanceof PartialImageGenerationError ? error.originalError : error;
+}
+
+/** Combining results from separate endpoints must not leak a provider-scoped
+ * CloudBase session/history into the response for images from another node. */
+function combineImageResults(previous: ImageResult | undefined, next: ImageResult): ImageResult {
+  if (!previous) return next;
+  return {
+    images: [...previous.images, ...next.images].map((image, index) => ({ ...image, index })),
+    raw: [previous.raw, next.raw],
+    ...((next.status ?? previous.status) !== undefined ? { status: next.status ?? previous.status } : {}),
+    ...(previous.partial || next.partial ? { partial: true } : {}),
+  };
+}
+
+function withoutImageSession(result: ImageResult): ImageResult {
+  const { session: _session, assembledHistory: _history, ...portable } = result;
+  return portable;
+}
+
+function requestAbortedError(): ModelError {
+  return new ModelError('Model request was cancelled', { category: 'cancelled', retryable: false, code: 'request_aborted' });
+}
+
+function isImageRetrySafe(error: unknown): boolean {
+  return error instanceof ModelError && error.status === 429 && error.retryable;
+}
+
+/** Only explicit provider rejections are safe to send to another generator.
+ * Timeouts, transport resets and 5xx responses may arrive after generation has
+ * started, so replaying those requests can create duplicate paid images. */
+function isImageFailoverSafe(error: unknown): boolean {
+  if (!(error instanceof ModelError)) return false;
+  if (error.code === 'dialect_unsupported' || error.code === 'capability_unsupported') return true;
+  return [401, 403, 404, 405, 415, 422, 429].includes(Number(error.status || 0));
 }
 
 function applySizeProfile(req: { size?: string }, profile: { supportsSize?: boolean; sizes?: string[] }): void {
@@ -836,8 +1033,27 @@ function errorFromResponse(response: HttpResponse): ModelError {
   });
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(requestAbortedError());
+  const duration = Math.max(0, Math.trunc(ms));
+  if (!duration) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(requestAbortedError());
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, duration);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+  });
 }
 
 

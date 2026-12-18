@@ -6,16 +6,48 @@ import { buildGeminiThinkingConfig } from './reasoning.js';
 
 const OPS: ModelOperation[] = ['chat', 'vision', 'interrogate', 'image.generate', 'image.edit'];
 
-function headers(node: ModelNode): Record<string, string> {
+function inferenceBase(node: ModelNode): string {
+  return String(node.inferenceBaseUrl || node.baseUrl || '').trim();
+}
+
+function isVertexEndpoint(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'aiplatform.googleapis.com' || host.endsWith('.aiplatform.googleapis.com');
+  } catch {
+    return false;
+  }
+}
+
+function hasAuthHeader(headers: Record<string, string>): boolean {
+  return Object.keys(headers).some((key) => {
+    const normalized = key.toLowerCase();
+    return normalized === 'authorization' || normalized === 'x-goog-api-key' || normalized === 'api-key';
+  });
+}
+
+function headers(node: ModelNode, baseUrl = inferenceBase(node)): Record<string, string> {
   const out: Record<string, string> = { 'Content-Type': 'application/json', ...(node.headers || {}) };
-  if (node.apiKey && !Object.keys(out).some((key) => key.toLowerCase() === 'x-goog-api-key')) out['x-goog-api-key'] = node.apiKey;
+  // Keep user-supplied auth headers, including differently-cased names.
+  // Vertex uses OAuth bearer auth; this only formats an already supplied
+  // node.apiKey and does not introduce service-account/token discovery.
+  if (node.apiKey && !hasAuthHeader(out)) {
+    if (isVertexEndpoint(baseUrl)) out.Authorization = `Bearer ${node.apiKey}`;
+    else out['x-goog-api-key'] = node.apiKey;
+  }
   return out;
 }
 
 function imageToPart(url: string): unknown {
   const raw = String(url || '');
-  const m = raw.match(/^data:([^;]+);base64,(.*)$/i);
-  if (m) return { inlineData: { mimeType: m[1], data: m[2] } };
+  const m = raw.match(/^data:([^,]*);base64,(.*)$/is);
+  if (m) {
+    const mimeType = String(m[1].split(';', 1)[0] || 'image/png').trim() || 'image/png';
+    return { inlineData: { mimeType, data: m[2] } };
+  }
+  if (raw.toLowerCase().startsWith('base64://')) {
+    return { inlineData: { mimeType: 'image/png', data: raw.slice('base64://'.length) } };
+  }
   return { fileData: { fileUri: raw } };
 }
 
@@ -41,8 +73,55 @@ function buildContents(messages: Array<{ role: string; content: unknown }>): { s
   return { systemInstruction: systemParts.length ? { parts: [{ text: systemParts.join('\n\n') }] } : undefined, contents };
 }
 
+function normalizeModelPath(model: string): string {
+  let value = String(model || '').trim().replace(/^\/+/, '');
+  value = value.replace(/^models\//i, '');
+  value = value.replace(/:generatecontent$/i, '');
+  return value.split('/').filter(Boolean).map((part) => encodeURIComponent(part)).join('/');
+}
+
+function pathOf(baseUrl: string): string {
+  try { return new URL(baseUrl).pathname.replace(/\/+$/, ''); } catch { return baseUrl.replace(/[?#].*$/, '').replace(/\/+$/, ''); }
+}
+
+function endsWithGenerateContent(baseUrl: string): boolean {
+  return /:generatecontent$/i.test(pathOf(baseUrl));
+}
+
+function appendPathSuffix(baseUrl: string, suffix: string): string {
+  const queryAt = String(baseUrl).search(/[?#]/);
+  if (queryAt < 0) return `${baseUrl}${suffix}`;
+  return `${baseUrl.slice(0, queryAt)}${suffix}${baseUrl.slice(queryAt)}`;
+}
+
 function generateContentUrl(node: ModelNode, model: string): string {
-  return joinUrl(node.baseUrl, `/v1beta/models/${encodeURIComponent(model)}:generateContent`);
+  const baseUrl = inferenceBase(node);
+  if (endsWithGenerateContent(baseUrl)) return baseUrl;
+
+  const modelPath = normalizeModelPath(model);
+  if (!modelPath) throw new ModelError('Gemini: model id is empty', { category: 'validation', retryable: false, code: 'missing_model' });
+
+  const vertex = isVertexEndpoint(baseUrl);
+  const path = pathOf(baseUrl).toLowerCase();
+  if (vertex) {
+    // Vertex REST requires the full projects/.../locations/.../publishers/...
+    // route. A base ending at the project/location scope receives the Google
+    // publisher segment; a base already ending at models receives only the id.
+    if (/\/publishers\/[^/]+\/models$/i.test(path)) {
+      return joinUrl(baseUrl, `/${modelPath}:generateContent`);
+    }
+    if (/\/publishers\/[^/]+\/models\/[^/]+$/i.test(path)) {
+      return appendPathSuffix(baseUrl, ':generateContent');
+    }
+    const publisherModel = /^publishers\//i.test(modelPath)
+      ? modelPath
+      : `publishers/google/models/${modelPath}`;
+    return joinUrl(baseUrl, `/${publisherModel}:generateContent`);
+  }
+
+  if (/\/models$/i.test(path)) return joinUrl(baseUrl, '/' + modelPath + ':generateContent');
+  if (/\/v1beta$/i.test(path) || /\/v1$/i.test(path)) return joinUrl(baseUrl, '/models/' + modelPath + ':generateContent');
+  return joinUrl(baseUrl, `/v1beta/models/${modelPath}:generateContent`);
 }
 
 /**
@@ -85,7 +164,8 @@ export const geminiDialect: Dialect = {
     } else if (!req.toolSpecs?.length && req.tools) {
       body.tools = req.tools;
     }
-    return { method: 'POST', url: generateContentUrl(node, req.model), headers: headers(node), body };
+    const url = generateContentUrl(node, req.model);
+    return { method: 'POST', url, headers: headers(node, url), body };
   },
   parseChat(data: unknown, context: ChatParseContext = {}): TextResult {
     return parseGeminiChat(data, context);
@@ -99,7 +179,8 @@ export const geminiDialect: Dialect = {
       contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
       generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
     };
-    return { method: 'POST', url: generateContentUrl(node, req.model), headers: headers(node), body };
+    const url = generateContentUrl(node, req.model);
+    return { method: 'POST', url, headers: headers(node, url), body };
   },
   // 图生图/改图：把参考图作为 inlineData 一并送入。
   buildImageEdit(node: ModelNode, req: ImageEditRequest): RequestPlan {
@@ -108,7 +189,8 @@ export const geminiDialect: Dialect = {
       contents: [{ role: 'user', parts }],
       generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
     };
-    return { method: 'POST', url: generateContentUrl(node, req.model), headers: headers(node), body };
+    const url = generateContentUrl(node, req.model);
+    return { method: 'POST', url, headers: headers(node, url), body };
   },
   parseImage(data: unknown): ImageResult {
     const root = asRecord(data);

@@ -4,9 +4,12 @@ import type { BotRouting } from './config-bridge.js';
 import type { ImagePromptPipeline } from './image-pipeline.js';
 import type { WebSearchService } from '../../../packages/search/src/index.js';
 import type { AppConfig } from '../../../packages/config/src/index.js';
+import { dialectFor } from '../../../packages/model/src/index.js';
 import { generateComfyUiImages } from './comfyui.js';
-import { withPurposeFallback, type ModelFallbackController } from './model-fallback.js';
+import { isContentRejectionError, withPurposeFallback, type ModelFallbackController } from './model-fallback.js';
 import { reportExternalTaskFromHandler } from '../../../packages/orchestration/src/external-task-context.js';
+import { toModelNodes } from './config-bridge.js';
+import { delayWithAbort, runWithAbort, throwIfAborted } from './image-abort.js';
 
 /** 把 model 层的图像产物统一成可直接发送/压缩的字符串（url 原样、base64 转 data URL）。 */
 export function artifactToString(artifact: ImageArtifact): string {
@@ -32,7 +35,8 @@ export function videoArtifactsToStrings(result: VideoResult): string[] {
 
 export interface RuntimeDeps {
   chat(req: { model: string; text: string; images?: string[]; videos?: string[]; sessionId?: string; groupId?: string | number; nodeIndex?: number; context?: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: ReasoningEffort; forceSearch?: boolean }): Promise<{ text: string }>;
-  generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; templateId?: string }): Promise<{ images: string[] }>;
+  generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; templateId?: string; sessionId?: string; signal?: AbortSignal }): Promise<{ images: string[]; partial?: boolean }>;
+  clearSession?(sessionId: string): void;
   editImage(req: { model: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string }): Promise<{ images: string[] }>;
   interrogate(req: { model: string; images: string[]; prompt?: string }): Promise<{ text: string }>;
   generateVideo(req: { model: string; prompt: string; imageUrl?: string; imageRole?: 'first-frame' | 'last-frame' | 'reference'; duration?: number; aspectRatio?: string; resolution?: string; promptExpansionMode?: 'disabled' | 'balanced' | 'quality' }): Promise<{ videos: string[] }>;
@@ -55,6 +59,76 @@ export interface ModelDepsOptions {
   /** 联网搜索服务；不传则不注入搜索结果。 */
   search?: WebSearchService;
   logger?: { info(message: string, data?: Record<string, unknown>): void; warn(message: string, data?: Record<string, unknown>): void; error(message: string, data?: Record<string, unknown>): void };
+}
+
+interface CloudBaseImageContext {
+  session?: string;
+  assembledHistory?: unknown[];
+}
+
+interface CloudBaseSessionEntry {
+  accessedAt: number;
+  contexts: Map<string, CloudBaseImageContext>;
+}
+
+const MAX_IMAGE_RETRIES = 3;
+const MAX_CLOUDBASE_SESSIONS = 512;
+const MAX_CLOUDBASE_CONTEXTS_PER_SESSION = 16;
+
+function imageErrorIsCancelledOrUncertain(error: Record<string, unknown>, signal?: AbortSignal): boolean {
+  const category = String(error.category || '').toLowerCase();
+  const code = String(error.code || '').toLowerCase();
+  const name = String(error.name || '').toLowerCase();
+  const message = String(error.message || '');
+  const status = Number(error.status || 0);
+  return Boolean(signal?.aborted)
+    || name === 'aborterror'
+    || category === 'cancelled'
+    || code === 'cancelled'
+    || code.includes('abort')
+    || category === 'timeout'
+    || category === 'network'
+    || status === 408
+    || status >= 500
+    || /etimedout/i.test(code)
+    || /timeout|timed out|incomplete[_ -].*(response|stream)|truncated.*(response|stream)/i.test(`${code} ${message}`);
+}
+
+/** A retry needs an explicit upstream retry marker; network/timeout outcomes are ambiguous. */
+function isSafeImageRetryError(error: unknown, signal?: AbortSignal): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as Record<string, unknown>;
+  if (imageErrorIsCancelledOrUncertain(record, signal)) return false;
+  const status = Number(record.status || 0);
+  if (status === 429) return true;
+  const code = String(record.code || '').toLowerCase();
+  const message = String(record.message || '');
+  return /rate[_ -]?limit|too many requests/i.test(code + ' ' + message);
+}
+
+function isExplicitImagePromptRejection(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || !error || typeof error !== 'object') return false;
+  return !imageErrorIsCancelledOrUncertain(error as Record<string, unknown>, signal)
+    && isContentRejectionError(error);
+}
+
+function isSafeImageFailoverError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (!error || typeof error !== 'object') return false;
+  const record = error as Record<string, unknown>;
+  if (imageErrorIsCancelledOrUncertain(record, signal)) return false;
+  if (isExplicitImagePromptRejection(error, signal)) return true;
+  if (isSafeImageRetryError(error, signal)) return true;
+  // A definite model-not-found response can be routed to a compatible backup.
+  return Number(record.status || 0) === 404;
+}
+
+function imageRetrySettings(config: AppConfig | undefined): { count: number; delayMs: number } {
+  const rawCount = Number(config?.llm?.imageRetryCount);
+  const rawDelay = Number(config?.llm?.imageRetryDelayMs);
+  const count = Number.isFinite(rawCount) ? Math.max(0, Math.min(MAX_IMAGE_RETRIES, Math.trunc(rawCount))) : 0;
+  const delayMs = Number.isFinite(rawDelay) ? Math.max(0, Math.min(30_000, Math.trunc(rawDelay))) : 0;
+  return { count, delayMs };
 }
 
 /**
@@ -86,6 +160,58 @@ export function sanitizeModelImageReferences(images: string[]): { images: string
 
 export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
   const { client, getConfig, getRouting, sessions, chatSystemPrompt, pipeline, fallback, search, logger } = options;
+  const cloudBaseImageSessions = new Map<string, CloudBaseSessionEntry>();
+  const cloudBaseSessionEpochs = new Map<string, number>();
+  const readCloudBaseContext = (sessionId: string | undefined, contextKey: string, ttlMs: number): CloudBaseImageContext | undefined => {
+    if (!sessionId) return undefined;
+    const now = Date.now();
+    if (ttlMs > 0) {
+      for (const [key, value] of cloudBaseImageSessions) {
+        if (now - value.accessedAt > ttlMs) cloudBaseImageSessions.delete(key);
+      }
+    }
+    const entry = cloudBaseImageSessions.get(sessionId);
+    if (!entry) return undefined;
+    entry.accessedAt = now;
+    cloudBaseImageSessions.delete(sessionId);
+    cloudBaseImageSessions.set(sessionId, entry);
+    return entry.contexts.get(contextKey);
+  };
+  const saveCloudBaseContext = (input: {
+    sessionId?: string; contextKey: string; sessionEpoch: number; session?: string; assembledHistory?: unknown[]; ttlMs: number; signal?: AbortSignal;
+  }): void => {
+    if (!input.sessionId || input.signal?.aborted || (!input.session && !Array.isArray(input.assembledHistory))) return;
+    if ((cloudBaseSessionEpochs.get(input.sessionId) || 0) !== input.sessionEpoch) return;
+    const now = Date.now();
+    if (input.ttlMs > 0) {
+      for (const [key, value] of cloudBaseImageSessions) {
+        if (now - value.accessedAt > input.ttlMs) cloudBaseImageSessions.delete(key);
+      }
+    }
+    let entry = cloudBaseImageSessions.get(input.sessionId);
+    if (!entry) { entry = { accessedAt: now, contexts: new Map() }; }
+    const previous = entry.contexts.get(input.contextKey);
+    const next: CloudBaseImageContext = {
+      ...(input.session || previous?.session ? { session: input.session || previous?.session } : {}),
+      ...(Array.isArray(input.assembledHistory) ? { assembledHistory: [...input.assembledHistory] }
+        : previous?.assembledHistory ? { assembledHistory: previous.assembledHistory } : {}),
+    };
+    entry.accessedAt = now;
+    entry.contexts.delete(input.contextKey);
+    entry.contexts.set(input.contextKey, next);
+    while (entry.contexts.size > MAX_CLOUDBASE_CONTEXTS_PER_SESSION) {
+      const oldest = entry.contexts.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      entry.contexts.delete(oldest);
+    }
+    cloudBaseImageSessions.delete(input.sessionId);
+    cloudBaseImageSessions.set(input.sessionId, entry);
+    while (cloudBaseImageSessions.size > MAX_CLOUDBASE_SESSIONS) {
+      const oldest = cloudBaseImageSessions.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      cloudBaseImageSessions.delete(oldest);
+    }
+  };
   return {
     async chat(req) {
       const routing = getRouting();
@@ -94,7 +220,7 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
       const rawImages = (req.images || []).filter(Boolean);
       const sanitizedImages = sanitizeModelImageReferences(rawImages);
       const images = sanitizedImages.images;
-      if (sanitizedImages.dropped > 0) logger?.warn('模型输入图片引 不安全或不可 ，已丢弃', { dropped: sanitizedImages.dropped, total: rawImages.length });
+      if (sanitizedImages.dropped > 0) logger?.warn('模型输入图片引用不安全或不可用，已丢弃', { dropped: sanitizedImages.dropped, total: rawImages.length });
       const videos = (req.videos || []).filter(Boolean);
       // 群聊上下文：@bot 时拉取的最近群聊记录，作为 system 前置注入，让 bot 知道在聊什么。
       const contextSystem = req.context
@@ -178,6 +304,24 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
     async generateImages(req) {
       const routing = getRouting();
       const cfg = getConfig?.();
+      throwIfAborted(req.signal);
+      const retrySettings = imageRetrySettings(cfg);
+      const withImageRetries = async <T>(operation: () => Promise<T>): Promise<T> => {
+        for (let attempt = 0; ; attempt += 1) {
+          throwIfAborted(req.signal);
+          try {
+            return await runWithAbort(operation, req.signal);
+          } catch (error) {
+            if (attempt >= retrySettings.count || !isSafeImageRetryError(error, req.signal)) throw error;
+            logger?.warn('生图遇到明确可重试的上游错误，将按配置重试', {
+              attempt: attempt + 1, maxRetries: retrySettings.count, delayMs: retrySettings.delayMs,
+              status: Number((error as { status?: unknown })?.status || 0) || undefined,
+              code: String((error as { code?: unknown })?.code || '').slice(0, 80) || undefined,
+            });
+            await delayWithAbort(retrySettings.delayMs, req.signal);
+          }
+        }
+      };
       const imageNode = cfg?.llm.apiKeys?.[routing.imageNodeIndex];
       const comfyConfig = imageNode?.comfyui;
       logger?.info('生图节点路由', {
@@ -196,37 +340,73 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
           width: req.width,
           height: req.height,
           timeoutMs: cfg?.llm.imageTimeoutMs,
+          signal: req.signal,
         });
-        return { images: artifactsToStrings(result) };
+        return { images: artifactsToStrings(result), partial: result.partial };
       }
       let prompt = req.prompt;
       if (pipeline) {
-        try { prompt = await pipeline.prepare({ prompt: req.prompt, templateId: req.templateId }); }
-        catch { prompt = req.prompt; }
+        try { prompt = await runWithAbort(() => pipeline.prepare({ prompt: req.prompt, templateId: req.templateId, signal: req.signal }), req.signal); }
+        catch (error) {
+          if (req.signal?.aborted) throw error;
+          prompt = req.prompt;
+        }
       }
       // P2 接入点：purpose = 'image'（常量显式，不靠位置推断）。
       // 请求级首调走状态机（主失败 → 立即切备重试本次）；安全改写重试属修复类调用 → turn=false（follow 当前档位，不再切不再计数）。
       // ComfyUI 分支（profileId 语义）不经此包装——它的参数转化另有 purpose = 'comfyui'。
+      const modelNodes = cfg ? toModelNodes(cfg) : [];
+      const cloudBaseContextFor = (nodeIndex: number, model: string) => {
+        let effectiveIndex = nodeIndex;
+        let node = modelNodes[effectiveIndex];
+        if (!node || node.enabled === false || !String(node.baseUrl || '').trim()) {
+          effectiveIndex = modelNodes.findIndex((candidate) => candidate.enabled !== false && String(candidate.baseUrl || '').trim());
+          node = modelNodes[effectiveIndex];
+        }
+        if (!req.sessionId || !node || dialectFor(node, model).id !== 'cloudbase') {
+          return { contextKey: '', context: undefined as CloudBaseImageContext | undefined };
+        }
+        const contextKey = [effectiveIndex, model, node.baseUrl || '', node.credentialFingerprint || ''].join('\u001f');
+        const ttlMinutes = Math.max(0, Number(cfg?.llm?.sessionTtlMinutes) || 0);
+        const context = readCloudBaseContext(req.sessionId, contextKey, ttlMinutes * 60_000);
+        return { contextKey, context };
+      };
+      const generateAtNode = async (target: { nodeIndex: number; model: string }, content: string): Promise<ImageResult> => {
+        throwIfAborted(req.signal);
+        const sessionEpoch = req.sessionId ? (cloudBaseSessionEpochs.get(req.sessionId) || 0) : 0;
+        const cloudBase = cloudBaseContextFor(target.nodeIndex, target.model);
+        const result = await client.generateImages(target.nodeIndex, {
+          model: target.model, prompt: content, size: req.size, count: req.count, quality: req.quality,
+          ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
+          ...(req.signal ? { signal: req.signal } : {}),
+          ...(cloudBase.context?.session ? { session: cloudBase.context.session } : {}),
+          ...(cloudBase.context?.assembledHistory !== undefined ? { assembledHistory: cloudBase.context.assembledHistory } : {}),
+        });
+        if (cloudBase.contextKey) {
+          const ttlMinutes = Math.max(0, Number(cfg?.llm?.sessionTtlMinutes) || 0);
+          saveCloudBaseContext({
+            sessionId: req.sessionId, contextKey: cloudBase.contextKey, session: result.session,
+            assembledHistory: result.assembledHistory, ttlMs: ttlMinutes * 60_000, sessionEpoch, signal: req.signal,
+          });
+        }
+        return result;
+      };
       const callGenerate = (content: string, turn: boolean) => fallback
         ? withPurposeFallback(fallback, 'image',
             { nodeIndex: routing.imageNodeIndex, model: req.model },
-            (target) => client.generateImages(target.nodeIndex, {
-              model: target.model, prompt: content, size: req.size, count: req.count, quality: req.quality,
-              ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
-            }),
-            { turn })
-        : client.generateImages(routing.imageNodeIndex, {
-            model: req.model, prompt: content, size: req.size, count: req.count, quality: req.quality,
-            ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
-          });
+            (target) => generateAtNode(target, content),
+            { turn, shouldFailover: (error) => isSafeImageFailoverError(error, req.signal) })
+        : generateAtNode({ nodeIndex: routing.imageNodeIndex, model: req.model }, content);
       try {
-        const res = await callGenerate(prompt, true);
+        const res = await withImageRetries(() => callGenerate(prompt, true));
+        if (res.partial) logger?.warn('生图接口返回部分成功结果，保留已生成图片且不重复提交整批', { model: req.model, imageCount: res.images.length });
         return { images: artifactsToStrings(res) };
       } catch (error) {
-        if (pipeline) {
-          const safe = await pipeline.safeRewrite(prompt);
+        if (pipeline && isExplicitImagePromptRejection(error, req.signal)) {
+          const safe = await pipeline.safeRewrite(prompt, req.signal);
           if (safe && safe.trim() && safe !== prompt) {
-            const res = await callGenerate(safe, false);
+            const res = await withImageRetries(() => callGenerate(safe, false));
+            if (res.partial) logger?.warn('安全改写后的生图仅返回部分结果，不再提交整批重试', { model: req.model, imageCount: res.images.length });
             return { images: artifactsToStrings(res) };
           }
         }
@@ -254,6 +434,11 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
         ? await withPurposeFallback(fallback, 'edit', { nodeIndex: routing.editNodeIndex, model: req.model }, editCall)
         : await editCall({ nodeIndex: routing.editNodeIndex, model: req.model });
       return { images: artifactsToStrings(res) };
+    },
+    clearSession(sessionId) {
+      const key = String(sessionId);
+      cloudBaseSessionEpochs.set(key, (cloudBaseSessionEpochs.get(key) || 0) + 1);
+      cloudBaseImageSessions.delete(key);
     },
     async interrogate(req) {
       const routing = getRouting();

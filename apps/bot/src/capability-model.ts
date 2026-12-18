@@ -41,6 +41,7 @@ export class ModelCapabilityHandler implements CapabilityHandler {
     const text = String(args.prompt || invocation.request.text || '');
     return {
       text,
+      ...(invocation.signal ? { signal: invocation.signal } : {}),
       images,
       chatType: invocation.request.chat.type,
       featureContext: {
@@ -107,11 +108,11 @@ export class ModelCapabilityHandler implements CapabilityHandler {
     return {
       jobId: invocation.plan.planId,
       stepId: invocation.step.id,
-      status: result.handled ? 'success' : 'failed',
+      status: result.handled ? (result.partial ? 'partial' : 'success') : 'failed',
       outputs,
       error: result.handled ? undefined : result.decision?.reason,
       retryable: false,
-      diagnostics: { modelKind: result.kind, source: result.decision?.source },
+      diagnostics: { modelKind: result.kind, source: result.decision?.source, ...(result.partial ? { partial: true, returnedImages: result.images?.length || 0, detail: 'Image provider returned a partial result; no whole-batch retry was submitted.' } : {}) },
     };
   }
 }
