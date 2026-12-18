@@ -2,6 +2,7 @@ import { ModelError, type ChatParseContext, type ChatRequest, type Dialect, type
 import { asRecord, joinUrl } from './shared.js';
 import { anthropicToolAdapter, hasToolMessages, toAnthropicMessages, type ProviderToolMessage } from '../../../provider-tools/src/index.js';
 import { applyJsonFallbackParse, jsonFallbackRequestMessages, nativeResult, normalizeToolChoice, requestToolNames, resolveToolProtocol } from './tool-support.js';
+import { buildAnthropicReasoning, hasForcedToolChoice } from './reasoning.js';
 
 const OPS: ModelOperation[] = ['chat', 'vision', 'interrogate'];
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -53,9 +54,12 @@ export const anthropicDialect: Dialect = {
       : hasToolMessages(req.messages as unknown as Array<Record<string, unknown>>)
         ? toAnthropicMessages(req.messages as ProviderToolMessage[], { toolNames })
         : splitMessages(req.messages);
-    const body: Record<string, unknown> = { model: req.model, max_tokens: req.maxTokens ?? 1024, messages };
+    const maxTokens = req.maxTokens ?? 1024;
+    const body: Record<string, unknown> = { model: req.model, max_tokens: maxTokens, messages };
     if (system) body.system = system;
     if (req.temperature !== undefined) body.temperature = req.temperature;
+    const reasoning = buildAnthropicReasoning(req.model, req.reasoningEffort, maxTokens, hasForcedToolChoice(req.toolChoice));
+    if (reasoning) Object.assign(body, reasoning);
     if (protocol === 'native') {
       body.tools = anthropicToolAdapter.buildTools(req.toolSpecs || [], { toolNames });
       const choice = normalizeToolChoice(req.toolChoice);
@@ -77,7 +81,10 @@ export const anthropicDialect: Dialect = {
         return m ? { type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } } : { type: 'image', source: { type: 'url', url } };
       }),
     ];
-    const body: Record<string, unknown> = { model: req.model, max_tokens: req.maxTokens ?? 1024, messages: [{ role: 'user', content }] };
+    const maxTokens = req.maxTokens ?? 1024;
+    const body: Record<string, unknown> = { model: req.model, max_tokens: maxTokens, messages: [{ role: 'user', content }] };
+    const reasoning = buildAnthropicReasoning(req.model, req.reasoningEffort, maxTokens);
+    if (reasoning) Object.assign(body, reasoning);
     return { method: 'POST', url: joinUrl(node.baseUrl, '/v1/messages'), headers: headers(node), body };
   },
 };

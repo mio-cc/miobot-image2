@@ -1,0 +1,188 @@
+import {
+  ModelError,
+  type ChatParseContext,
+  type ChatRequest,
+  type CloudBaseImageOptions,
+  type Dialect,
+  type ImageArtifact,
+  type ImageEditRequest,
+  type ImageGenerationRequest,
+  type ImageResult,
+  type ModelNode,
+  type ModelOperation,
+  type RequestPlan,
+  type TextResult,
+  type VisionRequest,
+} from '../ports.js';
+import { asRecord, assertNoTopLevelError, bearerHeaders, joinUrl } from './shared.js';
+
+const CLOUD_BASE_IMAGE_PATH = '/cloudbase/wand/hunyuan-image/v35-generation';
+const OPS: ModelOperation[] = ['image.generate', 'image.edit'];
+
+type CloudBaseContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+interface CloudBaseImageRequestBody {
+  model: string;
+  messages: Array<{ role: 'user'; content: CloudBaseContentPart[] }>;
+  size?: string;
+  session?: string;
+  seed?: number;
+  generate_max_pixels?: number;
+  resize_max_pixels?: number;
+  footnote?: boolean;
+  use_search_tool?: boolean;
+}
+
+/**
+ * `cloudbase/` is a routing prefix used by this project. CloudBase itself
+ * receives the model id after the prefix; an ordinary model id is preserved.
+ */
+export function stripCloudBaseModelPrefix(model: string): string {
+  const value = String(model || '').trim();
+  const stripped = value.replace(/^cloudbase\//i, '').trim();
+  return stripped || value;
+}
+
+function unsupported(operation: string): never {
+  throw new ModelError(`CloudBase dialect does not support ${operation}`, {
+    category: 'validation',
+    retryable: false,
+    code: 'unsupported_operation',
+  });
+}
+
+function applyImageOptions(
+  body: CloudBaseImageRequestBody,
+  options: CloudBaseImageOptions & { size?: string },
+): void {
+  if (options.size !== undefined) body.size = options.size;
+  if (options.session !== undefined) body.session = options.session;
+  if (options.seed !== undefined) body.seed = options.seed;
+  if (options.generateMaxPixels !== undefined) body.generate_max_pixels = options.generateMaxPixels;
+  if (options.resizeMaxPixels !== undefined) body.resize_max_pixels = options.resizeMaxPixels;
+  if (options.footnote !== undefined) body.footnote = options.footnote;
+  if (options.useSearchTool !== undefined) body.use_search_tool = options.useSearchTool;
+}
+
+function buildBody(
+  req: ImageGenerationRequest | ImageEditRequest,
+  images: string[] = [],
+): CloudBaseImageRequestBody {
+  const content: CloudBaseContentPart[] = [{ type: 'text', text: req.prompt }];
+  for (const image of images) {
+    const url = String(image || '').trim();
+    if (url) content.push({ type: 'image_url', image_url: { url } });
+  }
+  const body: CloudBaseImageRequestBody = {
+    model: stripCloudBaseModelPrefix(req.model),
+    messages: [{ role: 'user', content }],
+  };
+  applyImageOptions(body, req);
+  return body;
+}
+
+function buildImagePlan(node: ModelNode, body: CloudBaseImageRequestBody): RequestPlan {
+  const baseUrl = String(node.inferenceBaseUrl || node.baseUrl || '').trim();
+  let url: string;
+  try {
+    const parsed = new URL(baseUrl);
+    const route = CLOUD_BASE_IMAGE_PATH.toLowerCase();
+    url = parsed.pathname.toLowerCase().replace(/\/+$/, '').endsWith(route)
+      ? baseUrl
+      : joinUrl(baseUrl, CLOUD_BASE_IMAGE_PATH);
+  } catch {
+    url = joinUrl(baseUrl, CLOUD_BASE_IMAGE_PATH);
+  }
+  return {
+    method: 'POST',
+    url,
+    headers: bearerHeaders(node.apiKey, node.headers),
+    body,
+  };
+}
+
+function stringOrUndefined(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  return text || undefined;
+}
+
+function artifactFromValue(value: string, index: number, mimeType?: string): ImageArtifact | undefined {
+  const text = value.trim();
+  if (!text) return undefined;
+
+  const dataUrl = text.match(/^data:([^;,]+);base64,(.*)$/is);
+  if (dataUrl) {
+    return { kind: 'base64', data: dataUrl[2], mimeType: mimeType || dataUrl[1], index };
+  }
+  if (text.startsWith('base64://')) {
+    return { kind: 'base64', data: text.slice('base64://'.length), mimeType, index };
+  }
+  if (/^(?:https?|blob):\/\//i.test(text)) return { kind: 'url', data: text, mimeType, index };
+  return { kind: 'base64', data: text, mimeType, index };
+}
+
+function parseImageValue(value: unknown, index: number): ImageArtifact | undefined {
+  if (typeof value === 'string') return artifactFromValue(value, index);
+  const image = asRecord(value);
+  const nestedUrl = asRecord(image.image_url);
+  const mimeType = stringOrUndefined(image.mime_type ?? image.mimeType)
+    || stringOrUndefined(nestedUrl.mime_type ?? nestedUrl.mimeType);
+  const url = stringOrUndefined(image.url) || stringOrUndefined(nestedUrl.url);
+  if (url) return artifactFromValue(url, index, mimeType);
+  const base64 = stringOrUndefined(image.base64);
+  if (base64) return artifactFromValue(base64, index, mimeType);
+  const data = stringOrUndefined(image.data);
+  return data ? artifactFromValue(data, index, mimeType) : undefined;
+}
+
+/** Parse CloudBase choices[0].delta.image.{url,base64,data}. */
+export function parseCloudBaseImages(data: unknown): ImageResult {
+  assertNoTopLevelError(data);
+  const root = asRecord(data);
+  const choices = Array.isArray(root.choices) ? root.choices : [];
+  const images: ImageArtifact[] = [];
+
+  for (const choice of choices) {
+    const record = asRecord(choice);
+    const delta = asRecord(record.delta);
+    const rawImage = delta.image ?? record.image;
+    const values = Array.isArray(rawImage) ? rawImage : [rawImage];
+    for (const value of values) {
+      const artifact = parseImageValue(value, images.length);
+      if (artifact) images.push(artifact);
+    }
+  }
+
+  if (!images.length) {
+    throw new ModelError('CloudBase image response missing choices[].delta.image.url/base64/data', {
+      category: 'validation',
+      retryable: false,
+      code: 'empty_image_response',
+    });
+  }
+  return { images, raw: data };
+}
+
+export const cloudbaseDialect: Dialect = {
+  id: 'cloudbase',
+  supports: (operation) => OPS.includes(operation),
+  buildChat(_node: ModelNode, _req: ChatRequest): RequestPlan {
+    return unsupported('chat');
+  },
+  parseChat(_data: unknown, _context?: ChatParseContext): TextResult {
+    return unsupported('chat');
+  },
+  buildVision(_node: ModelNode, _req: VisionRequest): RequestPlan {
+    return unsupported('vision');
+  },
+  buildImageGeneration(node: ModelNode, req: ImageGenerationRequest): RequestPlan {
+    return buildImagePlan(node, buildBody(req));
+  },
+  buildImageEdit(node: ModelNode, req: ImageEditRequest): RequestPlan {
+    return buildImagePlan(node, buildBody(req, req.images));
+  },
+  parseImage: parseCloudBaseImages,
+};

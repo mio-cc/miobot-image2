@@ -2,6 +2,7 @@ import { ModelError, type ChatParseContext, type ChatRequest, type Dialect, type
 import { asRecord, joinUrl } from './shared.js';
 import { geminiToolAdapter, hasToolMessages, toGeminiContents, type ProviderToolMessage } from '../../../provider-tools/src/index.js';
 import { applyJsonFallbackParse, jsonFallbackRequestMessages, nativeResult, normalizeToolChoice, requestToolNames, resolveToolProtocol } from './tool-support.js';
+import { buildGeminiThinkingConfig } from './reasoning.js';
 
 const OPS: ModelOperation[] = ['chat', 'vision', 'interrogate', 'image.generate', 'image.edit'];
 
@@ -60,6 +61,8 @@ export const geminiDialect: Dialect = {
     const generationConfig: Record<string, unknown> = {};
     if (req.maxTokens !== undefined) generationConfig.maxOutputTokens = req.maxTokens;
     if (req.temperature !== undefined) generationConfig.temperature = req.temperature;
+    const thinkingConfig = buildGeminiThinkingConfig(req.model, req.reasoningEffort);
+    if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
     if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
     if (protocol === 'native') {
       body.tools = geminiToolAdapter.buildTools(req.toolSpecs || [], { toolNames });
@@ -74,7 +77,7 @@ export const geminiDialect: Dialect = {
     return parseGeminiChat(data, context);
   },
   buildVision(node: ModelNode, req: VisionRequest): RequestPlan {
-    return this.buildChat!(node, { model: req.model, messages: [{ role: 'user', content: [{ type: 'text', text: req.prompt }, ...req.imageUrls.map((url) => ({ type: 'image_url', image_url: { url } }))] }], maxTokens: req.maxTokens });
+    return this.buildChat!(node, { model: req.model, messages: [{ role: 'user', content: [{ type: 'text', text: req.prompt }, ...req.imageUrls.map((url) => ({ type: 'image_url', image_url: { url } }))] }], maxTokens: req.maxTokens, reasoningEffort: req.reasoningEffort });
   },
   // Gemini 原生生图：generateContent + responseModalities，输出在 candidates[].content.parts[].inlineData。
   buildImageGeneration(node: ModelNode, req: ImageGenerationRequest): RequestPlan {

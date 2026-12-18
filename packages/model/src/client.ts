@@ -11,14 +11,17 @@ import { NodeConcurrencyGate } from './gate.js';
 import { buildMultipartImageEdit, resolveImageBytes, type ResolvedImage } from './dialects/multipart.js';
 import { anthropicDialect } from './dialects/anthropic.js';
 import { customDialect } from './dialects/custom.js';
+import { cloudbaseDialect } from './dialects/cloudbase.js';
 import { falDialect } from './dialects/fal.js';
 import { geminiDialect } from './dialects/gemini.js';
 import { huggingFaceDialect } from './dialects/huggingface.js';
 import { openAiDialect } from './dialects/openai.js';
+import { responsesDialect } from './dialects/responses.js';
 import { defaultFetchTransport } from './transport.js';
 import { buildOpenAiVideoStatus } from './dialects/shared.js';
 import { parseContextForRequest } from './dialects/tool-support.js';
 import { classifyProviderResponse } from './provider-errors.js';
+import { detectDialect } from './dialect-detection.js';
 import {
   ModelError,
   type ChatRequest,
@@ -47,15 +50,35 @@ const MAX_PARAM_HEALING_ATTEMPTS = 3;
 
 const DIALECTS: Record<ProviderDialect, Dialect> = {
   openai: openAiDialect,
+  responses: responsesDialect,
   anthropic: anthropicDialect,
   gemini: geminiDialect,
   huggingface: huggingFaceDialect,
   custom: customDialect,
   fal: falDialect,
+  cloudbase: cloudbaseDialect,
 };
 
-export function dialectFor(node: ModelNode): Dialect {
-  return DIALECTS[node.dialect || 'openai'] || openAiDialect;
+type DialectDetectionNode = ModelNode & {
+  provider?: string;
+  /** 装配层保留默认 `dialect: openai` 的旧语义，同时标出它是否真由用户指定。 */
+  __dialectExplicit?: boolean;
+  __declaredDialect?: string;
+};
+
+export function dialectFor(node: ModelNode, model = ''): Dialect {
+  const candidate = node as DialectDetectionNode;
+  const declaredDialect = candidate.__dialectExplicit === false
+    ? undefined
+    : candidate.__declaredDialect || candidate.dialect;
+  const detected = detectDialect({
+    dialect: declaredDialect,
+    provider: candidate.provider,
+    url: candidate.inferenceBaseUrl,
+    baseUrl: candidate.baseUrl,
+    model,
+  });
+  return DIALECTS[detected.dialect as ProviderDialect] || openAiDialect;
 }
 
 export interface ModelClientLogger {
@@ -171,13 +194,13 @@ export class ModelClient {
     };
   }
   async vision(nodeIndex: number, req: VisionRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
+    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('vision', nodeIndex, r.model, r.timeoutMs,
       (d, n) => requireBuilder(d, 'buildVision', n, r), ModelClient.withUsage((d, data) => d.parseChat(data)));
   }
   async interrogate(nodeIndex: number, req: InterrogateRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
+    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs);
     const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
     return this.run('interrogate', nodeIndex, r.model, r.timeoutMs,
       (d, n) => requireBuilder(d, 'buildVision', n, { model: r.model, prompt: r.prompt || DEFAULT_INTERROGATE_PROMPT, imageUrls: r.imageUrls, maxTokens: r.maxTokens, timeoutMs: r.timeoutMs }),
@@ -200,7 +223,7 @@ export class ModelClient {
     // 目标节点的并发上限被完全绕过。
     const primary = this.resolveIndex(nodeIndex);
     const node = this.nodes[primary];
-    const dialect = node ? dialectFor(node) : undefined;
+    const dialect = node ? dialectFor(node, shaped.model) : undefined;
 
     // 只有 OpenAI 兼容方言存在 JSON / multipart 之分；其它方言（gemini 原生等）走自己的实现。
     // requestMode 是用户在后台的手动挡：面板上那个下拉框以前对这里完全无效，
@@ -256,7 +279,7 @@ export class ModelClient {
 
     const response = await this.gated(nodeIndex, () => this.transport({ ...plan, timeoutMs: Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs)) }));
     if (response.status >= 400) throw errorFromResponse(response);
-    return requireImageParser(dialectFor(node), response.data);
+    return requireImageParser(dialectFor(node, req.model), response.data);
   }
 
   /**
@@ -290,7 +313,7 @@ export class ModelClient {
     const primary = this.resolveIndex(nodeIndex);
     const node = this.nodes[primary];
     if (!node) throw new ModelError(`节点索引 ${primary} 不存在`, { category: 'validation', retryable: false });
-    const dialect = dialectFor(node);
+    const dialect = dialectFor(node, '');
     const plan = typeof dialect.buildVideoStatus === 'function'
       ? dialect.buildVideoStatus(node, requestId)
       : buildOpenAiVideoStatus(node, requestId);
@@ -335,7 +358,7 @@ export class ModelClient {
       await delay(pollIntervalMs);
       if (Date.now() >= deadline) break;
 
-      const dialect = dialectFor(node);
+      const dialect = dialectFor(node, req.model);
       const plan = typeof dialect.buildVideoStatus === 'function'
         ? dialect.buildVideoStatus(node, requestId)
         : buildOpenAiVideoStatus(node, requestId);
@@ -399,6 +422,10 @@ export class ModelClient {
    * 白名单为空就原样下发（新网关必 400）。现在改成「有契约就 snap、没契约就保守」。
    */
   private shapeImageGeneration(req: ImageGenerationRequest, node?: ModelNode): ImageGenerationRequest {
+    // CloudBase has its own size/options contract. The generic unknown-model
+    // shaper intentionally drops unverified parameters, including `size`;
+    // preserve CloudBase's documented fields and let its dialect whitelist them.
+    if (node && dialectFor(node, req.model).id === 'cloudbase') return { ...req };
     const contract = this.resolveContract(req.model, node);
     const profile = this.registry.profileOf(req.model);
     const { request, shaped } = shapeGenerationRequest(req, contract, {
@@ -421,6 +448,7 @@ export class ModelClient {
 
   /** 改图同理：契约优先，无契约保守（只发 prompt + images）。 */
   private shapeImageEdit(req: ImageEditRequest, node?: ModelNode): ImageEditRequest {
+    if (node && dialectFor(node, req.model).id === 'cloudbase') return { ...req };
     const contract = this.resolveContract(req.model, node);
     const profile = this.registry.profileOf(req.model);
     const { request, shaped } = shapeEditRequest(req, contract, {
@@ -526,7 +554,7 @@ export class ModelClient {
   ): Promise<T> {
     const node = this.nodes[nodeIndex];
     if (!node) throw new ModelError(`节点索引 ${nodeIndex} 不存在`, { category: 'validation', retryable: false });
-    const dialect = dialectFor(node);
+    const dialect = dialectFor(node, model);
     if (!dialect.supports(op)) {
       throw new ModelError(`方言 ${dialect.id} 不支持操作 ${op}`, { category: 'validation', retryable: false, code: 'dialect_unsupported' });
     }
@@ -613,12 +641,12 @@ export class ModelClient {
    * 其它方言(OpenAI/Anthropic/custom)直接收 http URL,无需下载。
    * 下载失败时保留原 URL(让上游报错,至少有明确错误信息)。
    */
-  private async resolveImageUrls(nodeIndex: number, imageUrls: string[] | undefined, timeoutMs?: number): Promise<string[]> {
+  private async resolveImageUrls(nodeIndex: number, model: string, imageUrls: string[] | undefined, timeoutMs?: number): Promise<string[]> {
     if (!Array.isArray(imageUrls) || !imageUrls.length) return imageUrls || [];
     const idx = this.resolveIndex(nodeIndex);
     const node = this.nodes[idx];
     if (!node) return imageUrls;
-    const dialect = dialectFor(node);
+    const dialect = dialectFor(node, model);
     if (dialect.id !== 'gemini') return imageUrls;
     // Gemini: 把 http(s):// URL 下载为 data: base64,非 http 的(data:/base64:/file:)原样保留。
     const needsDownload = imageUrls.some((u) => /^https?:\/\//i.test(String(u || '')));
@@ -758,7 +786,7 @@ export function explainImageRequest(input: {
   contract?: ModelParamContract;
   hints?: ShapeProfileHints;
 }): { body: unknown; url: string; summary: string; snapped: boolean; conservative: boolean; dropped: string[] } {
-  const dialect = dialectFor(input.node);
+  const dialect = dialectFor(input.node, String((input.request as { model?: string }).model || ''));
   // 与真实调用同一套回退：没给契约时用内置档案合成弱契约，完全陌生才保守。
   const contract = input.contract ?? (() => {
     try {

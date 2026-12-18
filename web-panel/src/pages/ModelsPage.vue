@@ -5,7 +5,7 @@ import { useCapabilityStore } from '../stores/capabilities';
 import client, { errorMessage } from '../api/client';
 import ModelPicker from '../components/ModelPicker.vue';
 import FormField from '../components/FormField.vue';
-import { type AppSelectOption } from '../components/AppSelect.vue';
+import AppSelect, { type AppSelectOption } from '../components/AppSelect.vue';
 import NodeCard from '../components/NodeCard.vue';
 import NodeEditDrawer from '../components/NodeEditDrawer.vue';
 import UiCheckbox from '../components/ui/UiCheckbox.vue';
@@ -21,6 +21,13 @@ import { ROLES, isRoleInherit, getRoleNode as getRoleNodeOf, getRoleModel as get
 const configStore = useConfigStore();
 const config = computed(() => configStore.config);
 const capabilityStore = useCapabilityStore();
+
+const reasoningEffortOptions = [
+    { value: 'low', label: 'low' },
+    { value: 'medium', label: 'medium' },
+    { value: 'high', label: 'high' },
+    { value: 'xhigh', label: 'xhigh' },
+];
 
 /* ── 视图切换 ── */
 const view = ref<'nodes' | 'roles'>('roles');
@@ -448,6 +455,12 @@ onMounted(() => { void capabilityStore.refresh(); });
               @update:model="(v: string) => setMainBinding(config, mainModel.nodeIndex, v)"
             />
           </div>
+        </div>
+
+        <div class="border-t border-[color:var(--accent-line)] bg-[color:var(--page)] px-5 py-3">
+          <FormField label="Agent 推理强度" hint="agent.reasoningEffort · Agent 主对话模型请求使用的默认推理强度">
+            <AppSelect v-model="config.agent.reasoningEffort" :options="reasoningEffortOptions" />
+          </FormField>
         </div>
 
         <!-- 第二模型（备用）胶囊（P2 折叠化）：与用途行同款交互，12 行视觉一致。

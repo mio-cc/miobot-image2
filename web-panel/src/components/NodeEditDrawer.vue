@@ -36,11 +36,14 @@ const NODE_KINDS = [
     { value: 'comfyui', label: 'ComfyUI 独立节点' },
 ];
 const PROVIDERS = [
-    { value: '', label: 'openai' },
+    { value: '', label: '自动检测（推荐）' },
+    { value: 'openai', label: 'openai · Chat Completions' },
+    { value: 'responses', label: 'openai · Responses' },
     { value: 'anthropic', label: 'anthropic' },
     { value: 'gemini', label: 'gemini' },
     { value: 'huggingface', label: 'huggingface' },
     { value: 'custom', label: 'custom' },
+    { value: 'cloudbase', label: 'CloudBase Hy-Image' },
     // fal.ai：URL 是「模型 id 即路径」、鉴权是 Key 前缀、出参是 images[]-
     // 换成 openai 会把请求打到 /images/generations 并被打回（线上时测 2026-11-19）。
     { value: 'fal', label: 'fal' },
@@ -152,7 +155,7 @@ onBeforeUnmount(() => {
             </div>
 
             <FormField label="协议方言"
-              :hint="isComfyui ? 'ComfyUI 节点固定使用 custom 方言' : '决定端点/请求体形态与原生 tool calling 适配：openai/anthropic/gemini 用原生工具调用，其余自动 JSON fallback'">
+              :hint="isComfyui ? 'ComfyUI 节点固定使用 custom 方言' : '自动检测会根据 provider、URL 和模型名选择协议；手动选择后优先使用该协议。'">
               <AppSelect :model-value="providerValue" :options="PROVIDERS" :disabled="isComfyui" @update:model-value="!isComfyui && (node.provider = String($event))" />
             </FormField>
 

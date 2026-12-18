@@ -10,7 +10,13 @@ export function trimTrailingSlash(value: string): string {
 }
 
 export function joinUrl(baseUrl: string, path: string): string {
-  return `${trimTrailingSlash(baseUrl)}${path.startsWith('/') ? path : `/${path}`}`;
+  const base = trimTrailingSlash(baseUrl);
+  const suffix = path.startsWith('/') ? path : `/${path}`;
+  const queryAt = base.search(/[?#]/);
+  const basePath = queryAt < 0 ? base : base.slice(0, queryAt);
+  const query = queryAt < 0 ? '' : base.slice(queryAt);
+  if (basePath.toLowerCase().endsWith(suffix.toLowerCase())) return base;
+  return `${basePath}${suffix}${query}`;
 }
 
 export function bearerHeaders(apiKey?: string, extra: Record<string, string> = {}): Record<string, string> {

@@ -1,5 +1,5 @@
 import { createCanvasService, CanvasStore, InMemoryAssetStore, type AssetStore, type StoredAsset, type CanvasGenerator, type CanvasService, type GenerationArtifact } from '../../../packages/canvas-service/src/index.js';
-import { createModelClient, createReloadableRegistry, type CapabilityOverride, type CapabilityRegistry, type ImageArtifact, type ImageResult, type ModelClient, type ModelOperation } from '../../../packages/model/src/index.js';
+import { createModelClient, createReloadableRegistry, detectDialect, type CapabilityOverride, type CapabilityRegistry, type ImageArtifact, type ImageResult, type ModelClient, type ModelNode, type ModelOperation, type ProviderDialect } from '../../../packages/model/src/index.js';
 import type { AppConfig } from '../../../packages/config/src/index.js';
 import type { PackageDescriptor } from '@miobot-v2/shared';
 import fs from 'node:fs';
@@ -135,14 +135,38 @@ export function createCanvasApp(options: CanvasAppOptions): CanvasApp {
 }
 
 /** 画布节点表：与 bot 一致从 llm.apiKeys 取(方言默认 openai，可被 provider/dialect 覆盖)。 */
-function toModelNodes(cfg: AppConfig) {
-  const known = ['openai', 'anthropic', 'gemini', 'huggingface', 'custom'];
+function toModelNodes(cfg: AppConfig): ModelNode[] {
+  type MappedModelNode = ModelNode & { provider?: string; __dialectExplicit?: boolean; __declaredDialect?: string };
   return (cfg.llm?.apiKeys || []).map((node) => {
     const raw = node as unknown as Record<string, unknown>;
-    const explicit = String(raw.dialect || '').trim().toLowerCase();
-    const provider = String(raw.provider || '').trim().toLowerCase();
-    const dialect = (known.includes(explicit) ? explicit : known.includes(provider) ? provider : 'openai') as 'openai' | 'anthropic' | 'gemini' | 'huggingface' | 'custom';
-    return { name: node.name, dialect, baseUrl: node.baseUrl, apiKey: node.key, headers: node.headers, models: node.models, enabled: node.enabled, concurrency: node.concurrency };
+    const detected = detectDialect({
+      dialect: typeof raw.dialect === 'string' ? raw.dialect : undefined,
+      provider: typeof raw.provider === 'string' ? raw.provider : undefined,
+      url: typeof raw.inferenceBaseUrl === 'string' ? raw.inferenceBaseUrl : undefined,
+      baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : undefined,
+    });
+    const explicit = detected.source === 'dialect';
+    const dialect = detected.dialect as ProviderDialect;
+    const mapped: MappedModelNode = {
+      name: node.name,
+      dialect,
+      baseUrl: node.baseUrl,
+      apiKey: node.key,
+      headers: node.headers,
+      models: node.models,
+      enabled: node.enabled,
+      concurrency: node.concurrency,
+      provider: typeof raw.provider === 'string' ? raw.provider : undefined,
+      inferenceBaseUrl: typeof raw.inferenceBaseUrl === 'string' ? raw.inferenceBaseUrl : undefined,
+      modelInvocationUrls: raw.modelsInvocationUrls && typeof raw.modelsInvocationUrls === 'object'
+        ? raw.modelsInvocationUrls as Record<string, string>
+        : undefined,
+      custom: raw.custom && typeof raw.custom === 'object' ? raw.custom as ModelNode['custom'] : undefined,
+      __dialectExplicit: explicit,
+      __declaredDialect: explicit ? detected.dialect : undefined,
+    };
+    if (raw.requestMode !== undefined) mapped.requestMode = raw.requestMode as ModelNode['requestMode'];
+    return mapped;
   });
 }
 

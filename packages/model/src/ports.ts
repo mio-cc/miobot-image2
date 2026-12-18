@@ -11,7 +11,7 @@ export const MODEL_PACKAGE: PackageDescriptor = { name: '@miobot-v2/model', phas
 export type ModelOperation = 'chat' | 'vision' | 'image.generate' | 'image.edit' | 'interrogate' | 'video.generate';
 
 /** 节点说话用的协议方言。 */
-export type ProviderDialect = 'openai' | 'anthropic' | 'gemini' | 'huggingface' | 'custom' | 'fal';
+export type ProviderDialect = 'openai' | 'responses' | 'anthropic' | 'gemini' | 'huggingface' | 'custom' | 'fal' | 'cloudbase';
 
 export type HuggingFaceRequestMode = 'openai-chat' | 'router-chat' | 'legacy-inference' | 'provider-task';
 
@@ -103,7 +103,17 @@ export interface VisionRequest {
   reasoningEffort?: ReasoningEffort;
 }
 
-export interface ImageGenerationRequest {
+/** CloudBase Hy-Image 请求支持的可选字段（统一请求使用 camelCase，方言负责映射为 snake_case）。 */
+export interface CloudBaseImageOptions {
+  session?: string;
+  seed?: number;
+  generateMaxPixels?: number;
+  resizeMaxPixels?: number;
+  footnote?: boolean;
+  useSearchTool?: boolean;
+}
+
+export interface ImageGenerationRequest extends CloudBaseImageOptions {
   model: string;
   prompt: string;
   size?: string;
@@ -122,7 +132,7 @@ export interface ImageGenerationRequest {
   timeoutMs?: number;
 }
 
-export interface ImageEditRequest {
+export interface ImageEditRequest extends CloudBaseImageOptions {
   model: string;
   prompt: string;
   images: string[];

@@ -1194,7 +1194,7 @@ function cleanupHubApiUrl(value: string): string {
 
 function cleanupApiBaseUrl(value: string): string {
   let out = String(value || '').trim().replace(/[\s,，;；]+$/g, '');
-  out = out.replace(/\/(?:chat\/completions|images\/generations|images\/edits|models)$/i, '');
+  out = out.replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)$/i, '');
   out = out.replace(/\/+$/, '');
   return out;
 }

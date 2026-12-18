@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AppConfig, ConfigCapabilityOverride } from '../../../packages/config/src/index.js';
-import type { CapabilityOverride, ModelNode, ModelOperation, ProviderDialect } from '../../../packages/model/src/index.js';
+import { detectDialect, type CapabilityOverride, type ModelNode, type ModelOperation, type ProviderDialect } from '../../../packages/model/src/index.js';
 
 /** bot 各能力使用哪个节点（对应 16 路由表里 bot 那几条）。 */
 export interface BotRouting {
@@ -28,7 +28,11 @@ export interface BotRouting {
   imageEditRequestMode?: 'auto' | 'json-images' | 'json-image' | 'multipart';
 }
 
-const KNOWN_DIALECTS: ProviderDialect[] = ['openai', 'anthropic', 'gemini', 'huggingface', 'custom', 'fal'];
+type MappedModelNode = ModelNode & {
+  provider?: string;
+  __dialectExplicit?: boolean;
+  __declaredDialect?: string;
+};
 
 // ── R15/M-1+M-4：多源配置收口（bridge 是唯一读取点）────────────────────────
 // 业务层禁止再写 `a ?? b ?? c` 多源链；凡是有历史双源/多源的字段，统一在
@@ -68,12 +72,19 @@ export function toMainModelSelection(cfg: AppConfig): { nodeIndex: number; model
  * 其次看 provider 是否恰好是已知方言名，最后兜底 openai（= 现状行为）。
  * 注：给 ApiNode 正式加 dialect 字段属于 config schema 变更，待 P-config 落；此处用宽松读取桥接。
  */
-function inferDialect(node: Record<string, unknown>): ProviderDialect {
-  const explicit = String(node.dialect || '').trim().toLowerCase();
-  if ((KNOWN_DIALECTS as string[]).includes(explicit)) return explicit as ProviderDialect;
-  const provider = String(node.provider || '').trim().toLowerCase();
-  if ((KNOWN_DIALECTS as string[]).includes(provider)) return provider as ProviderDialect;
-  return 'openai';
+function inferDialect(node: Record<string, unknown>): { dialect: ProviderDialect; explicit: boolean; declaredDialect?: string } {
+  const detected = detectDialect({
+    dialect: typeof node.dialect === 'string' ? node.dialect : undefined,
+    provider: typeof node.provider === 'string' ? node.provider : undefined,
+    url: typeof node.inferenceBaseUrl === 'string' ? node.inferenceBaseUrl : undefined,
+    baseUrl: typeof node.baseUrl === 'string' ? node.baseUrl : undefined,
+  });
+  const explicit = detected.source === 'dialect';
+  return {
+    dialect: detected.dialect as ProviderDialect,
+    explicit,
+    ...(explicit ? { declaredDialect: detected.dialect } : {}),
+  };
 }
 
 /** AppConfig.llm.apiKeys(ApiNode[]) → model 层 ModelNode[]。 */
@@ -89,9 +100,10 @@ export function toModelNodes(cfg: AppConfig): ModelNode[] {
   const nodes = cfg.llm?.apiKeys || [];
   return nodes.map((node) => {
     const raw = node as unknown as Record<string, unknown>;
-    const mapped: ModelNode = {
+    const inferred = inferDialect(raw);
+    const mapped: MappedModelNode = {
       name: node.name,
-      dialect: inferDialect(raw),
+      dialect: inferred.dialect,
       baseUrl: node.baseUrl,
       apiKey: node.key,
       headers: expandApiNodeHeaders(node.headers, node.key),
@@ -99,6 +111,13 @@ export function toModelNodes(cfg: AppConfig): ModelNode[] {
       enabled: node.enabled,
       concurrency: node.concurrency,
       credentialFingerprint: modelCredentialFingerprint(node.baseUrl, node.key),
+      provider: typeof raw.provider === 'string' ? raw.provider : undefined,
+      inferenceBaseUrl: typeof raw.inferenceBaseUrl === 'string' ? raw.inferenceBaseUrl : undefined,
+      modelInvocationUrls: raw.modelsInvocationUrls && typeof raw.modelsInvocationUrls === 'object'
+        ? raw.modelsInvocationUrls as Record<string, string>
+        : undefined,
+      __dialectExplicit: inferred.explicit,
+      __declaredDialect: inferred.declaredDialect,
     };
     if (raw.requestMode !== undefined) mapped.requestMode = raw.requestMode as ModelNode['requestMode'];
     if (raw.custom !== undefined) mapped.custom = raw.custom as ModelNode['custom'];

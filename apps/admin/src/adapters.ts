@@ -1,10 +1,14 @@
-import { createModelClient, createReloadableRegistry, type CapabilityOverride, type ModelNode, type ModelOperation, type ProviderDialect } from '../../../packages/model/src/index.js';
+import { createModelClient, createReloadableRegistry, detectDialect, type CapabilityOverride, type ModelNode, type ModelOperation, type ProviderDialect } from '../../../packages/model/src/index.js';
 import { NapcatAdapter } from '../../../packages/napcat/src/index.js';
 import type { AppConfig } from '../../../packages/config/src/index.js';
 import type { AdminResponse, AdminServiceDeps } from '../../../packages/admin-service/src/index.js';
 import { createWebSearchService } from '../../../packages/search/src/index.js';
 
-const KNOWN: ProviderDialect[] = ['openai', 'anthropic', 'gemini', 'huggingface', 'custom'];
+type MappedModelNode = ModelNode & {
+  provider?: string;
+  __dialectExplicit?: boolean;
+  __declaredDialect?: string;
+};
 
 /**
  * OpenAI 兼容 Base URL 的清洗。
@@ -16,7 +20,7 @@ const KNOWN: ProviderDialect[] = ['openai', 'anthropic', 'gemini', 'huggingface'
 export function cleanBaseUrl(value: string): string {
   return String(value || '').trim()
     .replace(/[\s,，;；]+$/g, '')
-    .replace(/\/(?:chat\/completions|images\/generations|images\/edits|models)\/?$/i, '')
+    .replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)\/?$/i, '')
     .replace(/\/+$/, '');
 }
 
@@ -79,18 +83,45 @@ export function extractModelInvocationUrls(data: unknown): Record<string, string
   return out;
 }
 
-function inferDialect(node: Record<string, unknown>): ProviderDialect {
-  const explicit = String(node.dialect || '').trim().toLowerCase();
-  if ((KNOWN as string[]).includes(explicit)) return explicit as ProviderDialect;
-  const provider = String(node.provider || '').trim().toLowerCase();
-  if ((KNOWN as string[]).includes(provider)) return provider as ProviderDialect;
-  return 'openai';
+function inferDialect(node: Record<string, unknown>): { dialect: ProviderDialect; explicit: boolean; declaredDialect?: string } {
+  const detected = detectDialect({
+    dialect: typeof node.dialect === 'string' ? node.dialect : undefined,
+    provider: typeof node.provider === 'string' ? node.provider : undefined,
+    url: typeof node.inferenceBaseUrl === 'string' ? node.inferenceBaseUrl : undefined,
+    baseUrl: typeof node.baseUrl === 'string' ? node.baseUrl : undefined,
+  });
+  const explicit = detected.source === 'dialect';
+  return {
+    dialect: detected.dialect as ProviderDialect,
+    explicit,
+    ...(explicit ? { declaredDialect: detected.dialect } : {}),
+  };
 }
 
 function toModelNodes(cfg: AppConfig): ModelNode[] {
   return (cfg.llm?.apiKeys || []).map((n) => {
     const raw = n as unknown as Record<string, unknown>;
-    return { name: n.name, dialect: inferDialect(raw), baseUrl: n.baseUrl, apiKey: n.key, headers: n.headers, models: n.models, enabled: n.enabled, concurrency: n.concurrency };
+    const inferred = inferDialect(raw);
+    const mapped: MappedModelNode = {
+      name: n.name,
+      dialect: inferred.dialect,
+      baseUrl: n.baseUrl,
+      apiKey: n.key,
+      headers: n.headers,
+      models: n.models,
+      enabled: n.enabled,
+      concurrency: n.concurrency,
+      provider: typeof raw.provider === 'string' ? raw.provider : undefined,
+      inferenceBaseUrl: typeof raw.inferenceBaseUrl === 'string' ? raw.inferenceBaseUrl : undefined,
+      modelInvocationUrls: raw.modelsInvocationUrls && typeof raw.modelsInvocationUrls === 'object'
+        ? raw.modelsInvocationUrls as Record<string, string>
+        : undefined,
+      custom: raw.custom && typeof raw.custom === 'object' ? raw.custom as ModelNode['custom'] : undefined,
+      __dialectExplicit: inferred.explicit,
+      __declaredDialect: inferred.declaredDialect,
+    };
+    if (raw.requestMode !== undefined) mapped.requestMode = raw.requestMode as ModelNode['requestMode'];
+    return mapped;
   });
 }
 

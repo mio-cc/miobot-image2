@@ -150,9 +150,6 @@ function removeExposure(id: string) {
         <FormField label="工具选择策略">
           <AppSelect v-model="agent.toolChoice" :options="toolChoiceOptions" />
         </FormField>
-        <FormField label="Reasoning Effort">
-          <input v-model="agent.reasoningEffort" class="input-field w-md" placeholder="high" />
-        </FormField>
         <FormField label="Temperature">
           <UiNumberField v-model="agent.temperature" :min="0" :max="2" :step="0.1" meter width="md" />
         </FormField>
