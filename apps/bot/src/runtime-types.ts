@@ -60,6 +60,12 @@ export interface RuntimeExplicitParams {
   height?: number;
   count?: number;
   quality?: string;
+  /** CloudBase Hy-Image options; mapped to provider-native fields by ModelDeps. */
+  seed?: number;
+  generateMaxPixels?: number;
+  resizeMaxPixels?: number;
+  footnote?: string;
+  useSearchTool?: boolean;
   templateId?: string;
   tokens?: string[];
 }

@@ -87,6 +87,11 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
           height: params.height,
           count: params.count,
           quality: params.quality,
+          seed: params.seed,
+          generateMaxPixels: params.generateMaxPixels,
+          resizeMaxPixels: params.resizeMaxPixels,
+          footnote: params.footnote,
+          useSearchTool: params.useSearchTool,
           templateId: params.templateId,
         });
         return { kind: 'image.generate', decision, images: result.images, partial: result.partial, handled: true };
@@ -101,6 +106,11 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
           height: params.height,
           quality: params.quality,
           size: params.size,
+          seed: params.seed,
+          generateMaxPixels: params.generateMaxPixels,
+          resizeMaxPixels: params.resizeMaxPixels,
+          footnote: params.footnote,
+          useSearchTool: params.useSearchTool,
         });
         return { kind: 'image.edit', decision, images: result.images, handled: true };
       }

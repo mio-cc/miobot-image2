@@ -64,12 +64,29 @@ function applyImageOptions(
   options: CloudBaseImageOptions & { size?: string },
 ): void {
   const size = String(options.size ?? '').trim();
-  if (size && size.toLowerCase() !== 'auto') body.size = size;
+  if (size && size.toLowerCase() !== 'auto' && options.generateMaxPixels !== undefined) {
+    throw new ModelError('CloudBase documentation is inconsistent about size plus generate_max_pixels; choose one. Omit generate_max_pixels when setting size.', {
+      category: 'validation', retryable: false, code: 'conflicting_size_and_pixel_budget',
+    });
+  }
+  if (size && size.toLowerCase() !== 'auto') {
+    const match = size.match(/^(\d+)x(\d+)$/i);
+    const width = match ? Number(match[1]) : NaN;
+    const height = match ? Number(match[2]) : NaN;
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height)
+      || width < 256 || width > 8192 || height < 256 || height > 8192
+      || width * height > 4096 * 4096) {
+      throw new ModelError('CloudBase size must be WIDTHxHEIGHT; each side must be 256–8192 and total area must not exceed 4096x4096', {
+        category: 'validation', retryable: false, code: 'invalid_size',
+      });
+    }
+    body.size = String(width) + 'x' + String(height);
+  }
   const session = typeof options.session === 'string' ? options.session.trim() : '';
   if (session) body.session = session;
   if (options.seed !== undefined) {
-    if (!Number.isSafeInteger(options.seed) || options.seed < 0) {
-      throw new ModelError('CloudBase seed must be a non-negative safe integer', { category: 'validation', retryable: false, code: 'invalid_seed' });
+    if (!Number.isSafeInteger(options.seed) || options.seed < 0 || options.seed > Number.MAX_SAFE_INTEGER) {
+      throw new ModelError('CloudBase seed must be a non-negative safe integer no greater than 9007199254740991', { category: 'validation', retryable: false, code: 'invalid_seed' });
     }
     body.seed = options.seed;
   }

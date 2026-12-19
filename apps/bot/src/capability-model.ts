@@ -77,16 +77,38 @@ export class ModelCapabilityHandler implements CapabilityHandler {
         };
       }
       const size = resolveImageSize(args.size);
+      const width = typeof args.width === 'number' && Number.isInteger(args.width) ? args.width : undefined;
+      const height = typeof args.height === 'number' && Number.isInteger(args.height) ? args.height : undefined;
+      const exactSize = size.size || (width !== undefined && height !== undefined ? String(width) + 'x' + String(height) : undefined);
+      const useSearchTool = args.use_search_tool ?? args.useSearchTool;
+      const hasRawSize = typeof args.size === 'string' && args.size.trim() && args.size.trim().toLowerCase() !== 'auto';
+      if ((this.kind === 'image.generate' || this.kind === 'image.edit')
+        && ((width === undefined) !== (height === undefined) || (hasRawSize && (width !== undefined || height !== undefined)))) {
+        const message = (width === undefined) !== (height === undefined)
+          ? 'width 和 height 必须同时提供；请补齐另一边或省略两者。'
+          : 'size 与 width/height 不能在同一次图片调用中混用；请选择一种尺寸表达。';
+        return {
+          jobId: invocation.plan.planId,
+          stepId: invocation.step.id,
+          status: 'failed',
+          outputs: [{ kind: 'text', text: message, priority: 10, mergeable: true }],
+          error: 'invalid_image_dimensions',
+          retryable: false,
+        };
+      }
       result = await this.app.engine.handleExplicit(this.kind as any, input, {
         prompt: String(args.prompt || input.text || ''),
-        ...(size.size !== undefined ? { size: size.size } : {}),
-        ...(size.width !== undefined ? { width: size.width } : {}),
-        ...(size.height !== undefined ? { height: size.height } : {}),
-        ...(Number.isFinite(Number(args.width)) && size.width === undefined ? { width: Number(args.width) } : {}),
-        ...(Number.isFinite(Number(args.height)) && size.height === undefined ? { height: Number(args.height) } : {}),
+        ...(exactSize !== undefined ? { size: exactSize } : {}),
+        ...(size.width !== undefined ? { width: size.width } : width !== undefined ? { width } : {}),
+        ...(size.height !== undefined ? { height: size.height } : height !== undefined ? { height } : {}),
         ...(Number.isFinite(Number(args.count)) ? { count: Number(args.count) } : {}),
         ...(typeof args.quality === 'string' ? { quality: args.quality } : {}),
         ...(typeof args.templateId === 'string' ? { templateId: args.templateId } : {}),
+        ...(Number.isSafeInteger(args.seed) ? { seed: Number(args.seed) } : {}),
+        ...(Number.isSafeInteger(args.generate_max_pixels ?? args.generateMaxPixels) ? { generateMaxPixels: Number(args.generate_max_pixels ?? args.generateMaxPixels) } : {}),
+        ...(Number.isSafeInteger(args.resize_max_pixels ?? args.resizeMaxPixels) ? { resizeMaxPixels: Number(args.resize_max_pixels ?? args.resizeMaxPixels) } : {}),
+        ...(typeof args.footnote === 'string' ? { footnote: args.footnote } : {}),
+        ...(typeof useSearchTool === 'boolean' ? { useSearchTool } : {}),
         tokens: Array.isArray(args.tokens) ? args.tokens.map(String) : [],
         // 视频专属参数（2026-11-19）：不过滤的话模型给了也到不了执行层。
         ...(this.kind === 'video.generate' ? {

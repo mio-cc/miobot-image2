@@ -35,9 +35,9 @@ export function videoArtifactsToStrings(result: VideoResult): string[] {
 
 export interface RuntimeDeps {
   chat(req: { model: string; text: string; images?: string[]; videos?: string[]; sessionId?: string; groupId?: string | number; nodeIndex?: number; context?: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: ReasoningEffort; forceSearch?: boolean }): Promise<{ text: string }>;
-  generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; templateId?: string; sessionId?: string; signal?: AbortSignal }): Promise<{ images: string[]; partial?: boolean }>;
+  generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; footnote?: string; useSearchTool?: boolean; templateId?: string; sessionId?: string; signal?: AbortSignal }): Promise<{ images: string[]; partial?: boolean }>;
   clearSession?(sessionId: string): void;
-  editImage(req: { model: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string }): Promise<{ images: string[] }>;
+  editImage(req: { model: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; footnote?: string; useSearchTool?: boolean }): Promise<{ images: string[] }>;
   interrogate(req: { model: string; images: string[]; prompt?: string }): Promise<{ text: string }>;
   generateVideo(req: { model: string; prompt: string; imageUrl?: string; imageRole?: 'first-frame' | 'last-frame' | 'reference'; duration?: number; aspectRatio?: string; resolution?: string; promptExpansionMode?: 'disabled' | 'balanced' | 'quality' }): Promise<{ videos: string[] }>;
 }
@@ -380,8 +380,11 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
         throwIfAborted(req.signal);
         const sessionEpoch = req.sessionId ? (cloudBaseSessionEpochs.get(req.sessionId) || 0) : 0;
         const cloudBase = cloudBaseContextFor(target.nodeIndex, target.model);
+        const size = req.size ?? (req.width !== undefined && req.height !== undefined ? String(req.width) + 'x' + String(req.height) : undefined);
         const result = await client.generateImages(target.nodeIndex, {
-          model: target.model, prompt: content, size: req.size, count: req.count, quality: req.quality,
+          model: target.model, prompt: content, size, count: req.count, quality: req.quality,
+          seed: req.seed, generateMaxPixels: req.generateMaxPixels, resizeMaxPixels: req.resizeMaxPixels,
+          footnote: req.footnote, useSearchTool: req.useSearchTool,
           ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
           ...(req.signal ? { signal: req.signal } : {}),
           ...(cloudBase.context?.session ? { session: cloudBase.context.session } : {}),
@@ -432,6 +435,8 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
       // P2 接入点：purpose = 'edit'（常量显式）。
       const editCall = (target: { nodeIndex: number; model: string }) => client.editImage(target.nodeIndex, {
         model: target.model, prompt: req.prompt, images: req.images, size: req.size, quality: req.quality,
+        seed: req.seed, generateMaxPixels: req.generateMaxPixels, resizeMaxPixels: req.resizeMaxPixels,
+        footnote: req.footnote, useSearchTool: req.useSearchTool,
         ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
         ...(routing.imageEditRequestMode ? { requestMode: routing.imageEditRequestMode } : {}),
       });
