@@ -259,13 +259,33 @@ function imageValuesFromChoice(value: unknown): unknown[] {
 }
 
 /** Parse CloudBase choices[].delta.image and compatible image response envelopes. */
+function assertCloudBaseFunctionError(data: unknown): void {
+  const root = asRecord(data);
+  if (root.ok !== false) return;
+  const code = String(root.code ?? 'FUNCTION_ERROR').trim() || 'FUNCTION_ERROR';
+  const stage = String(root.stage ?? '').trim();
+  const message = String(root.message ?? 'CloudBase image function failed').trim();
+  const detail = typeof root.detail === 'string' ? root.detail.replace(/\s+/g, ' ').trim().slice(0, 600) : '';
+  const requestId = String(root.requestId ?? root.request_id ?? '').trim();
+  const numericCode = Number(code);
+  const status = Number.isInteger(numericCode) && numericCode >= 400 && numericCode <= 599 ? numericCode : undefined;
+  const suffix = [stage ? 'stage=' + stage : '', detail ? 'detail=' + detail : '', requestId ? 'requestId=' + requestId : '']
+    .filter(Boolean).join('; ');
+  throw new ModelError('CloudBase image function failed (' + code + '): ' + message + (suffix ? ' [' + suffix + ']' : ''), {
+    category: status === 422 ? 'validation' : 'upstream',
+    retryable: false,
+    ...(status !== undefined ? { status } : {}),
+    code: 'cloudbase_function_' + code.toLowerCase(),
+  });
+}
+
 export function parseCloudBaseImages(data: unknown): ImageResult {
-  assertNoTopLevelError(data);
   const root = asRecord(data);
   const dataEnvelope = asRecord(root.data);
   const resultEnvelope = asRecord(root.result);
   const envelopes = [root, dataEnvelope, resultEnvelope, asRecord(dataEnvelope.result)];
   for (const envelope of envelopes) {
+    assertCloudBaseFunctionError(envelope);
     if (envelope !== root) assertNoTopLevelError(envelope);
   }
   const choices = envelopes.flatMap((envelope) => Array.isArray(envelope.choices) ? envelope.choices : []);
