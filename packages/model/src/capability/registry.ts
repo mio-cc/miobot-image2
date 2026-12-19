@@ -100,12 +100,19 @@ export class CapabilityRegistry {
     if (learned) {
       const base = inferred || UNKNOWN_PROFILE;
       const source: CapabilitySource = learned.source === 'learned-llm' ? 'learned-llm' : learned.source;
+      // A successful call proves only that operation. It must not turn every
+      // other untested operation into a negative capability. Preserve the
+      // model-name profile as a positive hint and add the measured fact;
+      // explicit upstream rejection and LLM judgements still override hints.
+      const operations = learned.source === 'learned-call'
+        ? mergeOperations(base.operations, learned.operations)
+        : learned.operations;
       return {
         source,
-        operations: learned.operations,
+        operations,
         ...(learned.revokedAt ? { revokedAt: learned.revokedAt } : {}),
         ...(learned.evidence ? { evidence: learned.evidence } : {}),
-        profile: { ...base, operations: learned.operations },
+        profile: { ...base, operations },
       };
     }
 
@@ -143,6 +150,10 @@ export class CapabilityRegistry {
     const resolved = this.resolve(model, node);
     if (resolved.source === 'unknown') return true;
     if (resolved.operations.includes(op)) return true;
+    // LLM classification is a useful positive hint, but an omission is not an
+    // upstream rejection. Let the request reach the provider and learn from
+    // its actual response instead of permanently blocking an operation.
+    if (resolved.source === 'learned-llm') return true;
     // 负向判定有 TTL：过期后允许再试一次。
     // 没有这一步，一次误判会永久关掉这个能力（线上表现为「模型永远说看不到图」）。
     if (resolved.revokedAt) {
@@ -164,7 +175,10 @@ export class CapabilityRegistry {
     const key = capabilityKey(node, model);
     const previous = this.memory.get(key);
     const resolved = this.resolve(model, node);
-    const base = previous?.operations ?? (resolved.source === 'unknown' ? [] : resolved.operations);
+    const base = mergeOperations(
+      resolved.source === 'unknown' ? [] : resolved.operations,
+      inferProfileByName(model)?.operations ?? [],
+    );
     this.memory.set(key, {
       operations: mergeOperations(base, [op]),
       source: 'learned-call',
@@ -177,12 +191,14 @@ export class CapabilityRegistry {
   learnUnsupported(node: CapabilityNodeRef | undefined, model: string, op: ModelOperation, evidence: string): void {
     if (!this.memory || !node) return;
     const key = capabilityKey(node, model);
-    const previous = this.memory.get(key);
     const resolved = this.resolve(model, node);
-    const base = previous?.operations ?? (resolved.source === 'unknown' ? [] : resolved.operations);
+    const base = mergeOperations(
+      resolved.source === 'unknown' ? [] : resolved.operations,
+      inferProfileByName(model)?.operations ?? [],
+    );
     this.memory.set(key, {
       operations: revokeOperation(base, op),
-      source: previous?.source === 'learned-llm' ? 'learned-llm' : 'learned-rejected',
+      source: 'learned-rejected',
       evidence,
       updatedAt: new Date().toISOString(),
       // 负向判定时间：shouldAttempt 用它做 TTL 重验（见 NEGATIVE_LEARNING_TTL_MS）

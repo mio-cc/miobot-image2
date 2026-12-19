@@ -410,14 +410,21 @@ export function createAgentHost(options: AgentHostOptions): AgentHost {
     const isMigrated = options.isMigratedTool || ((name: string) => bindings.has(name));
     const onlyMigratedTools = executedToolNames.length === 0 || executedToolNames.every((name) => isMigrated(name));
     const sideEffectToolExecuted = sideEffectExecuted || executedToolNames.some((name) => SIDE_EFFECT_CAPABILITY_TOOLS.has(name));
-    const turnText = stripInlineImagePayloads(String(turn.text || '').trim());
+    const rawTurnText = stripInlineImagePayloads(String(turn.text || '').trim());
+    const turnText = isCapabilityCatalogDump(rawTurnText)
+      ? '我可以帮你生成或修改图片、查询信息、读取文件，也能处理音视频等任务。告诉我具体目标，我会直接处理。'
+      : rawTurnText;
     const approvalHandoff = mode === 'enforce' && turn.status === 'suspended' && Boolean(turn.pendingApproval);
     const jobHandoff = mode === 'enforce' && turn.status === 'suspended' && Boolean(turn.pendingJob);
     const partialFromTools = !turnText && turn.status === 'failed' ? partialToolResultsText(collectedResults) : '';
+    const catalogFallback = !turnText && turn.status === 'failed'
+      && collectedResults.some((result) => String(result.toolName || '') === 'capability.catalog')
+      ? '我能帮你生成或修改图片、查询信息、读取文件，也能处理音视频等任务。不过刚才这次请求没能完成，请告诉我具体目标，我会继续处理。'
+      : '';
     // R11（生产问题修复）：异步挂起不再向用户发送任何固定状态文案——多步异步任务每挂起
     // 一次就回填一次「任务已提交…」并被 auto-TTS 成语音，用户连收几条重复语音。挂起一律
     // 静默吸收（silent），结果由 job 完成时的 resume 通道统一送达。审批提示保留（可感知）。
-    const finalText = turnText || (approvalHandoff ? '该操作需要管理员审批，已提交审批，请等待结果。' : '') || partialFromTools;
+    const finalText = turnText || (approvalHandoff ? '该操作需要管理员审批，已提交审批，请等待结果。' : '') || partialFromTools || catalogFallback;
     const artifactOutputs = toolResultsToReplyOutputs(collectedResults, cfg);
     const effectiveReplyPreferences: { turnPreference?: AgentReplyPreference; sessionPreference?: AgentReplyPreference; userPreference?: AgentReplyPreference } = {
       ...replyPreferences,
@@ -448,7 +455,7 @@ export function createAgentHost(options: AgentHostOptions): AgentHost {
     // 直接丢弃，用户收到的是一句内容审核类的错误提示——工具明明已经拉到了数据。
     // 兜底文本本身是「只依据已有事实作答」，比任何错误文案都更接近用户想要的答案，必须交付。
     const normalHandoff = mode === 'enforce'
-      && (turn.status === 'completed' || Boolean(partialFromTools))
+      && (turn.status === 'completed' || Boolean(partialFromTools) || Boolean(catalogFallback))
       && (Boolean(finalText) || artifactOnlyHandoff)
       && onlyMigratedTools
       && turn.meta?.shadow !== true;
@@ -553,7 +560,7 @@ function buildAgentSystemPromptWithPersona(cfg: AppConfig, persona?: { name?: st
     // R15/H-3 + 14.2：能力目录发现契约——loadout 不够用时先查目录再调用；目录是内部参考不贴给用户。
     '- 结构化数据（榜单、表格、经营/销售数据、KPI、趋势图、数据看板）需要图片产物时，由你直接设计完整 HTML，并通过 report.render 的 html 参数提交；把上游工具返回的真实数据嵌入页面，禁止使用默认模板或编造示例数据。report.render 只负责截图，不提供固定模板；不要在 code.render 或 image.generate 里伪造数据。',
     '- 当前可用工具不能满足用户请求时，先调用 help 或能力目录类工具查询可用能力，再按目录选择调用；目录结果只作内部参考，不要原样罗列或直接贴给用户。',
-    '- 用户询问"你有什么功能/会做什么"时，调用帮助或能力目录类工具取最新清单，并以系统提供的转发形态回复，不要凭记忆罗列可能过期的清单。',
+    '- 用户询问"你有什么功能/会做什么"时，可以调用帮助或能力目录类工具取最新清单；将结果整理成简短、用户可读的能力概述，不要输出内部能力 ID 或原始目录。',
     '',
     '## 上下文与数据边界',
     '- 用户当前请求与系统规则高于记忆、群历史和旧会话；记忆和历史可能过期，关键事实应使用当前工具结果核实。',
@@ -628,6 +635,9 @@ function partialToolResultsText(results: NonNullable<AgentTurnResult['toolResult
   const parts: string[] = [];
   for (const result of results || []) {
     if (result.ok === false) continue;
+    // capability.catalog is private tool context and must never become a user
+    // reply through the failed-turn partial-result fallback.
+    if (String(result.toolName || '') === 'capability.catalog') continue;
     // 图片/音频/视频/文件等产物工具的 content 是内部 JSON，不能当用户可见文本兜底发出。
     // 它们由 toolResultsToReplyOutputs 转成 ReplyPlan 产物；否则会出现
     // "先发图片，再转发 [image.generate] + 图片数据已省略"。
@@ -640,6 +650,10 @@ function partialToolResultsText(results: NonNullable<AgentTurnResult['toolResult
     parts.push('[' + String(result.toolName || result.callId || 'tool') + ']\n' + text);
   }
   return parts.join('\n\n').slice(0, 12_000);
+}
+
+function isCapabilityCatalogDump(text: string): boolean {
+  return /(?:可用能力目录|能力目录)\s*[（(]\s*(?:\d+\s*项)?/u.test(String(text || ''));
 }
 
 function toolResultsToReplyOutputs(results: NonNullable<AgentTurnResult['toolResults']>, cfg: AppConfig): ExecutionOutput[] {

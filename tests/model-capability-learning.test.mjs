@@ -45,6 +45,27 @@ test('实测成功 → 记住能力，之后 can() 变 true', () => {
   assert.equal(reg.can(UNKNOWN_MODEL, 'video.generate', NODE), false, '没实测过的操作不能被顺带算进来');
 });
 
+test('Hy Image 实测生图不应把同一图片接口的改图判成不支持', () => {
+  const model = 'cloudbase/hy-image-v3.5-preview';
+  const memory = createInMemoryCapabilityMemory({
+    [capabilityKey(NODE, model)]: {
+      operations: ['image.generate'], source: 'learned-call', updatedAt: new Date().toISOString(),
+    },
+  });
+  const reg = createCapabilityRegistry({ memory });
+  assert.equal(reg.can(model, 'image.generate', NODE), true);
+  assert.equal(reg.can(model, 'image.edit', NODE), true, '未实测的 edit 不等于上游明确拒绝');
+  assert.equal(reg.shouldAttempt(model, 'image.edit', NODE), true, '本地必须放行真实改图请求');
+  assert.equal(reg.can(model, 'video.generate', NODE), false);
+});
+
+test('Hy Image 在尚无能力记忆时识别生图与图生图能力', () => {
+  const reg = createCapabilityRegistry();
+  const model = 'cloudbase/hy-image-v3.5-preview';
+  assert.equal(reg.can(model, 'image.generate'), true);
+  assert.equal(reg.can(model, 'image.edit'), true);
+});
+
 test('上游拒绝 → 记住不支持，之后 shouldAttempt() 立即 false', () => {
   const memory = createInMemoryCapabilityMemory();
   const reg = createCapabilityRegistry({ memory });
@@ -62,6 +83,25 @@ test('主脑判定优先于名字启发', () => {
   assert.equal(reg.can('flux1-dev', 'image.generate', NODE), false);
   assert.equal(reg.can('flux1-dev', 'chat', NODE), true);
   assert.equal(reg.resolve('flux1-dev', NODE).source, 'learned-llm');
+});
+
+test('主脑负向判定不能代替上游拒绝而永久关闭图片操作', () => {
+  const memory = createInMemoryCapabilityMemory();
+  const reg = createCapabilityRegistry({ memory });
+  reg.rememberJudgement(NODE, 'hy-image-v3.5-preview', ['chat'], '模型估计只支持聊天');
+  assert.equal(reg.can('hy-image-v3.5-preview', 'image.edit', NODE), false, 'LLM 判断不当成已证实事实');
+  assert.equal(reg.shouldAttempt('hy-image-v3.5-preview', 'image.edit', NODE), true, '操作应交给上游验证');
+  reg.learnUnsupported(NODE, 'hy-image-v3.5-preview', 'image.edit', 'model does not support image editing');
+  assert.equal(reg.shouldAttempt('hy-image-v3.5-preview', 'image.edit', NODE), false, '明确上游拒绝仍应快速失败');
+});
+
+test('上游拒绝一个操作后保留同模型其他能力', () => {
+  const memory = createInMemoryCapabilityMemory();
+  const reg = createCapabilityRegistry({ memory });
+  reg.learnSupported(NODE, 'hy-image-v3.5-preview', 'image.generate');
+  reg.learnUnsupported(NODE, 'hy-image-v3.5-preview', 'image.edit', 'model does not support image editing');
+  assert.equal(reg.shouldAttempt('hy-image-v3.5-preview', 'image.generate', NODE), true);
+  assert.equal(reg.shouldAttempt('hy-image-v3.5-preview', 'image.edit', NODE), false);
 });
 
 test('用户覆盖优先级最高', () => {

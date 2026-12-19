@@ -1521,3 +1521,48 @@ test('runtime 续话预过滤: @别人的消息不进入续话判定（确定性
   assert.equal(continueChecks, 1, '普通消息正常进入判定');
   assert.equal(cont.handled, true, '判定 true → 续话');
 });
+
+test('unfinished quoted-image edit absorbs the same user follow-up without @', async () => {
+  const client = makeModelClient();
+  const reply = makeReply();
+  const cfg = createDefaultConfig();
+  cfg.bot.botQqId = '10000';
+  cfg.freeMode.enabled = true;
+  cfg.freeMode.includeQuotedMessage = true;
+  cfg.agent.enabled = true;
+  cfg.agent.mode = 'enforce';
+  let agentInput;
+  const app = createBotApp({ getConfig: () => cfg, client });
+  const rt = createBotMessageRuntime({
+    app, reply, getConfig: () => cfg,
+    imagePromptContinuationWindowMs: 1000,
+    fetchReferencedMessage: async () => ({
+      message_id: 4242, user_id: 9,
+      message: [{ type: 'image', data: { url: 'http://ref/edit.png' } }],
+      raw_message: '[CQ:image,url=http://ref/edit.png]',
+    }),
+    agentRuntime: async (input) => {
+      agentInput = input;
+      return { handled: true, text: '处理完成。' };
+    },
+  });
+  const first = rt.handleMessageEvent({
+    post_type: 'message', message_type: 'group', group_id: 9, user_id: 5, message_id: 101,
+    raw_message: '[CQ:reply,id=4242][CQ:at,qq=10000] 把图里面的人物服装换成',
+    message: [
+      { type: 'reply', data: { id: '4242' } },
+      { type: 'at', data: { qq: '10000' } },
+      { type: 'text', data: { text: ' 把图里面的人物服装换成' } },
+    ],
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const followup = await rt.handleMessageEvent({
+    post_type: 'message', message_type: 'group', group_id: 9, user_id: 5, message_id: 102,
+    raw_message: '换成水手服', message: [{ type: 'text', data: { text: '换成水手服' } }],
+  });
+  assert.equal(followup.reason, 'image-edit-prompt-follow-up-collected');
+  const firstResult = await first;
+  assert.equal(firstResult.handled, true);
+  assert.match(agentInput.text, /把图里面的人物服装换成\s*水手服/);
+  assert.ok(agentInput.images.includes('http://ref/edit.png'), 'the original quoted image must stay attached');
+});

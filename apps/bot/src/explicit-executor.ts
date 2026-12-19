@@ -36,9 +36,14 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
     const before = await this.options.beforeDispatch?.(decision, input);
     try {
       if (kind === 'chat') {
+        const enrichedText = [
+          prompt,
+          input.referenceText ? '【引用消息】\n' + input.referenceText : '',
+          input.forwardText ? '【合并转发内容】\n' + input.forwardText : '',
+        ].filter(Boolean).join('\n\n');
         const result = await this.options.deps.chat({
           model: cfg.llm.chatModel,
-          text: prompt,
+          text: enrichedText,
           images: input.images,
           videos: input.videos,
           sessionId: input.sessionId,

@@ -90,6 +90,8 @@ export interface BotRuntimeOptions {
   fetchReferencedMessage?: (replyId: string | number) => Promise<NapcatMessageEvent | null>;
   /** 可选:展开合并转发消息(get_forward_msg),把转发节点文本/图片带给模型。 */
   fetchForwardMessage?: (forwardId: string) => Promise<NapcatHistoryMessage[] | null>;
+  /** 被回复图片的未完编辑指令收集窗口；默认 9 秒。测试可缩短该窗口。 */
+  imagePromptContinuationWindowMs?: number;
   /** 可选:转发内容入记忆的展开超时上限(毫秒);默认 15s,测试注入用,生产不必配置。 */
   forwardMemoryExpandTimeoutMs?: number;
   /** 可选:拉取群历史消息(@bot 时取最近群聊上下文)。由 start.ts 注入 napcat callAction。 */
@@ -1021,7 +1023,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     if (event.post_type && event.post_type !== 'message') return { handled: false, reason: 'not-a-message' };
     const cfg = options.getConfig();
     const chatType: 'group' | 'private' = event.message_type === 'private' ? 'private' : 'group';
-    const rawMessage = typeof event.message === 'string' && event.message
+    let rawMessage = typeof event.message === 'string' && event.message
       ? event.message
       : (event.raw_message || segmentsToRaw(event.message));
     const baseImages = extractImages(event);
@@ -1639,6 +1641,68 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           if (focus.remainingMessages <= 0 || focusNow >= focus.expiresAt) groupFocusStates.delete(focusKey);
         }
       }
+
+    // An explicit image-edit request can arrive as two QQ messages. If its
+    // quoted image instruction ends at a transformation verb (for example,
+    // “把衣服换成”), hold this one turn briefly and collect only the same
+    // author's immediate, unaddressed text. This does not open the normal
+    // group-chat trigger gate or consume unrelated users' messages.
+    const continuationWindowMs = Math.max(0, Math.min(15_000, Math.trunc(Number(
+      options.imagePromptContinuationWindowMs ?? 9_000,
+    )) || 0));
+    const imagePromptKey = chatType === 'group' && event.group_id !== undefined && userId !== undefined
+      ? 'group:' + String(event.group_id) + ':' + String(userId)
+      : '';
+    if (decision.kind === 'ignored' && imagePromptKey && extractMentions(event).length === 0
+      && !extractReplyIdFromEvent(event, rawMessage)) {
+      const pending = pendingImagePromptContinuations.get(imagePromptKey);
+      const addition = stripNonTextCqSegments(rawMessage).trim();
+      if (pending && Date.now() <= pending.expiresAt && addition && addition.length <= 300
+        && pending.text.length + addition.length <= 1000) {
+        pending.text = mergePromptContinuation(pending.text, addition);
+        pending.complete?.();
+        log?.info('群聊改图补充已并入未完指令', {
+          groupId: event.group_id, userId, chars: addition.length,
+        });
+        return { handled: false, reason: 'image-edit-prompt-follow-up-collected' };
+      }
+    }
+
+    const initialImagePrompt = stripNonTextCqSegments(rawMessage).trim();
+    const incompleteImagePrompt = (decision.kind === 'chat' || decision.kind === 'freeMode')
+      && includeQuoted
+      && Boolean(imagePromptKey)
+      && Boolean(referenced && extractImages(referenced).length)
+      && /(?:换成|改成|改为|变成|换为|替换成|调整成|调整为|设置成|设置为|穿上|戴上|改穿|换上|着装为)\s*$/.test(initialImagePrompt);
+    if (incompleteImagePrompt && continuationWindowMs > 0) {
+      const pending: { text: string; expiresAt: number; complete?: () => void } = {
+        text: initialImagePrompt, expiresAt: Date.now() + continuationWindowMs,
+      };
+      pendingImagePromptContinuations.set(imagePromptKey, pending);
+      if (pendingImagePromptContinuations.size > 2000) {
+        const oldestKey = pendingImagePromptContinuations.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== imagePromptKey) pendingImagePromptContinuations.delete(oldestKey);
+      }
+      try {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, continuationWindowMs);
+          pending.complete = () => { clearTimeout(timer); resolve(); };
+        });
+      } finally {
+        if (pendingImagePromptContinuations.get(imagePromptKey) === pending) pendingImagePromptContinuations.delete(imagePromptKey);
+      }
+      if (pending.text !== initialImagePrompt) {
+        const suffix = pending.text.slice(initialImagePrompt.length);
+        rawMessage += '\n' + suffix;
+        (decision as any).commandText = pending.text;
+        if ((decision as any).params && typeof (decision as any).params === 'object') {
+          (decision as any).params = { ...(decision as any).params, prompt: pending.text };
+        }
+        log?.info('群聊未完改图指令已合并', {
+          groupId: event.group_id, userId, promptChars: pending.text.length,
+        });
+      }
+    }
 
     if (decision.kind === 'ignored') {
       // 无触发但带图的群消息：暂存图片引用（短窗），供后续 @bot 提问时并入模型输入。
@@ -2625,6 +2689,8 @@ armAutoContinue(chatType, event.group_id, userId, result.text || '', source !== 
   }>();
   /** 最近未处理图片记忆：无触发被忽略的群图片短窗暂存，支撑"先发图 → 再 @bot 提问"的常见用法。 */
   const recentImageMemory = new Map<string, Array<{ ref: string; at: number }>>();
+  /** 等待同群同一作者补完的引用图片编辑指令。 */
+  const pendingImagePromptContinuations = new Map<string, { text: string; expiresAt: number; complete?: () => void }>();
   /** P0-1（R9 修复）：Agent off/shadow 下自然语言消息的员通知冷却（会话粒度，60s 一条）。 */
   const agentUnavailableNotifyAt = new Map<string, number>();
   const RECENT_IMAGE_WINDOW_MS = 5 * 60 * 1000;
@@ -3886,4 +3952,18 @@ export function segmentsToRaw(message: NapcatMessageEvent['message']): string {
 
 function decodeCqValue(value: string): string {
   return String(value || '').replace(/&amp;/g, '&').replace(/&#91;/g, '[').replace(/&#93;/g, ']').replace(/&#44;/g, ',');
+}
+
+function mergePromptContinuation(prefix: string, addition: string): string {
+  const left = String(prefix || '').trimEnd();
+  let right = String(addition || '').trim();
+  if (!left) return right;
+  if (!right) return left;
+  const operator = '(?:换成|改成|改为|变成|换为|替换成|调整成|调整为|设置成|设置为|穿上|戴上|改穿|换上|着装为)';
+  const leftOperator = left.match(new RegExp('(' + operator + ')\\s*$'))?.[1];
+  const rightOperator = right.match(new RegExp('^' + operator))?.[0];
+  if (leftOperator && rightOperator === leftOperator) right = right.slice(rightOperator.length).trimStart();
+  if (!right) return left;
+  const separator = /[A-Za-z0-9]$/.test(left) && /^[A-Za-z0-9]/.test(right) ? ' ' : '';
+  return left + separator + right;
 }

@@ -89,6 +89,55 @@ test('failure persistence: failed tool round keeps user message and tool exchang
   assert.ok(messages.some((message) => message.role === 'tool'), 'tool results must survive');
 });
 
+test('capability catalog is never exposed through failed-turn fallback', async () => {
+  const cfg = baseConfig();
+  const sessions = new InMemoryAgentSessionManager({});
+  const catalog = '可用能力目录（2 项）：\n- image.edit（改图）\n- web.search（搜索）';
+  const spec = normalizeToolSpec({
+    name: 'capability.catalog', title: '能力目录', description: 'internal catalog',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+    riskLevel: 'low', outputKinds: ['text'], exposure: 'domain',
+  });
+  let calls = 0;
+  const client = {
+    async chat() {
+      calls += 1;
+      if (calls === 1) return {
+        text: '', toolCalls: [{ id: 'catalog-1', name: 'capability.catalog', arguments: {} }], finishReason: 'tool_calls',
+      };
+      throw new Error('provider unavailable');
+    },
+    can: () => true,
+  };
+  const host = hostFor(cfg, client, sessions, [
+    { spec, handler: async () => ({ ok: true, toolName: 'capability.catalog', content: catalog, outputs: [{ kind: 'text', text: catalog }] }) },
+  ]);
+  const outcome = await host({
+    text: '帮我看下你有哪些能力', chatType: 'private', userId: '7', sessionId: 'private:7', userRole: 'user',
+  });
+  assert.match(outcome.text, /生成或修改图片/);
+  assert.doesNotMatch(outcome.text, /可用能力目录|image\.edit|web\.search/);
+  assert.equal(outcome.handled, true, 'failed catalog lookups get a short safe explanation');
+});
+
+test('model reply that echoes the capability directory is reduced to a user summary', async () => {
+  const cfg = baseConfig();
+  const sessions = new InMemoryAgentSessionManager({});
+  const client = {
+    async chat() {
+      return { text: '可用能力目录（2 项）：\n- image.edit（改图）\n- web.search（搜索）', raw: {}, finishReason: 'stop' };
+    },
+    can: () => true,
+  };
+  const host = hostFor(cfg, client, sessions);
+  const outcome = await host({
+    text: '帮我看下你有哪些能力', chatType: 'private', userId: '8', sessionId: 'private:8', userRole: 'user',
+  });
+  assert.equal(outcome.status, 'completed');
+  assert.match(outcome.text, /生成或修改图片/);
+  assert.doesNotMatch(outcome.text, /可用能力目录|image\.edit|web\.search/);
+});
+
 test('failure persistence: resume turn does not fabricate a user message', async () => {
   const cfg = baseConfig();
   const sessions = new InMemoryAgentSessionManager({

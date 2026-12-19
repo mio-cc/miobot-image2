@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { builtinCapabilityDescriptors } from '../dist/packages/orchestration/src/index.js';
 import { cloudbaseDialect } from '../dist/packages/model/src/dialects/cloudbase.js';
+import { cloudbaseRelayImageDialect } from '../dist/packages/model/src/dialects/cloudbase.js';
 import { openAiDialect } from '../dist/packages/model/src/dialects/openai.js';
 import { ModelCapabilityHandler } from '../dist/apps/bot/src/capability-model.js';
 import { ExplicitExecutor } from '../dist/apps/bot/src/explicit-executor.js';
@@ -197,6 +198,23 @@ test('CloudBase maps optional image settings and does not invent resolution defa
     assert.equal(key in defaults.body, false, key + ' is left to the upstream default when omitted');
   }
   assert.equal(defaults.body.footnote, ' ');
+});
+
+test('CloudBase relay改图保留同一接口的 prompt、引用图片与固定空格水印控制', () => {
+  const plan = cloudbaseRelayImageDialect.buildImageEdit(
+    { ...NODE, inferenceBaseUrl: NODE.baseUrl },
+    {
+      model: 'cloudbase/hy-image-v3.5-preview', prompt: '把服装换成水手服',
+      images: ['https://img.example/input.png'], size: '1536x1024',
+    },
+  );
+  assert.equal(plan.url, 'https://api.example.com/v1/chat/completions');
+  assert.equal(plan.body.model, 'cloudbase/hy-image-v3.5-preview');
+  const content = plan.body.messages.at(-1).content;
+  assert.match(content[0].text, /把服装换成水手服/);
+  assert.match(content[0].text, /<mio-image-options>/);
+  assert.deepEqual(content[1], { type: 'image_url', image_url: { url: 'https://img.example/input.png' } });
+  assert.equal('footnote' in plan.body, false, 'relay uses the fixed whitespace control internally');
 });
 
 test('CloudBase enforces documented dimensions while other API dialects filter CloudBase-only fields', () => {

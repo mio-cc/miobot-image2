@@ -108,6 +108,10 @@ export const BUILTIN_PROFILE_RULES: ProfileRule[] = [
   // grok-2-image / 其它 *image 名
   { test: /grok[-_\s.\w]*image/i, profile: GROK_IMAGE_PROFILE },
   { test: /gemini[-_\s.\w]*image|imagen|nano[-_\s]?banana/i, profile: GEMINI_IMAGE_PROFILE },
+  // CloudBase Hy Image v3.5 uses the same image operation for generation and
+  // reference-image editing. Keep the namespace match narrow so unrelated
+  // models whose names merely contain hy remain unknown.
+  { test: /(?:^|[/:])hy[-_]?image(?:[-_.:/]|$)/i, profile: GENERIC_IMAGE_PROFILE },
   { test: /qwen[-_\s]?image|wan[-_\s]?x|wanx/i, profile: GENERIC_IMAGE_PROFILE },
   // Z-Image / Z-Anime 蒸馏小模型（ZImageTurbo_INT8 / ZAnimeDistill_8Step_INT8 等）：
   // 同属自建生图权重，认不出会退成 TEXT_ONLY 并静默降级成文字回复。
