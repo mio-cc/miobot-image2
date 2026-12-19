@@ -1664,7 +1664,9 @@ const memoryService = memoryBackend === 'qdrant'
     clearAgentSession: (sessionId) => clearAgentSession(sessionId),
     // 目录能力标注：主脑看目录就知道每个模型「能干什么、结论从哪来」，不用靠猜名字。
     describeModelCapability: (model, nodeIndex) => {
-      const node = getConfig().llm.apiKeys?.[nodeIndex];
+      // 能力记忆写入的是 toModelNodes() 生成的节点（含 credentialFingerprint）。
+      // 查询必须使用同一份转换，否则 learned-call 会因为 key 不同而丢失。
+      const node = toModelNodes(getConfig())[nodeIndex];
       const resolved = getRegistry().resolve(model, node);
       return { operations: resolved.operations, source: resolved.source };
     },

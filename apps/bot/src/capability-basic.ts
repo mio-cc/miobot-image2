@@ -263,7 +263,7 @@ export class ModelCatalogCapabilityHandler implements CapabilityHandler {
         const info = this.capabilityQuery?.describe?.(model, index);
         if (!info) return model;
         const ops = info.operations.filter((op) => op !== 'chat');
-        const tag = ops.length ? ops.join('/') : '仅对话';
+        const tag = ops.length ? ops.join('/') : info.operations.includes('chat') ? '仅对话' : '未验证';
         return `${model} [${tag}; ${info.source}]`;
       });
       lines.push(`- 节点 ${index} ${node.name || '未命名'}: ${described.join(', ')}`);
