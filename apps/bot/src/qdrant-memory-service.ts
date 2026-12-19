@@ -7,6 +7,7 @@ import type { ModelFallbackController } from './model-fallback.js';
 import {
   OpenAIEmbeddingProvider,
   memoryDayKey,
+  type EmbeddingInputType,
   type EmbeddingProvider,
   type IngestMemoryInput,
   type MemoryContextResult,
@@ -174,8 +175,8 @@ export class QdrantMemoryService {
     try { return Boolean(this.options.isRejectedMessageId?.(messageId)); } catch { return false; }
   }
 
-  private async embed(input: string[]): Promise<number[][]> {
-    return this.embedding.embed(input);
+  private async embed(input: string[], inputType: EmbeddingInputType): Promise<number[][]> {
+    return this.embedding.embed(input, inputType);
   }
 
   async ingest(input: IngestMemoryInput): Promise<{ ok: boolean; indexed: number; deduped?: boolean; error?: string }> {
@@ -191,7 +192,7 @@ export class QdrantMemoryService {
     const embeddable = items.map((item, index) => ({ item, index })).filter(({ item }) => item.text);
     if (!embeddable.length) return results;
     let vectors: number[][];
-    try { vectors = await this.embed(embeddable.map(({ item }) => item.text)); } catch (error) {
+    try { vectors = await this.embed(embeddable.map(({ item }) => item.text), 'passage'); } catch (error) {
       const message = String((error as Error)?.message || error);
       return results.map(() => ({ ok: false, indexed: 0, error: message }));
     }
@@ -262,7 +263,7 @@ export class QdrantMemoryService {
     let queryVector: number[] | undefined;
     let degraded = false;
     if (query) {
-      try { queryVector = (await this.embed([query]))[0]; } catch (error) { degraded = true; this.options.logger?.warn("qdrant query embedding failed", { error: String((error as Error)?.message || error) }); }
+      try { queryVector = (await this.embed([query], 'query'))[0]; } catch (error) { degraded = true; this.options.logger?.warn("qdrant query embedding failed", { error: String((error as Error)?.message || error) }); }
     }
     const hits: MemoryHit[] = [];
     for (const scope of filters) {

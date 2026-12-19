@@ -27,8 +27,10 @@ export function memoryDayKey(value: string | number | Date): string {
 export interface EmbeddingProvider {
   readonly model: string;
   readonly dimensions: number;
-  embed(texts: string[]): Promise<number[][]>;
+  embed(texts: string[], inputType?: EmbeddingInputType): Promise<number[][]>;
 }
+
+export type EmbeddingInputType = 'query' | 'passage';
 
 function nodeEmbeddingUrl(baseUrl: string): string {
   const base = String(baseUrl || '').trim().replace(/\/+$/, '');
@@ -48,7 +50,7 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
     private readonly fallback?: ModelFallbackController,
   ) {}
 
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[], inputType: EmbeddingInputType = 'passage'): Promise<number[][]> {
     const clean = (texts || []).map((text) => String(text || '').trim()).filter(Boolean).slice(0, 32);
     if (!clean.length) return [];
     const cfg = this.getConfig();
@@ -59,19 +61,37 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
       const node = cfg.llm.apiKeys[Number(nodeIndex) || 0];
       if (!node || !node.enabled) throw new Error('embedding_node_unavailable');
       if (!String(model || '').trim()) throw new Error('embedding_model_missing');
-      const response = await fetch(nodeEmbeddingUrl(node.baseUrl), {
+      const endpoint = nodeEmbeddingUrl(node.baseUrl);
+      const headers = {
+        authorization: `Bearer ${String(node.key || '')}`,
+        'content-type': 'application/json',
+        ...(node.headers || {}),
+      };
+      const knownAsymmetricModel = /nemotron.*embed|embed.*nemotron/i.test(String(model));
+      const request = async (withInputType: boolean): Promise<Response> => fetch(endpoint, {
         method: 'POST',
-        headers: {
-          authorization: `Bearer ${String(node.key || '')}`,
-          'content-type': 'application/json',
-          ...(node.headers || {}),
-        },
-        body: JSON.stringify({ model, input: clean }),
+        headers,
+        body: JSON.stringify({
+          model,
+          input: clean,
+          ...(withInputType ? { input_type: inputType } : {}),
+        }),
         signal: AbortSignal.timeout(30000),
       });
+      let response = await request(knownAsymmetricModel);
+      let errorBody = '';
       if (!response.ok) {
-        const body = await response.text().catch(() => '');
-        throw new Error(`embedding_http_${response.status}:${body.slice(0, 200)}`);
+        errorBody = await response.text().catch(() => '');
+        // Some gateways expose asymmetric embedding models without advertising
+        // them in the catalog. Retry only the explicit missing-input_type case;
+        // other providers keep their original single request and payload.
+        if (response.status === 400 && !knownAsymmetricModel && /input[_ -]?type.{0,40}required|asymmetric.{0,80}input/i.test(errorBody)) {
+          response = await request(true);
+          errorBody = response.ok ? '' : await response.text().catch(() => '');
+        }
+      }
+      if (!response.ok) {
+        throw new Error(`embedding_http_${response.status}:${errorBody.slice(0, 200)}`);
       }
       const body = await response.json() as { data?: Array<{ embedding?: unknown }> };
       const embeddings = (body.data || []).map((item) => Array.isArray(item.embedding) ? item.embedding.map(Number) : []);
@@ -403,7 +423,7 @@ export class ChatMemoryService {
     for (let start = 0; start < embeddable.length; start += 32) {
       const chunk = embeddable.slice(start, start + 32);
       try {
-        const embeddings = await this.embedding.embed(chunk.map((item) => item.text));
+        const embeddings = await this.embedding.embed(chunk.map((item) => item.text), 'passage');
         chunk.forEach((item, offset) => {
           const vector = embeddings[offset];
           if (vector?.length) vectors.set(item.index, vector);
@@ -457,7 +477,7 @@ export class ChatMemoryService {
     let queryVector: number[] | undefined;
     let degraded = false;
     try {
-      queryVector = query ? (await this.embedding.embed([query]))[0] : undefined;
+      queryVector = query ? (await this.embedding.embed([query], 'query'))[0] : undefined;
     } catch (error) {
       degraded = true;
       this.options.logger?.warn('memory query embedding failed; falling back to fulltext', { error: String((error as Error)?.message || error) });
@@ -602,7 +622,7 @@ export class ChatMemoryService {
       text: '【会话收尾摘要】' + summary,
       messageId: 'tail:' + hash(input.botId + '|' + (input.groupId || '') + '|' + String(input.userId || '') + '|' + Date.now()),
       source: 'summary',
-    }, (await this.embedding.embed([summary]))[0] || []);
+    }, (await this.embedding.embed([summary], 'passage'))[0] || []);
     return outcome.indexed > 0 ? { ok: true, summaryChars: summary.length } : { ok: false, error: 'embed_failed' };
   }
 
@@ -627,7 +647,7 @@ export class ChatMemoryService {
       if (messages.length < 2) return;
       const summary = String(await this.options.summarize({ namespace: ns, messages }) || '').trim();
       if (!summary) return;
-      const vectors = await this.embedding.embed([summary]);
+      const vectors = await this.embedding.embed([summary], 'passage');
       const vector = vectors[0];
       if (!vector?.length) return;
       const createdAt = new Date().toISOString();
@@ -701,7 +721,7 @@ export class ChatMemoryService {
       // 归并用的向量改为对文本批量重嵌（夜间低峰批任务，成本可接受）。
       let vectors: number[][] = [];
       try {
-        vectors = await this.embedding.embed(docs.map((doc) => doc.text));
+        vectors = await this.embedding.embed(docs.map((doc) => doc.text), 'passage');
       } catch (error) {
         this.options.logger?.warn('memory consolidate embedding failed; skip merge for namespace', { namespace: key, error: String((error as Error)?.message || error) });
       }
