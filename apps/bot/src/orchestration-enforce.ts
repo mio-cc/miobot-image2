@@ -180,7 +180,7 @@ export class OrchestrationEnforcer {
       if (handler && !this.dispatcher.getHandler(handlerId)) this.dispatcher.registerHandler(handlerId, handler);
     }
     for (const kind of MODEL_CAPABILITY_KINDS) {
-      const handler = this.options.handlers?.get(kind) || new ModelCapabilityHandler(this.options.app, kind);
+      const handler = this.options.handlers?.get(kind) || new ModelCapabilityHandler(this.options.app, kind, this.options.getConfig);
       this.dispatcher.registerHandler(kind, handler);
     }
     const sunoComposer = new SunoPromptComposer(this.options.client, this.options.getConfig, this.options.logger, this.options.fallback);
@@ -200,7 +200,7 @@ export class OrchestrationEnforcer {
     this.dispatcher.registerHandler('prompt.enhance', new PromptCapabilityHandler(this.options.client, this.options.getConfig, 'enhance'));
     this.dispatcher.registerHandler('prompt.translate', new PromptCapabilityHandler(this.options.client, this.options.getConfig, 'translate'));
     this.dispatcher.registerHandler('template.list', new TemplateListCapabilityHandler(this.options.getConfig));
-    this.dispatcher.registerHandler('template.use', new ModelCapabilityHandler(this.options.app, 'image.generate'));
+    this.dispatcher.registerHandler('template.use', new ModelCapabilityHandler(this.options.app, 'image.generate', this.options.getConfig));
     this.dispatcher.registerHandler('tts.speak', new TtsCapabilityHandler(this.options.getConfig, this.options.logger));
     this.dispatcher.registerHandler('help', new HelpCapabilityHandler(this.options.getConfig));
     this.dispatcher.registerHandler('model.catalog.list', new ModelCatalogCapabilityHandler(

@@ -755,8 +755,10 @@ export class ModelClient {
     }
     const plan = build(dialect, node);
     if (op === 'image.generate' || op === 'image.edit') {
+      const requestDimensions = imageRequestDimensions(plan.body);
       this.logger?.info?.('model image request route', {
         op, nodeIndex, model, dialect: dialect.id, method: plan.method, route: safeRequestRoute(plan.url),
+        ...requestDimensions,
       });
     }
     const resolvedTimeout = Math.max(1, Math.trunc(timeoutMs ?? this.timeoutMs));
@@ -906,6 +908,16 @@ export class ModelClient {
         && node.models.some((m) => String(m || '').trim().toLowerCase() === expected))
       .map(({ index }) => index);
   }
+}
+
+function imageRequestDimensions(body: unknown): Record<string, unknown> {
+  if (!body || typeof body !== 'object' || (typeof FormData !== 'undefined' && body instanceof FormData)) return {};
+  const record = body as Record<string, unknown>;
+  const fields = ['size', 'width', 'height', 'image_size', 'aspect_ratio', 'resolution', 'generate_max_pixels'];
+  return Object.fromEntries(fields.filter((key) => {
+    const value = record[key];
+    return typeof value === 'string' || typeof value === 'number';
+  }).map((key) => [key, record[key]]));
 }
 
 export function createModelClient(options: ModelClientOptions): ModelClient {

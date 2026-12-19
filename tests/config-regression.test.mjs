@@ -260,7 +260,7 @@ test('config regression: 退役字段不会从旧 config.json 里漏回来', () 
   assert.equal(cfg.napcat.mountOutputContainerDir, '/app/napcat/output');
 
   // 同段里活着的字段不能被误伤
-  assert.equal(cfg.bot.imageCompression.enabled, true);
+  assert.equal(cfg.bot.imageCompression.enabled, false);
   assert.equal(typeof cfg.bot.imageCompression.scale, 'number');
   assert.equal(typeof cfg.freeMode.maxInputImages, 'number');
   assert.equal(typeof cfg.llm.enhanceNodeIndex, 'number');

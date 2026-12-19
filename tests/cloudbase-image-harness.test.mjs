@@ -65,6 +65,36 @@ test('image tool forwards model-selected CloudBase parameters into the explicit 
   assert.equal(captured.params.generateMaxPixels, 4194304);
 });
 
+test('explicit CloudBase 4K request supplies missing size and keeps compression off by default', async () => {
+  const cfg = createDefaultConfig();
+  cfg.llm.imageNodeIndex = 0;
+  cfg.llm.imageModel = 'cloudbase/hy-image-v3.5-preview';
+  cfg.llm.apiKeys = [{ name: 'CloudBase', baseUrl: 'https://api.example.com/v1', key: 'test-key', kind: 'llm', dialect: 'cloudbase' }];
+  let captured;
+  const handler = new ModelCapabilityHandler({
+    engine: {
+      async handleExplicit(kind, input, params) {
+        captured = { kind, input, params };
+        return { kind, handled: true, images: ['https://img.example/result.png'], decision: { reason: 'ok' } };
+      },
+    },
+    sessions: { clear() {} },
+  }, 'image.generate', () => cfg);
+
+  const result = await handler.execute({
+    plan: { planId: 'image-4k-plan' },
+    step: { id: 'image-4k-step', capability: 'image.generate', args: { prompt: 'anime desktop wallpaper', generate_max_pixels: 4194304 } },
+    request: { text: '生成一张 4K 横版动漫桌面壁纸', chat: { type: 'private' }, user: { qq: 'u1' }, attachments: [] },
+  });
+
+  assert.equal(result.status, 'success');
+  assert.equal(captured.params.size, '3840x2160');
+  assert.equal(captured.params.width, 3840);
+  assert.equal(captured.params.height, 2160);
+  assert.equal(captured.params.generateMaxPixels, undefined);
+  assert.equal(createDefaultConfig().bot.imageCompression.enabled, false);
+});
+
 test('explicit image execution preserves CloudBase settings at the provider boundary', async () => {
   const cfg = createDefaultConfig();
   cfg.llm.imageEnabled = true;

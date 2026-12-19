@@ -2,6 +2,9 @@ import { IMAGE_SIZE_PRESETS as IMAGE_SIZE_PRESETS_SRC } from '../../../packages/
 import type { BotApp } from './app.js';
 import type { RuntimeInput as BotEngineInput, RuntimeResult as BotEngineResult } from './runtime-types.js';
 import type { CapabilityHandler, CapabilityInvocation, ExecutionOutput, ExecutionResult } from '../../../packages/orchestration/src/index.js';
+import type { AppConfig } from '../../../packages/config/src/index.js';
+import { dialectFor } from '../../../packages/model/src/index.js';
+import { toModelNodes } from './config-bridge.js';
 
 export type ModelCapabilityKind = 'image.generate' | 'image.edit' | 'image.interrogate' | 'video.generate' | 'chat.reply';
 
@@ -22,6 +25,17 @@ export function resolveImageSize(value: unknown): { size?: string; width?: numbe
   return { size: raw };
 }
 
+/** Honor an explicit user size when the main model omits optional image dimensions. */
+function explicitCloudBaseSizeRequest(text: string): { width: number; height: number } | undefined {
+  const value = String(text || '');
+  const exact = value.match(/(?:^|\D)(\d{3,5})\s*[x×]\s*(\d{3,5})(?:$|\D)/i);
+  if (exact) return { width: Number(exact[1]), height: Number(exact[2]) };
+  if (!/(?:\b4\s*k\b|4k超清|超清4k|四千(?:像素|分辨率)?)/i.test(value)) return undefined;
+  if (/(?:正方|方形|square)/i.test(value)) return { width: 4096, height: 4096 };
+  if (/(?:竖屏|竖版|手机(?:屏|壁纸)|portrait|vertical|9\s*[:：/]\s*16)/i.test(value)) return { width: 2160, height: 3840 };
+  return { width: 3840, height: 2160 };
+}
+
 export function mergeImageUrls(primary: string[], extra: unknown): string[] {
   const value = typeof extra === 'string' ? extra.trim() : '';
   return Array.from(new Set([...primary, ...(value ? [value] : [])].filter(Boolean)));
@@ -31,6 +45,7 @@ export class ModelCapabilityHandler implements CapabilityHandler {
   constructor(
     private readonly app: BotApp,
     private readonly kind: ModelCapabilityKind,
+    private readonly getConfig?: () => AppConfig,
   ) {}
 
   private input(invocation: CapabilityInvocation): BotEngineInput {
@@ -76,12 +91,22 @@ export class ModelCapabilityHandler implements CapabilityHandler {
           diagnostics: { missingInformation: ['参考图'] },
         };
       }
-      const size = resolveImageSize(args.size);
-      const width = typeof args.width === 'number' && Number.isInteger(args.width) ? args.width : undefined;
-      const height = typeof args.height === 'number' && Number.isInteger(args.height) ? args.height : undefined;
+      const cfg = this.getConfig?.();
+      const configuredModelNodes = cfg ? toModelNodes(cfg) : [];
+      const imageModel = cfg?.llm.imageModel || '';
+      const configuredImageNode = cfg ? configuredModelNodes[cfg.llm.imageNodeIndex] : undefined;
+      const cloudBaseRoute = Boolean(configuredImageNode && dialectFor(configuredImageNode, imageModel).id === 'cloudbase');
+      const requestedCloudBaseSize = this.kind === 'image.generate' && cloudBaseRoute
+        ? explicitCloudBaseSizeRequest(invocation.request.text)
+        : undefined;
+      const size = requestedCloudBaseSize
+        ? { size: String(requestedCloudBaseSize.width) + 'x' + String(requestedCloudBaseSize.height), ...requestedCloudBaseSize }
+        : resolveImageSize(args.size);
+      const width = requestedCloudBaseSize?.width ?? (typeof args.width === 'number' && Number.isInteger(args.width) ? args.width : undefined);
+      const height = requestedCloudBaseSize?.height ?? (typeof args.height === 'number' && Number.isInteger(args.height) ? args.height : undefined);
       const exactSize = size.size || (width !== undefined && height !== undefined ? String(width) + 'x' + String(height) : undefined);
       const useSearchTool = args.use_search_tool ?? args.useSearchTool;
-      const hasRawSize = typeof args.size === 'string' && args.size.trim() && args.size.trim().toLowerCase() !== 'auto';
+      const hasRawSize = !requestedCloudBaseSize && typeof args.size === 'string' && args.size.trim() && args.size.trim().toLowerCase() !== 'auto';
       if ((this.kind === 'image.generate' || this.kind === 'image.edit')
         && ((width === undefined) !== (height === undefined) || (hasRawSize && (width !== undefined || height !== undefined)))) {
         const message = (width === undefined) !== (height === undefined)
@@ -105,7 +130,7 @@ export class ModelCapabilityHandler implements CapabilityHandler {
         ...(typeof args.quality === 'string' ? { quality: args.quality } : {}),
         ...(typeof args.templateId === 'string' ? { templateId: args.templateId } : {}),
         ...(Number.isSafeInteger(args.seed) ? { seed: Number(args.seed) } : {}),
-        ...(Number.isSafeInteger(args.generate_max_pixels ?? args.generateMaxPixels) ? { generateMaxPixels: Number(args.generate_max_pixels ?? args.generateMaxPixels) } : {}),
+        ...(!requestedCloudBaseSize && Number.isSafeInteger(args.generate_max_pixels ?? args.generateMaxPixels) ? { generateMaxPixels: Number(args.generate_max_pixels ?? args.generateMaxPixels) } : {}),
         ...(Number.isSafeInteger(args.resize_max_pixels ?? args.resizeMaxPixels) ? { resizeMaxPixels: Number(args.resize_max_pixels ?? args.resizeMaxPixels) } : {}),
         ...(typeof args.footnote === 'string' ? { footnote: args.footnote } : {}),
         ...(typeof useSearchTool === 'boolean' ? { useSearchTool } : {}),
