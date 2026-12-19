@@ -13,7 +13,7 @@ import type {
   ToolCall as ModelToolCall,
 } from '../../../packages/model/src/index.js';
 import { isToolErrorCode, makeToolError, type ToolError } from '../../../packages/tool-runtime/src/index.js';
-import { isFailoverWorthyError, type ModelFallbackController } from './model-fallback.js';
+import { isFailoverWorthyError, type FallbackSecondaryBinding, type ModelFallbackController } from './model-fallback.js';
 
 export interface AgentModelPortOptions {
   defaultNodeIndex?: number;
@@ -38,6 +38,22 @@ export interface AgentModelPortOptions {
  */
 export function createAgentModelPort(client: Pick<ModelClient, 'chat'>, options: AgentModelPortOptions = {}): AgentModelPort {
   const fallbackPurpose = options.fallbackPurpose || 'main';
+  // If the primary fails once inside a multi-round tool turn, keep the rest of
+  // that turn on the already selected secondary. Re-probing the same broken
+  // primary on the next model round adds latency and can burn another timeout.
+  // The controller still owns cross-turn sticky/cooldown policy; this map is
+  // deliberately turn-scoped and bounded.
+  const turnSecondary = new Map<string, { target: FallbackSecondaryBinding; at: number }>();
+  const pruneTurnSecondary = (now: number): void => {
+    for (const [turnId, entry] of turnSecondary) {
+      if (now - entry.at > 10 * 60_000) turnSecondary.delete(turnId);
+    }
+    while (turnSecondary.size > 256) {
+      const oldest = turnSecondary.keys().next().value;
+      if (oldest === undefined) break;
+      turnSecondary.delete(oldest);
+    }
+  };
   return {
     async chat(request: AgentModelRequest): Promise<AgentModelResponse> {
       const messages: ChatMessage[] = request.messages.map(toModelMessage);
@@ -96,6 +112,22 @@ export function createAgentModelPort(client: Pick<ModelClient, 'chat'>, options:
       && !(decision.secondary.nodeIndex === primaryNode && decision.secondary.model === request.model)
       ? decision.secondary
       : undefined;
+    const turnId = String(request.turnId || '').trim();
+    if (turnId) {
+      const now = Date.now();
+      pruneTurnSecondary(now);
+      const prior = turnSecondary.get(turnId);
+      const canFollowPrior = prior
+        && secondary
+        && decision.mode !== 'locked-primary'
+        && prior.target.nodeIndex === secondary.nodeIndex
+        && prior.target.model === secondary.model;
+      if (canFollowPrior) {
+        turnSecondary.set(turnId, { ...prior, at: now });
+        return toAgentResponse(await chatWithAbort(client, secondary.nodeIndex, { ...chatRequest, model: secondary.model }, request.signal));
+      }
+      if (prior && !canFollowPrior) turnSecondary.delete(turnId);
+    }
     if (decision.mode !== 'bypass' && decision.slot === 'secondary' && secondary) {
       // 锁定备 / 粘滞 / 跟随粘滞：直接用备，失败按现行为抛出（不切不计数）。
       return toAgentResponse(await chatWithAbort(client, secondary.nodeIndex, { ...chatRequest, model: secondary.model }, request.signal));
@@ -114,6 +146,7 @@ export function createAgentModelPort(client: Pick<ModelClient, 'chat'>, options:
       if (!secondary || !isFailoverWorthyError(error)) throw error;
       const { retryWithSecondary } = controller.onPrimaryFailure(decision, error);
       if (!retryWithSecondary) throw error;
+      if (turnId && secondary) turnSecondary.set(turnId, { target: secondary, at: Date.now() });
       // 立即切备用重试**本次请求**（由备产生回答；备也失败则按现行为抛出）。
       return toAgentResponse(await chatWithAbort(client, secondary.nodeIndex, { ...chatRequest, model: secondary.model }, request.signal));
     }

@@ -310,7 +310,8 @@ export function defaultOrchestrationConfig(): OrchestrationConfig {
         includeAssistantReplies: true,
         includeAttachments: true,
         maxTextCharsPerMessage: 10000,
-        coalesceWindowMs: 400,
+        // 收集紧邻触发消息的补充内容，同时把固定的首轮回复等待控制在较短范围。
+        coalesceWindowMs: 150,
       },
       retention: {
         cleanupIntervalDays: 3,

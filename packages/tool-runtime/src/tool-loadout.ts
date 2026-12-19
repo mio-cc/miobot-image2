@@ -60,6 +60,8 @@ export function resolveToolLoadout(specs: ToolSpec[], request: ToolLoadoutReques
     candidates.push(spec);
   }
   candidates.sort((a, b) => {
+    const extraRank = Number(extras.has(a.name)) - Number(extras.has(b.name));
+    if (extraRank !== 0) return extraRank > 0 ? -1 : 1;
     const rank = EXPOSURE_RANK[a.exposure || 'domain'] - EXPOSURE_RANK[b.exposure || 'domain'];
     return rank !== 0 ? rank : a.name.localeCompare(b.name);
   });

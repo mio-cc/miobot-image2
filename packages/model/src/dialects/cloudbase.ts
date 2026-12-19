@@ -46,6 +46,11 @@ export function stripCloudBaseModelPrefix(model: string): string {
   return stripped || value;
 }
 
+export function isCloudBaseImageModel(model: string): boolean {
+  const value = String(model || '').trim().toLowerCase().replace(/^cloudbase\//, '');
+  return /^hy-image-v3\.5-preview(?:$|[/:._-])/.test(value);
+}
+
 function unsupported(operation: string): never {
   throw new ModelError(`CloudBase dialect does not support ${operation}`, {
     category: 'validation',
@@ -100,6 +105,7 @@ function applyImageOptions(
 function buildBody(
   req: ImageGenerationRequest | ImageEditRequest,
   images: string[] = [],
+  preserveModelId = false,
 ): CloudBaseImageRequestBody {
   const content: CloudBaseContentPart[] = [{ type: 'text', text: req.prompt }];
   for (const image of images) {
@@ -115,7 +121,7 @@ function buildBody(
     throw new ModelError('CloudBase conversationHistory and assembledHistory must be arrays of messages', { category: 'validation', retryable: false, code: 'invalid_assembled_history' });
   }
   const body: CloudBaseImageRequestBody = {
-    model: stripCloudBaseModelPrefix(req.model),
+    model: preserveModelId ? req.model : stripCloudBaseModelPrefix(req.model),
     messages: [...conversationHistory, ...assembledHistory, { role: 'user', content }],
   };
   applyImageOptions(body, req);
@@ -145,6 +151,16 @@ function buildImagePlan(node: ModelNode, body: CloudBaseImageRequestBody): Reque
   return {
     method: 'POST',
     url,
+    headers: bearerHeaders(node.apiKey, node.headers),
+    body,
+  };
+}
+
+function buildOpenAiRelayImagePlan(node: ModelNode, body: CloudBaseImageRequestBody): RequestPlan {
+  const baseUrl = String(node.inferenceBaseUrl || node.baseUrl || '').trim();
+  return {
+    method: 'POST',
+    url: joinUrl(baseUrl, '/chat/completions'),
     headers: bearerHeaders(node.apiKey, node.headers),
     body,
   };
@@ -214,13 +230,32 @@ function imageValuesFromChoice(value: unknown): unknown[] {
 
   // Some compatible gateways put OpenAI-style image content parts under
   // choices[].message.content instead of CloudBase's delta.image field.
-  return Array.isArray(message.content) ? message.content.filter((part) => {
+  if (Array.isArray(message.content)) return message.content.filter((part) => {
     const item = asRecord(part);
     return /image/i.test(String(item.type || ''))
       || item.image_url !== undefined || item.url !== undefined
       || item.b64_json !== undefined || item.base64 !== undefined
       || item.image_base64 !== undefined || item.image_data !== undefined;
-  }) : [];
+  });
+
+  if (typeof message.content !== 'string') return [];
+  const content = message.content.trim();
+  if (!content) return [];
+  if (/^(?:\{|\[)/.test(content)) {
+    try {
+      const parsed = JSON.parse(content) as unknown;
+      const record = asRecord(parsed);
+      if (Array.isArray(record.images)) return record.images;
+      if (Array.isArray(record.data)) return record.data;
+      if (record.image !== undefined) return [record.image];
+      if (record.url || record.b64_json || record.base64 || record.image_base64 || record.image_data) return [record];
+    } catch { /* continue with Markdown and direct URL forms */ }
+  }
+  const markdownImages = [...content.matchAll(/!\[[^\]]*\]\((https?:\/\/[^)\s]+|data:image\/[^)\s]+)\)/gi)]
+    .map((match) => match[1]);
+  if (markdownImages.length) return markdownImages;
+  if (/^(?:https?:\/\/|data:image\/)/i.test(content)) return [content];
+  return [];
 }
 
 /** Parse CloudBase choices[].delta.image and compatible image response envelopes. */
@@ -309,6 +344,35 @@ export const cloudbaseDialect: Dialect = {
   },
   buildImageEdit(node: ModelNode, req: ImageEditRequest): RequestPlan {
     return buildImagePlan(node, buildBody(req, req.images));
+  },
+  parseImage: parseCloudBaseImages,
+};
+
+/**
+ * CloudBase image models exposed through an OpenAI-compatible relay still use
+ * the Chat Completions request envelope. The relay routes by the configured
+ * model id, so keep its cloudbase/ prefix and call /chat/completions instead
+ * of sending an OpenAI Images API body to /images/generations.
+ */
+export const cloudbaseRelayImageDialect: Dialect = {
+  id: 'cloudbase',
+  supports: (operation) => OPS.includes(operation),
+  buildChat(node, req) {
+    return cloudbaseDialect.buildChat(node, req);
+  },
+  parseChat(data, context) {
+    return cloudbaseDialect.parseChat(data, context);
+  },
+  buildImageGeneration(node: ModelNode, req: ImageGenerationRequest): RequestPlan {
+    if (req.count !== undefined && req.count !== 1) {
+      throw new ModelError('CloudBase generates one image per request; call ModelClient.generateImages for bounded multi-image generation', {
+        category: 'validation', retryable: false, code: 'unsupported_native_image_count',
+      });
+    }
+    return buildOpenAiRelayImagePlan(node, buildBody(req, [], true));
+  },
+  buildImageEdit(node: ModelNode, req: ImageEditRequest): RequestPlan {
+    return buildOpenAiRelayImagePlan(node, buildBody(req, req.images, true));
   },
   parseImage: parseCloudBaseImages,
 };

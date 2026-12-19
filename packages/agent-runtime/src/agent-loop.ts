@@ -55,6 +55,8 @@ import { DEFAULT_AGENT_FEATURE_FLAG } from './types.js';
 
 export interface AgentModelRequest {
   model: string;
+  /** Stable id for every provider call within one Agent turn. */
+  turnId?: string;
   nodeIndex?: number;
   messages: AgentMessage[];
   tools: AgentToolSpec[];
@@ -645,6 +647,7 @@ export class AgentRuntime implements AgentLoop {
       }
       const chatArgs = () => ({
         model: this.deps.mainModel,
+        turnId: input.turnId,
         ...(this.deps.nodeIndex !== undefined ? { nodeIndex: this.deps.nodeIndex } : {}),
         messages: workingMessages.map((message) => structuredClone(message)),
         tools,
@@ -980,10 +983,20 @@ export class AgentRuntime implements AgentLoop {
     // 执行层仍有 isOwner 校验兜底）；非 owner 会话不追加——owner 类工具对普通用户保持不可见。
     const isOwnerContext = String((input.metadata as Record<string, unknown> | undefined)?.userRole || '') === 'owner';
     const ownerExtraTools = isOwnerContext ? ['owner.model.list'] : undefined;
+    // MCP uses one bounded root tool per server. Keep those roots discoverable
+    // even when the broader searchable-tool switch is off; the root itself
+    // performs action-level allowlisting and avoids hiding connected servers
+    // behind a setting that was intended for large third-party tool catalogs.
+    const mcpRootTools = this.deps.toolRegistry
+      ? this.deps.toolRegistry.list({ enabledOnly: true })
+        .filter((spec) => spec.exposure === 'searchable' && spec.name.startsWith('mcp.'))
+        .map((spec) => spec.name)
+      : [];
+    const extraToolNames = [...(ownerExtraTools || []), ...mcpRootTools];
     const exposed = this.deps.toolRegistry
       ? this.deps.toolRegistry.resolveLoadout({
         exposures: this.deps.toolSearchEnabled ? ['core', 'domain', 'searchable'] : ['core', 'domain'],
-        ...(ownerExtraTools ? { extraToolNames: ownerExtraTools } : {}),
+        ...(extraToolNames.length ? { extraToolNames } : {}),
         ...(requested ? { enabledToolNames: [...requested] } : {}),
         ...(input.availableContext ? { availableContext: input.availableContext } : {}),
         maxTools: this.limits.maxToolsPerTurn,

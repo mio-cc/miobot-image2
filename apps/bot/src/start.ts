@@ -64,7 +64,7 @@ import { fileURLToPath } from 'node:url';
 import { assertSafePublicUrl } from '../../../packages/browser-render/src/index.js';
 import { TriggerIntentChecker } from './trigger-intent.js';
 import { ScheduleCapabilityHandler } from './capability-schedule.js';
-import { loadCapabilityPlugins, pluginManifestPath } from './capability-plugins.js';
+import { createCapabilityPluginReloader, pluginManifestPath } from './capability-plugins.js';
 import { McpServerManager } from './mcp-server-manager.js';
 import { McpCredentialStore } from './mcp-credential-store.js';
 import { RuntimeAdapterCapabilityHandler, executionFromBotResult } from './capability-runtime-adapters.js';
@@ -957,6 +957,24 @@ const memoryService = memoryBackend === 'qdrant'
     }
   };
 
+  // 群历史是上下文增强，miohh/桥接后端一次读取可能需要数秒。短 TTL 共享最近
+  // 结果和同一群的在途请求，避免同一波消息为相同历史重复打远端；runtime 仍会
+  // 按当前消息 id 过滤锚点，所以不会把当前触发消息误注入上下文。
+  const groupHistoryCache = new Map<string, { at: number; messages: NapcatHistoryMessage[] }>();
+  const groupHistoryInflight = new Map<string, { anchor: string; promise: Promise<NapcatHistoryMessage[]> }>();
+  const groupHistoryCacheTtlMs = 300;
+  const groupHistoryCacheLimit = 256;
+  const pruneGroupHistoryCache = (now: number): void => {
+    for (const [key, entry] of groupHistoryCache) {
+      if (now - entry.at > groupHistoryCacheTtlMs * 4) groupHistoryCache.delete(key);
+    }
+    while (groupHistoryCache.size > groupHistoryCacheLimit) {
+      const oldest = groupHistoryCache.keys().next().value;
+      if (oldest === undefined) break;
+      groupHistoryCache.delete(oldest);
+    }
+  };
+
   logger.info('OneBot 适配器初始化', {
     backend: (nap.backend || 'napcat'),
     wsUrl: nap.wsUrl,
@@ -1428,7 +1446,9 @@ const memoryService = memoryBackend === 'qdrant'
           ?? inferExposure(id, descriptor?.enabled !== false, (descriptor?.riskLevel as 'low' | 'medium' | 'high' | 'critical') || 'low');
         if (exposure === 'hidden') return true;
         // searchable 且未开工具检索 = 默认 loadout 拿不到，目录同样不列（chat.reply/help/file.delete 等）。
-        return exposure === 'searchable' && getConfig().toolRegistry?.toolSearchEnabled !== true;
+        return exposure === 'searchable'
+          && !String(id).startsWith('mcp.')
+          && getConfig().toolRegistry?.toolSearchEnabled !== true;
       },
       isOwnerContext,
     });
@@ -1454,7 +1474,7 @@ const memoryService = memoryBackend === 'qdrant'
       // 流程编排：目录行尾链标记（发现时可见；紧凑形式 >2 步截断）。
       const flowMarker = formatFlowCatalogMarker(String(d.id), getConfig().orchestration?.capabilityFlows || {});
       const known = DEDICATED_CAP_PAGES.has(String(d.id));
-      return `- ${d.id}（${d.name}）：${String(d.description || '').slice(0, 80)}${d.presentationHint ? '【展示方式推荐：' + d.presentationHint + '】' : ''}${known ? '［有专属配置页］' : ''}${flowMarker}${enabled ? '' : '［已停用］'}`;
+      return `- ${d.id}（${d.name}）：${String(d.description || '').slice(0, 80)}${d.presentationHint ? '【展示方式推荐：' + String(d.presentationHint).slice(0, 600) + '】' : ''}${known ? '［有专属配置页］' : ''}${flowMarker}${enabled ? '' : '［已停用］'}`;
     });
     // 当前 66 项能力全文约 4.3k 字符，远低于 12k 预算；不再按固定 40 行硬截断。
     const fitted = fitCatalogLines(renderedLines);
@@ -1803,9 +1823,12 @@ const memoryService = memoryBackend === 'qdrant'
   logger.info('http capability descriptors registered', { count: httpRegistry.list().length });
   // 编排器就绪后接入能力默认配额解析（featureGate 先于 enforcer 创建，用闭包晚绑定）。
   describeCapabilityForGate = (id) => orchestrationEnforcer.describeCapabilityForGate(id);
+  let capabilityPluginReloader: ReturnType<typeof createCapabilityPluginReloader> | undefined;
+  let capabilityPluginsReady: Promise<void> = Promise.resolve();
+  let botStopping = false;
   // T4.2：插件目录加载（dataDir/capabilities/*.mjs，工厂 (ctx) => {descriptor, handler}）；
   // 清单 plugins.json 供 web 面板进程展示（面板可见）。单个失败只告警不拖垮动动。
-  void (async () => {
+  capabilityPluginsReady = (async () => {
     const capabilitiesDir = path.join(dataDir, 'capabilities');
     // 内置插件目录兜底：部署脚本通常会把 plugins/*.mjs 复制到 dataDir/capabilities；
     // 如果直接运行源码或漏跑部署钩子，启动时也自动补装，且不覆盖已有同名插件。
@@ -1824,11 +1847,17 @@ const memoryService = memoryBackend === 'qdrant'
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code !== 'ENOENT') logger.warn('内置能力插件安装检查失败', { error: String((error as Error)?.message || error) });
     }
-    const manifest = await loadCapabilityPlugins(capabilitiesDir, { getConfig, client, logger, dataDir }, (plugin) => {
+    capabilityPluginReloader = createCapabilityPluginReloader(capabilitiesDir, { getConfig, client, logger, dataDir }, (plugin) => {
       orchestrationEnforcer.registerCapability(plugin.descriptor, plugin.handler);
+    }, (capabilityId) => {
+      orchestrationEnforcer.unregisterCapability(capabilityId);
     }, { logger });
+    const manifest = await capabilityPluginReloader.reload();
+    capabilityPluginReloader.watch();
     if (manifest.length) logger.info('能力插件加载完成', { count: manifest.length, manifestFile: pluginManifestPath(capabilitiesDir) });
-  })().catch((error) => logger.warn('能力插件目录加载异常', { error: String((error as Error)?.message || error) }));
+  })().catch((error) => {
+    logger.warn('能力插件目录加载异常', { error: String((error as Error)?.message || error) });
+  });
   // P2/P3-MCP：MCP servers——McpServerManager 接管（树形根工具：一服务器一根、预算按根计、默认 deny；
   // 状态机 / 目录缓存失效 / 配置 diff 热重载，方案 §4.1/§4.3）。reload() 幂等（无变化 no-op）。
   // P3：OAuth 凭据存储（独立 secret 文件，不进 config.json）+ 状态快照（面板进程读取）+
@@ -2295,6 +2324,10 @@ const memoryService = memoryBackend === 'qdrant'
   clearAgentSession = (sessionId) => agentHost.clearSession(sessionId);
 
   // 记忆命中组装（从 runtime 注入回调里抽出，供正常回合与续跑回合共用）。
+  type MemoryRetrieveResult = Awaited<ReturnType<ChatMemoryService['retrieve']>>;
+  const memoryRetrieveCache = new Map<string, { at: number; promise: Promise<MemoryRetrieveResult> }>();
+  const memoryRetrieveCacheTtlMs = 750;
+  const memoryRetrieveCacheLimit = 256;
   const buildMemoryContext = async (input: {
     chatType: 'group' | 'private';
     groupId?: string | number;
@@ -2304,20 +2337,43 @@ const memoryService = memoryBackend === 'qdrant'
     excludeTexts?: string[];
   }): Promise<string | undefined> => {
     const botId = String(getConfig().bot.botQqId || adapter.selfQqId || 'unknown');
-    const result = await memoryService.retrieve({
+    const memoryCfg = getConfig().contextPolicy;
+    const memoryKey = JSON.stringify({
+      botId, chatType: input.chatType, groupId: input.groupId === undefined ? '' : String(input.groupId),
+      userId: String(input.userId), query: input.query, topK: memoryCfg.memoryTopK,
+      minScore: memoryCfg.memoryMinScore, maxContextChars: memoryCfg.memoryMaxChars,
+      excludeMessageIds: [...(input.excludeMessageIds || [])].map(String).sort(),
+      excludeTexts: [...(input.excludeTexts || [])].map(String).sort(),
+    });
+    const now = Date.now();
+    let cached = memoryRetrieveCache.get(memoryKey);
+    if (!cached || now - cached.at > memoryRetrieveCacheTtlMs) {
+      const promise = memoryService.retrieve({
       botId,
       chatType: input.chatType,
       groupId: input.groupId === undefined ? undefined : String(input.groupId),
       userId: String(input.userId),
       query: input.query,
-      topK: getConfig().contextPolicy.memoryTopK,
-      minScore: getConfig().contextPolicy.memoryMinScore,
-      maxContextChars: getConfig().contextPolicy.memoryMaxChars,
+      topK: memoryCfg.memoryTopK,
+      minScore: memoryCfg.memoryMinScore,
+      maxContextChars: memoryCfg.memoryMaxChars,
       // 跨通道互斥（P0 注入去重，2026-11-07 拍板）：本轮消息 + 群上下文已含 id / 会话历史已含文本，
       // 检索输入侧整条排除——同一内容不再以「记忆 + 群历史/会话历史」双份注入。
       excludeMessageIds: input.excludeMessageIds,
       excludeTexts: input.excludeTexts,
-    });
+      });
+      cached = { at: now, promise };
+      memoryRetrieveCache.set(memoryKey, cached);
+      while (memoryRetrieveCache.size > memoryRetrieveCacheLimit) {
+        const oldest = memoryRetrieveCache.keys().next().value;
+        if (oldest === undefined) break;
+        memoryRetrieveCache.delete(oldest);
+      }
+      void promise.catch(() => {
+        if (memoryRetrieveCache.get(memoryKey)?.promise === promise) memoryRetrieveCache.delete(memoryKey);
+      });
+    }
+    const result = await cached.promise;
     const voiceScope = {
       chatType: input.chatType,
       groupId: input.groupId === undefined ? undefined : String(input.groupId),
@@ -2567,6 +2623,18 @@ const memoryService = memoryBackend === 'qdrant'
       });
     },
     fetchGroupHistory: async (groupId, anchorMessageId, count): Promise<NapcatHistoryMessage[]> => {
+      const normalizedCount = Math.max(1, Math.trunc(Number(count) || 1));
+      const anchorKey = String(anchorMessageId ?? '').trim();
+      const baseKey = `${String(groupId)}:${normalizedCount}`;
+      const cacheKey = `${baseKey}:${anchorKey}`;
+      const now = Date.now();
+      const cached = groupHistoryCache.get(cacheKey);
+      if (cached && now - cached.at <= groupHistoryCacheTtlMs) return cached.messages;
+      const inflight = groupHistoryInflight.get(baseKey);
+      if (inflight?.anchor === anchorKey) return inflight.promise;
+      pruneGroupHistoryCache(now);
+      const request = (async (): Promise<NapcatHistoryMessage[]> => {
+        let messages: NapcatHistoryMessage[] = [];
       try {
         // 锚点为空时必须整条参数省略：napcat 对 message_id:"" 回 retcode=1400
         // 「message_id: expected an integer」，群上下文会静默变成空。
@@ -2576,11 +2644,19 @@ const memoryService = memoryBackend === 'qdrant'
         }
         const resp = await runNapcatRead('get_group_msg_history', null, () => adapter.callAction('get_group_msg_history', params));
         const data = (resp?.data ?? {}) as { messages?: NapcatHistoryMessage[] };
-        return Array.isArray(data.messages) ? data.messages : [];
+        messages = Array.isArray(data.messages) ? data.messages : [];
       } catch (error) {
         logger.warn('get_group_msg_history failed', { groupId, error: String((error as { message?: string })?.message || error) });
-        return [];
       }
+        groupHistoryCache.set(cacheKey, { at: Date.now(), messages });
+        pruneGroupHistoryCache(Date.now());
+        return messages;
+      })();
+      groupHistoryInflight.set(baseKey, { anchor: anchorKey, promise: request });
+      void request.finally(() => {
+        if (groupHistoryInflight.get(baseKey)?.promise === request) groupHistoryInflight.delete(baseKey);
+      }).catch(() => undefined);
+      return request;
     },
     // 引用消息富化:回复一张图片时,get_msg 取回引用消息,把图片带给模型并判定是否回复的是 bot。
     fetchReferencedMessage: async (replyId): Promise<NapcatMessageEvent | null> => {
@@ -3301,13 +3377,18 @@ const memoryService = memoryBackend === 'qdrant'
     chatEnabled: config.llm.chatEnabled,
     nodes: config.llm.apiKeys.length,
   });
-  adapter.connect();
+  // 等初始插件装配完成后再打开入站连接，避免启动竞态下第一条消息看不到
+  // 能力中心插件；插件热重载仍由目录 watcher 负责后续变更。
+  void capabilityPluginsReady.then(() => {
+    if (!botStopping) adapter.connect();
+  });
 
   // T2.5：stop 改为异步——退出前 flush 审批/待办持久化队列（最多等 3s），
   // 避免进程退出杀死排队中的原子写（重动后丢最后一条审批/任务状态）。
   let stopPromise: Promise<void> | undefined;
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
+    botStopping = true;
     stopPromise = (async (): Promise<void> => {
       // Close the inbound boundary first and drain messages already dispatched.
       // In particular, a /clear must finish before the final session snapshot.
@@ -3332,6 +3413,10 @@ const memoryService = memoryBackend === 'qdrant'
       // P2/P3-MCP：停机清理——关目录级 watch 句柄与 30s 巡检定时器，再断开全部 MCP 客户端
       // （stdio 子进程 kill / HTTP 通知流 abort / 根能力注销），防止句柄与子进程泄漏。
       clearInterval(mcpPollTimer);
+      try { capabilityPluginReloader?.close(); } catch { /* best effort */ }
+      groupHistoryCache.clear();
+      groupHistoryInflight.clear();
+      memoryRetrieveCache.clear();
       try { mcpWatchCloser(); } catch { /* best effort */ }
       try { await mcpManager.close(); } catch { /* best effort */ }
       // Harness Memory Layer：先停观察队列并冲刷，再落盘记忆索引。

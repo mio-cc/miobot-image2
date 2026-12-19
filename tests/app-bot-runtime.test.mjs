@@ -1449,6 +1449,42 @@ test('runtime 合并窗口: 触发回合把相邻消息文本与图片并入模�
   assert.ok(modelPayload.includes('burst.png'), '相邻消息图片并入模型输入');
 });
 
+test('runtime 合并窗口与慢转发展开并行，避免把两段等待串行叠加', async () => {
+  let burstCollectedAt = 0;
+  const { client, rt } = setup({
+    fetchForwardMessage: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return [{ user_id: 6, sender: { nickname: '小红' }, message: [{ type: 'text', data: { text: '转发内容' } }] }];
+    },
+    collectBurst: () => {
+      burstCollectedAt = Date.now();
+      return [{ userId: '6', authorName: '小红', text: '相邻补充', imageRefs: [], at: Date.now(), messageId: 'burst-1' }];
+    },
+    getConfig: () => {
+      const c = withAgentOff(createDefaultConfig());
+      c.bot.botQqId = '10000';
+      c.orchestration.memory.observation.coalesceWindowMs = 300;
+      return c;
+    },
+  });
+  const startedAt = Date.now();
+  await rt.handleMessageEvent({
+    post_type: 'message', message_type: 'group', group_id: 3301, user_id: 5, message_id: 971,
+    sender: { nickname: '小明' },
+    raw_message: '[CQ:at,qq=10000] 总结这段 [CQ:forward,id=slow-forward]',
+    message: [
+      { type: 'at', data: { qq: '10000' } },
+      { type: 'text', data: { text: ' 总结这段 ' } },
+      { type: 'forward', data: { id: 'slow-forward' } },
+    ],
+  });
+  assert.ok(burstCollectedAt > 0, '相邻消息仍会在窗口结束后收集');
+  assert.ok(burstCollectedAt - startedAt < 700, '300ms 合并窗口应与 500ms 转发展开重叠，而不是累计到约 800ms');
+  const modelPayload = JSON.stringify(client.calls);
+  assert.ok(modelPayload.includes('转发内容'), '并行后仍保留已展开的转发内容');
+  assert.ok(modelPayload.includes('相邻补充'), '并行后仍保留合并窗口内容');
+});
+
 test('runtime 续话预过滤: @别人的消息不进入续话判定（确定性 addressee 线索，零成本）', async () => {
   let continueChecks = 0;
   const { rt, reply } = setup({

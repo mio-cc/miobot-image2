@@ -68,7 +68,7 @@ onMounted(() => { void Promise.all([refresh(), loadExposure()]); });
       <p class="text-[color:var(--ink-3)] text-xs">Agent 工具注册表全集：能力、暴露级别与健康状态。点击查看详情与参数。</p>
     </header>
 
-    <SectionCard v-if="tools" title="工具加载预算" hint="toolRegistry · 修改后请点右上角「保存并热重载」；HTTP/插件/MCP 动态工具已默认 core，不会被 24 上限裁掉" class="mb-4">
+    <SectionCard v-if="tools" title="工具加载预算" hint="toolRegistry · 修改后请点右上角「保存并热重载」；core 优先装配，仍受每轮工具数和总 schema 预算限制，MCP 默认按需检索" class="mb-4">
       <div class="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-4">
         <FormField label="每轮最多工具" hint="模型每轮最多看到的 schema 数量；范围 1-128。"><UiNumberField v-model="tools.maxToolsPerTurn" :min="1" :max="128" /></FormField>
         <FormField label="Schema 字节上限"><UiNumberField v-model="tools.maxToolSchemaBytes" :min="1024" :max="1000000" /></FormField>

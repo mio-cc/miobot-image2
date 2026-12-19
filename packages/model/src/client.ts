@@ -11,7 +11,7 @@ import { NodeConcurrencyGate } from './gate.js';
 import { buildMultipartImageEdit, resolveImageBytes, type ResolvedImage } from './dialects/multipart.js';
 import { anthropicDialect } from './dialects/anthropic.js';
 import { customDialect } from './dialects/custom.js';
-import { cloudbaseDialect } from './dialects/cloudbase.js';
+import { cloudbaseDialect, cloudbaseRelayImageDialect, isCloudBaseImageModel } from './dialects/cloudbase.js';
 import { falDialect } from './dialects/fal.js';
 import { geminiDialect } from './dialects/gemini.js';
 import { huggingFaceDialect } from './dialects/huggingface.js';
@@ -84,6 +84,9 @@ export function dialectFor(node: ModelNode, model = ''): Dialect {
     baseUrl: candidate.baseUrl,
     model,
   });
+  if (detected.dialect === 'openai' && isCloudBaseImageModel(model)) {
+    return cloudbaseRelayImageDialect;
+  }
   // A per-node custom mapping is an explicit indication that the endpoint
   // needs the custom adapter when no stronger provider/URL signal exists.
   if (candidate.custom && !declaredDialect && (detected.source === 'default' || detected.source === 'model')) {
@@ -242,7 +245,7 @@ export class ModelClient {
       ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)), r.signal);
   }
   async generateImages(nodeIndex: number, req: ImageGenerationRequest): Promise<ImageResult> {
-    const primaryIndex = this.resolveIndex(nodeIndex);
+    const primaryIndex = this.resolveIndex(nodeIndex, req.model);
     // Keep the caller's requested count intact until the actual node is known.
     // A primary and its fallback can speak different protocols and may have
     // different native count limits.
@@ -394,11 +397,11 @@ export class ModelClient {
    * 而 xAI 官方文档明确说不支持 multipart。顺序排错会让每次改图都先白白失败一轮。
    */
   async editImage(nodeIndex: number, req: ImageEditRequest): Promise<ImageResult> {
-    const shaped = this.shapeImageEdit(req, this.nodes[this.resolveIndex(nodeIndex)]);
+    const shaped = this.shapeImageEdit(req, this.nodes[this.resolveIndex(nodeIndex, req.model)]);
     // 解析一次并一路用下去：闸门必须记在**真正会发请求的那个节点**上，
     // 否则传进来的下标指向停用节点时，闸门记到了一个根本不发请求的槽上，
     // 目标节点的并发上限被完全绕过。
-    const primary = this.resolveIndex(nodeIndex);
+    const primary = this.resolveIndex(nodeIndex, shaped.model);
     const node = this.nodes[primary];
     const dialect = node ? dialectFor(node, shaped.model) : undefined;
     const resolvedImages = await this.resolveImageUrls(primary, shaped.model, shaped.images, shaped.timeoutMs ?? this.timeoutMs, shaped.signal);
@@ -536,7 +539,7 @@ export class ModelClient {
     const pollIntervalMs = Math.max(200, Math.trunc(req.pollIntervalMs ?? DEFAULT_VIDEO_POLL_INTERVAL_MS));
     const httpTimeoutMs = Math.max(1, Math.trunc(req.timeoutMs ?? this.timeoutMs));
     const deadline = Date.now() + pollTimeoutMs;
-    const primary = this.resolveIndex(nodeIndex);
+    const primary = this.resolveIndex(nodeIndex, req.model);
     const node = this.nodes[primary];
     if (!node) throw new ModelError(`节点索引 ${primary} 不存在`, { category: 'validation', retryable: false });
 
@@ -699,7 +702,7 @@ export class ModelClient {
     // 能力校验：只在「我们确实知道这个模型不支持该操作」时本地拦下（快速失败，省一次上游往返）。
     // 不认识的名字不再拦——未知不等于不能。发出去让上游说话，结论由下方 learn 记入能力记忆，
     // 下次才有依据。旧实现把未知当 TEXT_ONLY 直接拒，导致填了新模型却连请求都发不出去。
-    const primary = this.resolveIndex(nodeIndex);
+    const primary = this.resolveIndex(nodeIndex, model);
     const primaryNode = this.nodes[primary];
     if (!this.registry.shouldAttempt(model, op, primaryNode)) {
       throw new ModelError(`模型 "${model}" 不具备能力 ${op}`, { category: 'validation', retryable: false, code: 'capability_unsupported' });
@@ -833,10 +836,18 @@ export class ModelClient {
     return this.gate.snapshot();
   }
 
-  private resolveIndex(index: number): number {
+  private resolveIndex(index: number, model?: string): number {
     const i = Math.trunc(Number(index) || 0);
     const node = this.nodes[i];
     if (node && node.enabled !== false && String(node.baseUrl || '').trim()) return i;
+    const expected = String(model || '').trim().toLowerCase();
+    if (expected) {
+      const declared = this.nodes.findIndex((candidate) => candidate.enabled !== false
+        && String(candidate.baseUrl || '').trim()
+        && Array.isArray(candidate.models)
+        && candidate.models.some((item) => String(item || '').trim().toLowerCase() === expected));
+      if (declared >= 0) return declared;
+    }
     const fallback = this.nodes.findIndex((n) => n.enabled !== false && String(n.baseUrl || '').trim());
     return fallback >= 0 ? fallback : i;
   }
@@ -854,7 +865,7 @@ export class ModelClient {
     signal?: AbortSignal,
   ): Promise<string[]> {
     if (!Array.isArray(imageUrls) || !imageUrls.length) return imageUrls || [];
-    const idx = this.resolveIndex(nodeIndex);
+    const idx = this.resolveIndex(nodeIndex, model);
     const candidateIndexes = [idx, ...this.failoverCandidates(idx, model)];
     const hasGeminiCandidate = candidateIndexes.some((candidateIndex) => {
       const candidate = this.nodes[candidateIndex];

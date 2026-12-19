@@ -1683,7 +1683,15 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     // 连同引用消息的图片,合并进最终送模型的 images,避免引用图片与转发内容丢失。
     //（记忆侧的持久化由观察闸门的 observeForwardIntoMemory 异步完成，与本条即时富化互不影响。）
     const forwardIds = [...extractForwardIds(event), ...(referenced ? extractForwardIds(referenced) : [])];
-    const forwardNodes = await expandForwards(forwardIds, options, log);
+    // Start the coalescing window before forward expansion so its fixed delay overlaps
+    // upstream get_forward_msg calls instead of adding to them on the reply critical path.
+    const coalesceWindowMs = Math.max(0, Math.trunc(Number(cfg.orchestration.memory?.observation?.coalesceWindowMs ?? 150)) || 0);
+    const collectBurstWindow = coalesceWindowMs > 0 && options.collectBurst && (decision.kind === 'freeMode' || decision.kind === 'chat')
+      ? new Promise<void>((resolve) => setTimeout(resolve, coalesceWindowMs))
+      : Promise.resolve();
+    const forwardNodesPromise = expandForwards(forwardIds, options, log);
+    await collectBurstWindow;
+    const forwardNodes = await forwardNodesPromise;
     const referenceBody = referenced ? extractReferenceText(referenced).trim() : '';
     const referenceText = referenced && referenceBody ? `${senderIdentity(referenced)}: ${referenceBody}` : '';
     const forwardText = forwardNodes.length ? formatForwardMessages(forwardNodes, { maxChars: 4000 }) : '';
@@ -1699,9 +1707,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     // 所有消息仍照常入库，这里只是把"同一波连发"补齐给模型看。
     let burstLines = '';
     const burstImageRefs: string[] = [];
-    const coalesceWindowMs = Math.max(0, Math.trunc(Number(cfg.orchestration.memory?.observation?.coalesceWindowMs ?? 400)) || 0);
     if (coalesceWindowMs > 0 && options.collectBurst && (decision.kind === 'freeMode' || decision.kind === 'chat')) {
-      await new Promise((resolve) => setTimeout(resolve, coalesceWindowMs));
       try {
         const burst = await options.collectBurst({ botId: selfIdRaw, chatType, groupId: event.group_id, userId: userId ?? '', excludeMessageId: event.message_id });
         for (const item of burst) {
@@ -1867,9 +1873,10 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
     }
     if (!result && agentShouldRun && agentHasInput) {
       stageBegin('agent');
-      // R15/C-1：先登记会话串行链，再等待全局 turn 名额。这样同一会话里排队的旧
-      // 消息会挡住 /clear，清理完成后不会又被旧消息从全局队列中取出并写回上下文。
-      const releaseSessionGate = await acquireSessionOperation(sessionId);
+      // 先等待全局 turn 名额，再登记会话串行链。旧实现反过来会让一个卡在全局
+      // 队列里的消息长期占住会话链，/clear 也无法越过它；现在清理命令可以先标记
+      // 过期序号，旧回合拿到名额后会在进入模型前丢弃。
+      let releaseSessionGate: (() => void) | undefined;
       let releaseTurnSlot: (() => void) | undefined;
       const supersededByClear = (): boolean => {
         const clearSeq = sessionClearSeq.get(sessionId);
@@ -1896,7 +1903,6 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           return { handled: false, kind: 'agent-cleared-before-turn' };
         }
         // R15/C-2：全局 turn 并发上限（跨群共享，超出排队先来先得；0=不限制）。
-        // 会话锁已先占住，因此 /clear 和同会话新消息不会越过正在等名额的旧回合。
         const clearWait = watchSessionClear(sessionId, seq);
         const slotPromise = acquireAgentTurnSlot(
           () => {
@@ -1930,6 +1936,11 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
           releaseTurnSlot?.();
           releaseTurnSlot = undefined;
           log?.info('等待全局 Agent 槽期间会话已清理，丢弃旧回合', { sessionId, seq, clearSeq: sessionClearSeq.get(sessionId) });
+          return { handled: false, kind: 'agent-cleared-before-turn' };
+        }
+        releaseSessionGate = await acquireSessionOperation(sessionId);
+        if (supersededByClear()) {
+          log?.info('等待会话槽期间会话已清理，丢弃旧回合', { sessionId, seq, clearSeq: sessionClearSeq.get(sessionId) });
           return { handled: false, kind: 'agent-cleared-before-turn' };
         }
         const baseAgentContext = agentMode === 'enforce' ? (await buildChatContext()).context : undefined;
@@ -2031,7 +2042,7 @@ export function createBotMessageRuntime(options: BotRuntimeOptions) {
         // R15/C-1+C-2：无论成败都释放会话链与全局信号量；先放信号量再放会话链，
         // 排队的同 session 消息取出时能看到最新窗口状态（F-2 复验读的是此处释放后的链尾）。
         releaseTurnSlot?.();
-        releaseSessionGate();
+        releaseSessionGate?.();
         stageEnd('agent');
       }
     }
@@ -3352,7 +3363,9 @@ export async function sendResult(
 ): Promise<import('../../../packages/reply/src/index.js').ReplyDispatchResult | null> {
   const ctx = args[1];
   const chatKey = ctx.chatType === 'group'
-    ? `group:${String(ctx.groupId ?? '')}`
+    // 同一用户的回复仍严格按到达顺序发送；群内不同用户彼此独立，
+    // 避免一个用户的 TTS/大图片发送把整个群的回复队列堵住。
+    ? `group:${String(ctx.groupId ?? '')}:user:${String(ctx.userId ?? ctx.senderId ?? '')}`
     : `private:${String(ctx.userId ?? '')}`;
   const previous = outboundSendQueues.get(chatKey) || Promise.resolve();
   let releaseGate!: () => void;
@@ -3364,9 +3377,8 @@ export async function sendResult(
   outboundBacklog.set(chatKey, (outboundBacklog.get(chatKey) || 0) + 1);
   await previous.catch(() => {});
   try {
-    // R15/P-1 fix：TTS 预合成必须在同群 ticket 内执行。之前放在入队前会让
-    // 合成更快的后发消息先入队，造成同群发送顺序反转；现在按到达顺序串行，
-    // 牺牲少量并发换确定性。
+    // R15/P-1 fix：TTS 预合成必须在同一用户 ticket 内执行。不同群成员
+    // 不共享发送锁，保留用户内顺序的同时减少群级队头阻塞。
     await presynthPlanTtsOutsideQueue(args);
     return await sendResultUnlocked(...args);
   } finally {

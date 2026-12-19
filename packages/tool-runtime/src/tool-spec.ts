@@ -204,6 +204,13 @@ export const DOMAIN_TOOL_NAMES = [
   'task.schedule',
 ] as const;
 
+// Tool descriptions are sent on every model round. Keep operator-authored
+// presentation text useful without allowing one plugin/config entry to consume
+// a large part of the prompt budget. The full descriptor remains available to
+// the admin manifest; these limits apply to the model-facing contract.
+export const MAX_TOOL_DESCRIPTION_CHARS = 2_400;
+export const MAX_PRESENTATION_HINT_CHARS = 600;
+
 const CORE = new Set<string>(CORE_TOOL_NAMES);
 const DOMAIN = new Set<string>(DOMAIN_TOOL_NAMES);
 
@@ -272,11 +279,15 @@ export function toolSpecFromCapabilityDescriptor(
     ? descriptor.riskLevel as ToolRiskLevel
     : 'low';
   const id = String(descriptor.id || '').trim();
+  const title = String(descriptor.name || id).trim() || id;
+  const baseDescription = String(descriptor.description || descriptor.name || id).trim() || title;
+  const presentationHint = String(descriptor.presentationHint || '').trim().slice(0, MAX_PRESENTATION_HINT_CHARS);
+  const description = `${baseDescription.slice(0, MAX_TOOL_DESCRIPTION_CHARS)}${presentationHint ? '\n\n【展示方式推荐】' + presentationHint + '。在不违背用户当前明确要求的前提下，优先采用该呈现方式；空值不改变默认行为。' : ''}`
+    .slice(0, MAX_TOOL_DESCRIPTION_CHARS);
   return normalizeToolSpec({
     name: id,
-    title: String(descriptor.name || id),
-    description: String(descriptor.description || descriptor.name || id),
-    ...(String(descriptor.presentationHint || '').trim() ? { description: String(descriptor.description || descriptor.name || id) + '\n\n【展示方式推荐】' + String(descriptor.presentationHint).trim() + '。在不违背用户当前明确要求的前提下，优先采用该呈现方式；空值不改变默认行为。' } : {}),
+    title,
+    description,
     version: descriptor.version || '1.0.0',
     provider: descriptor.provider,
     enabled: options.enabled ?? descriptor.enabled !== false,
@@ -299,7 +310,7 @@ export function toolSpecFromCapabilityDescriptor(
       implementationMode: descriptor.mode,
       permissions: descriptor.permissions,
       migrationStatus: options.migrationStatus || 'adapted',
-      presentationHint: String(descriptor.presentationHint || '').trim(),
+      presentationHint,
       ...(descriptor.internal ? { internal: true, userVisible: false, scopeBound: true } : {}),
     },
   });

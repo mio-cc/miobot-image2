@@ -245,10 +245,10 @@ export function createAgentHost(options: AgentHostOptions): AgentHost {
       limits: {
         maxModelRounds: cfg.agent.maxModelRounds,
         maxToolRounds: cfg.agent.maxToolRounds,
-        // 1 vCPU 生产环境：跨会话 turn 已可并行，工具批次再并行会把只读请求
-        // 叠加成多路同时执行。Agent host 内统一串行执行工具，避免模型一次返回
-        // 多个工具调用时瞬时放大 CPU/内存压力；副作用工具本来就串行。
-        maxParallelTools: Math.min(1, cfg.agent.maxParallelTools, cfg.toolRegistry.defaultMaxConcurrency),
+        // 只读工具批次由 AgentRuntime 并行，副作用工具仍由执行器逐个串行。
+        // 之前这里把配置硬裁成 1，导致面板上的 maxParallelTools 完全不生效；
+        // 现在尊重配置与工具注册表上限，让独立的搜索/读取/探测在同一模型轮次并行完成。
+        maxParallelTools: Math.max(1, Math.min(cfg.agent.maxParallelTools, cfg.toolRegistry.defaultMaxConcurrency)),
         maxToolCallsPerRound: Math.max(1, cfg.toolRegistry.maxToolsPerTurn),
         maxTokens: cfg.agent.maxTokens,
         turnTimeoutMs: cfg.agent.turnTimeoutMs,
