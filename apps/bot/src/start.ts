@@ -660,6 +660,7 @@ export function startBot(options: StartBotOptions = {}): RunningBot {
   const client = createModelClient({
     nodes: () => toModelNodes(getConfig()),
     registry: getRegistry,
+    logger,
     getNodeConcurrency: (i) => getConfig().llm.apiKeys?.[i]?.concurrency,
     // 参数契约按「网关+凭据+模型」隔离：换 key / 换网关自然失效，不会串味。
     contracts: (model, node) => modelContractStore.get(capabilityKey(node, model)),

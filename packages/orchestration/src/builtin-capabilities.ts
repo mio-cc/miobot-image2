@@ -5,13 +5,32 @@ const CLOUD_BASE_IMAGE_PARAMETERS = {
   height: { type: 'integer', minimum: 256, maximum: 8192, description: 'CloudBase 分辨率范围中的高度：256–8192 像素。必须和 width 一起使用；宽×高的总像素不能超过 4096×4096（16,777,216 像素）。4K UHD 常用 3840×2160，方形 4K 最大 4096×4096。其他渠道按自身尺寸契约处理。' },
   generate_max_pixels: { type: 'integer', enum: [1048576, 2359296, 4194304], description: 'CloudBase 输出面积档位：1048576=1K，2359296=1.5K，4194304=2K。未指定时模型按 prompt 自主选择，默认 1.5K。官方文档对它与 size 同传时是否生效有两种说法；为确保结果可预期，指定 width/height 或 size 时省略本项。4K 必须显式设置 width 和 height，且省略本项。' },
   seed: { type: 'integer', minimum: 0, maximum: 9007199254740991, description: 'CloudBase 随机种子，非负整数；固定 seed、提示词和尺寸可复现结果，未传或为 0 时随机。Bot 以 JavaScript 安全整数精度传递，最大值 9007199254740991。' },
-  footnote: { type: 'string', maxLength: 16, description: 'CloudBase 图片右下角水印，最多 16 个字符；仅在用户明确要求水印时填写。' },
   use_search_tool: { type: 'boolean', description: 'CloudBase 外部搜索增强，默认关闭；只有画面确实需要最新或可核验的外部事实时设为 true。' },
 };
 
 const CLOUD_BASE_IMAGE_EDIT_PARAMETERS = {
   ...CLOUD_BASE_IMAGE_PARAMETERS,
   resize_max_pixels: { type: 'integer', minimum: 1, description: 'CloudBase 参考图输入面积上限（像素）；仅影响输入参考图，超出时等比缩小，不改变输出分辨率。只在确实需要调整参考图处理上限时传入；省略时使用上游默认 1048576。' },
+};
+
+const MODEL_IMAGE_PARAMETERS = {
+  aspectRatio: { type: 'string', description: '模型原生画幅比例。OpenAI 兼容图像模型和声明支持该字段的 fal 模型可用；CloudBase 与 Gemini 原生路径不会把它当作通用参数。仅在当前模型契约支持时填写。' },
+  aspect_ratio: { type: 'string', description: 'aspectRatio 的 snake_case 兼容别名；语义与 aspectRatio 相同。' },
+  resolution: { type: 'string', description: '模型原生分辨率档位。OpenAI 兼容模型或具体模型契约支持时使用；它不代表所有渠道都接受同一组值。' },
+  background: { type: 'string', description: 'OpenAI/fal 等模型契约中的背景选项；CloudBase 与 Gemini 原生路径不按此通用字段处理。' },
+  outputFormat: { type: 'string', description: '模型输出格式选项；OpenAI/fal 等模型按自身契约处理。' },
+  output_format: { type: 'string', description: 'outputFormat 的 snake_case 兼容别名；语义与 outputFormat 相同。' },
+  outputCompression: { type: 'number', description: '模型输出格式的压缩等级。只有用户明确指定且当前模型契约支持时才发送；系统不会自动开启图片压缩，0 也是有效的显式值。' },
+  output_compression: { type: 'number', description: 'outputCompression 的 snake_case 兼容别名；不会因为省略而自动开启压缩。' },
+  moderation: { type: 'string', description: '模型原生内容审核档位；只在当前模型契约支持时发送。' },
+  reasoningEffort: { type: 'string', description: '图片模型原生规划/推理力度；只在当前模型契约支持时发送。' },
+  reasoning_effort: { type: 'string', description: 'reasoningEffort 的 snake_case 兼容别名。' },
+};
+
+const IMAGE_EDIT_PARAMETERS = {
+  mask: { type: 'string', description: '遮罩图引用；OpenAI 兼容图片编辑模型或声明支持 mask 的模型使用，其他渠道可能忽略。' },
+  maskUrl: { type: 'string', description: 'mask 的 camelCase URL 兼容别名。' },
+  mask_url: { type: 'string', description: 'mask 的 snake_case URL 兼容别名。' },
 };
 
 export function builtinCapabilityDescriptors(): CapabilityDescriptor[] {
@@ -34,8 +53,8 @@ export function builtinCapabilityDescriptors(): CapabilityDescriptor[] {
     { ...base, id: 'owner.recall', name: '撤回消息', provider: 'napcat', mode: 'sync', riskLevel: 'medium', permissions: ['owner'], mergeable: true, outputKinds: ['text'], inputSchema: { type: 'object', properties: { count: { type: 'number', minimum: 1, maximum: 50 } }, additionalProperties: true } },
     { ...base, id: 'owner.model.list', name: '主人模型列表', provider: 'builtin', mode: 'sync', riskLevel: 'low', permissions: ['owner'], mergeable: true, outputKinds: ['text'] },
     // 参数按所选图像模型及其方言发送；CloudBase 的像素参数只由 CloudBase dialect 消费。
-    { ...base, id: 'image.generate', name: '图片生成', description: '直接生成一个或多个位图画面。仅用于用户要求新的视觉图片产物；获取信息、检索歌词/事实/网页内容或展示已有文本时不要调用。把主体、构图、风格和比例意图写入 prompt。参数由当前模型方言适配：CloudBase Hy-Image 的分辨率范围是 256×256 到 8192×8192（宽和高各 256–8192 像素，但总像素不超过 4096×4096，即 16,777,216 像素）；4K UHD 常用 3840×2160，方形 4K 最大 4096×4096。它还支持 generate_max_pixels（1K/1.5K/2K）、seed、footnote 和 use_search_tool。只想选 1K/1.5K/2K 面积档时传 generate_max_pixels，并省略 size/width/height；需要精确尺寸或 4K 时传 width/height，并省略 generate_max_pixels。官方文档对 size 与 generate_max_pixels 同传时是否生效存在冲突，避免同时传两者。若全部省略，模型按 prompt 语义决定尺寸（默认 1.5K 档）。比例优先写进 prompt。Bot 会自动维护 CloudBase 多轮 session，不要传 session。其他渠道只接收自身模型契约支持的参数；不支持的 CloudBase 专属字段会由方言忽略。不要为了“高质量”附加 SD 标签。需要可检查源码、交互性或精确矢量控制时选择代码渲染。', provider: 'comfyui', mode: 'async_job', queue: 'image', riskLevel: 'medium', mergeable: true, outputKinds: ['image'], inputSchema: { type: 'object', properties: { prompt: { type: 'string', description: '画面主体、构图、风格、约束和比例意图。' }, size: { type: 'string', description: '通用渠道的原生尺寸字符串。CloudBase 可用 WIDTHxHEIGHT 表达分辨率，范围为 256×256 到 8192×8192；宽×高总像素不超过 4096×4096。4K UHD 可写 3840x2160。省略时由模型按 prompt 自主选择。' }, ...CLOUD_BASE_IMAGE_PARAMETERS, count: { type: 'number', description: '生成张数；CloudBase 会按单张请求顺序完成。', minimum: 1, maximum: 4 }, quality: { type: 'string', description: '模型原生质量档位；仅在所选渠道支持时生效。CloudBase 使用 generate_max_pixels 控制输出面积。', enum: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'] } }, required: ['prompt'], additionalProperties: true } },
-    { ...base, id: 'image.edit', name: '图片编辑', description: '对已有图片进行视觉转换，生成修改后的图片产物。编辑指令用自然语言描述要改什么（如“把背景换成夕阳”）；如需先理解参考图，先调用图片反推并复用其输出。CloudBase 的分辨率范围是 256×256 到 8192×8192（宽和高各 256–8192 像素，总像素不超过 4096×4096）；4K UHD 常用 3840×2160，方形 4K 最大 4096×4096。它支持 width/height 精确输出尺寸、generate_max_pixels 输出面积档、resize_max_pixels 参考图输入缩放上限、seed、footnote 与 use_search_tool。按面积档选择时省略精确尺寸；按精确尺寸或 4K 选择时省略 generate_max_pixels，因为官方对两者同传是否生效的说明不一致。不指定两者时保留模型默认选择。其他渠道仅使用自身支持的选项。', provider: 'comfyui', mode: 'async_job', queue: 'image', riskLevel: 'medium', mergeable: true, outputKinds: ['image'], inputSchema: { type: 'object', properties: { prompt: { type: 'string', description: '编辑指令：自然语言描述要修改的内容与效果' }, imageUrl: { type: 'string', description: '要编辑的图片 URL（可引用历史消息中的图片地址）' }, size: { type: 'string', description: '通用渠道的原生尺寸字符串。CloudBase 可用 WIDTHxHEIGHT 表达分辨率，范围为 256×256 到 8192×8192；宽×高总像素不超过 4096×4096。4K UHD 可写 3840x2160。省略时由模型按 prompt 自主选择。' }, ...CLOUD_BASE_IMAGE_EDIT_PARAMETERS, quality: { type: 'string', description: '模型原生质量档位；仅在所选渠道支持时生效。', enum: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'] } }, required: ['prompt'], additionalProperties: true } },
+    { ...base, id: 'image.generate', name: '图片生成', description: '直接生成一个或多个位图画面。仅用于用户要求新的视觉图片产物；获取信息、检索歌词/事实/网页内容或展示已有文本时不要调用。把主体、构图、风格和比例意图写入 prompt。参数由当前模型方言适配：CloudBase Hy-Image 的宽高范围是 256×256 到 8192×8192，面积上限 4096×4096；它使用 size、generate_max_pixels、seed 和 use_search_tool。OpenAI 兼容模型与 fal 模型只接收各自契约声明的 aspectRatio、resolution、background、outputFormat、outputCompression、moderation 等原生选项；Gemini 原生图片请求使用自己的参数面。outputCompression 只在用户明确给出且契约支持时发送，省略时不自动压缩。CloudBase 需要精确尺寸时传 width/height，需要面积档时传 generate_max_pixels，两者不要同时传。其他渠道按自身模型契约处理。不要为了“高质量”附加 SD 标签。需要可检查源码、交互性或精确矢量控制时选择代码渲染。', provider: 'comfyui', mode: 'async_job', queue: 'image', riskLevel: 'medium', mergeable: true, outputKinds: ['image'], inputSchema: { type: 'object', properties: { prompt: { type: 'string', description: '画面主体、构图、风格、约束和比例意图。' }, size: { type: 'string', description: '通用渠道的原生尺寸字符串。CloudBase 可用 WIDTHxHEIGHT 表达分辨率；其他渠道按自身 size/image_size 契约处理。' }, ...CLOUD_BASE_IMAGE_PARAMETERS, ...MODEL_IMAGE_PARAMETERS, count: { type: 'number', description: '生成张数；不同渠道有不同上限。', minimum: 1, maximum: 4 }, quality: { type: 'string', description: '模型原生质量档位；仅在所选渠道契约支持时生效。CloudBase 使用 generate_max_pixels 控制输出面积。', enum: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'] } }, required: ['prompt'], additionalProperties: true } },
+    { ...base, id: 'image.edit', name: '图片编辑', description: '对已有图片进行视觉转换，生成修改后的图片产物。编辑指令用自然语言描述要改什么（如“把背景换成夕阳”）；CloudBase 使用 width/height、generate_max_pixels、resize_max_pixels、seed 和 use_search_tool；OpenAI/fal 等渠道按自身契约处理 mask、aspectRatio、resolution、background、outputFormat、outputCompression 等原生选项；Gemini 原生图片编辑使用自己的参数面。outputCompression 只在用户明确给出且契约支持时发送，省略时不自动压缩。CloudBase 的面积档和精确尺寸不要同时传。', provider: 'comfyui', mode: 'async_job', queue: 'image', riskLevel: 'medium', mergeable: true, outputKinds: ['image'], inputSchema: { type: 'object', properties: { prompt: { type: 'string', description: '编辑指令：自然语言描述要修改的内容与效果' }, imageUrl: { type: 'string', description: '要编辑的图片 URL（可引用历史消息中的图片地址）' }, image_url: { type: 'string', description: 'imageUrl 的 snake_case 兼容别名。' }, size: { type: 'string', description: '通用渠道的原生尺寸字符串；CloudBase 可用 WIDTHxHEIGHT 表达输出分辨率。' }, ...CLOUD_BASE_IMAGE_EDIT_PARAMETERS, ...MODEL_IMAGE_PARAMETERS, ...IMAGE_EDIT_PARAMETERS, quality: { type: 'string', description: '模型原生质量档位；仅在所选渠道契约支持时生效。', enum: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'] } }, required: ['prompt'], additionalProperties: true } },
     { ...base, id: 'image.interrogate', name: '图片反推', description: '分析已有图片，输出可用于后续图片生成或编辑的提示词与说明。', provider: 'model', mode: 'sync', riskLevel: 'low', mergeable: true, outputKinds: ['text'] },
     { ...base, id: 'image.stitch', name: '多图拼接', provider: 'image-compose', mode: 'sync', riskLevel: 'low', mergeable: true, outputKinds: ['image'] },
     { ...base, id: 'video.generate', name: '视频生成', provider: 'model', mode: 'async_job', queue: 'video', riskLevel: 'high', mergeable: true, outputKinds: ['video'], inputSchema: { type: 'object', properties: {
@@ -140,8 +159,8 @@ export function builtinCapabilityDescriptors(): CapabilityDescriptor[] {
     'session.clear': '清空当前会话上下文，开始新的对话。',
     'owner.recall': '撤回当前会话中机器人最近发送的消息。',
     'owner.model.list': '列出当前配置的模型节点和模型。',
-    'image.generate': '直接生成位图，仅用于用户明确要求新图像。把主体、构图、风格和比例写入 prompt。CloudBase Hy-Image 的 width/height 每边可设 256–8192，面积上限 4096×4096；4K UHD 常用 3840×2160，方形最大 4096×4096。只想选 1K/1.5K/2K 面积档时传 generate_max_pixels 并省略 size/width/height；精确尺寸或 4K 时传 width/height 并省略 generate_max_pixels。官方文档对 size 与 generate_max_pixels 同传是否生效存在冲突，避免同时传。两者都省略时由模型按 prompt 语义决定（默认 1.5K）。seed 用于复现，footnote 仅在用户要求水印时使用且最长 16 字符，use_search_tool 仅在画面需要最新外部事实时开启Bot 自动维护多轮 session，不要手工传。其他渠道只接收自身契约支持的参数。需要源码、交互性或精确矢量控制时选择代码渲染。',
-    'image.edit': '编辑用户提供或引用的图片。把修改目标写入 prompt。CloudBase 支持 width/height 精确尺寸（每边 256–8192，面积不超过 4096×4096）、generate_max_pixels 的 1K/1.5K/2K 档、resize_max_pixels 参考图输入缩放上限、seed、footnote 和 use_search_tool。面积档和精确尺寸择一；官方对 size 与 generate_max_pixels 同传是否生效的说明冲突。Bot 自动维护多轮 session。其他渠道只接收自身契约支持的参数。',
+    'image.generate': '直接生成位图，仅用于用户明确要求新图像。把主体、构图、风格和比例写入 prompt。CloudBase Hy-Image 的 width/height 每边可设 256–8192，面积上限 4096×4096；它使用 generate_max_pixels、seed 和 use_search_tool。OpenAI 兼容模型与 fal 模型按各自契约支持 aspectRatio、resolution、background、outputFormat、outputCompression、moderation 等原生选项；Gemini 原生图片请求使用自己的参数面。outputCompression 只有用户明确给出且契约支持时才发送，省略时不自动压缩。CloudBase 的面积档和精确尺寸不要同时传，其他渠道按自身模型契约处理。需要源码、交互性或精确矢量控制时选择代码渲染。',
+    'image.edit': '编辑用户提供或引用的图片。把修改目标写入 prompt。CloudBase 支持 width/height 精确尺寸（每边 256–8192，面积不超过 4096×4096）、generate_max_pixels、resize_max_pixels、seed 和 use_search_tool；OpenAI/fal 等渠道按自身契约支持 mask、aspectRatio、resolution、background、outputFormat、outputCompression 等原生选项；Gemini 原生图片编辑使用自己的参数面。outputCompression 只有用户明确给出且契约支持时才发送，省略时不自动压缩。CloudBase 的面积档和精确尺寸不要同时传。',
     'image.interrogate': '分析图片内容，返回描述或可用于生成图片的提示词。',
     'image.stitch': '把多张图片合成为一张拼接图。',
     'video.generate': '创建一个新的视频产物。',

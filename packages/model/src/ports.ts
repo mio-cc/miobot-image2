@@ -117,8 +117,6 @@ export interface CloudBaseImageOptions {
   seed?: number;
   generateMaxPixels?: number;
   resizeMaxPixels?: number;
-  /** CloudBase 文档限制为最多 16 个字符。 */
-  footnote?: string;
   useSearchTool?: boolean | { value: boolean };
   /** Previous conversation messages, in API order, for CloudBase multi-turn image editing. */
   conversationHistory?: unknown[];

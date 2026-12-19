@@ -18,6 +18,12 @@ import { asRecord, assertNoTopLevelError, bearerHeaders, joinUrl } from './share
 
 const CLOUD_BASE_API_PREFIX = '/v1/ai';
 const CLOUD_BASE_IMAGE_PATH = '/cloudbase/wand/hunyuan-image/v35-generation';
+// Magpie rebuilds Chat Completions bodies from its internal request model and
+// drops provider-specific top-level fields such as `size`. The bridge removes
+// this marker before invoking CloudBase, so it never becomes part of the
+// actual image prompt. Direct CloudBase requests keep using native fields.
+const MAGPIE_IMAGE_OPTIONS_PREFIX = '<mio-image-options>';
+const MAGPIE_IMAGE_OPTIONS_SUFFIX = '</mio-image-options>';
 const OPS: ModelOperation[] = ['image.generate', 'image.edit'];
 
 type CloudBaseContentPart =
@@ -102,12 +108,9 @@ function applyImageOptions(
     }
     body.resize_max_pixels = options.resizeMaxPixels;
   }
-  if (options.footnote !== undefined) {
-    if ([...options.footnote].length > 16) {
-      throw new ModelError('CloudBase footnote is limited to 16 characters', { category: 'validation', retryable: false, code: 'footnote_too_long' });
-    }
-    body.footnote = options.footnote;
-  }
+  // CloudBase's visible default footnote is suppressed with a single space.
+  // This is fixed here and is not a model-controlled image option.
+  body.footnote = ' ';
   if (options.useSearchTool !== undefined) {
     const value = typeof options.useSearchTool === 'boolean'
       ? options.useSearchTool
@@ -142,6 +145,29 @@ function buildBody(
     messages: [...conversationHistory, ...assembledHistory, { role: 'user', content }],
   };
   applyImageOptions(body, req);
+  return body;
+}
+
+function buildMagpieRelayBody(
+  req: ImageGenerationRequest | ImageEditRequest,
+  images: string[] = [],
+): CloudBaseImageRequestBody {
+  const options: Record<string, unknown> = {};
+  const size = String(req.size ?? '').trim();
+  if (size && size.toLowerCase() !== 'auto') options.size = size;
+  if (typeof req.session === 'string' && req.session.trim()) options.session = req.session.trim();
+  if (Number.isSafeInteger(req.seed)) options.seed = req.seed;
+  if (Number.isSafeInteger(req.generateMaxPixels)) options.generate_max_pixels = req.generateMaxPixels;
+  if (Number.isSafeInteger(req.resizeMaxPixels)) options.resize_max_pixels = req.resizeMaxPixels;
+  if (req.useSearchTool !== undefined) options.use_search_tool = req.useSearchTool;
+  const prompt = Object.keys(options).length
+    ? MAGPIE_IMAGE_OPTIONS_PREFIX + JSON.stringify(options) + MAGPIE_IMAGE_OPTIONS_SUFFIX + '\n' + req.prompt
+    : req.prompt;
+  const body = buildBody({ ...req, prompt }, images, true);
+  // The relay receives options through the private marker in message text;
+  // its Cloud Function pins footnote to a space. Keep the custom field out of
+  // the Chat Completions envelope.
+  delete body.footnote;
   return body;
 }
 
@@ -406,10 +432,10 @@ export const cloudbaseRelayImageDialect: Dialect = {
         category: 'validation', retryable: false, code: 'unsupported_native_image_count',
       });
     }
-    return buildOpenAiRelayImagePlan(node, buildBody(req, [], true));
+    return buildOpenAiRelayImagePlan(node, buildMagpieRelayBody(req));
   },
   buildImageEdit(node: ModelNode, req: ImageEditRequest): RequestPlan {
-    return buildOpenAiRelayImagePlan(node, buildBody(req, req.images, true));
+    return buildOpenAiRelayImagePlan(node, buildMagpieRelayBody(req, req.images));
   },
   parseImage: parseCloudBaseImages,
 };

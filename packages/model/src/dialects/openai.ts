@@ -70,6 +70,7 @@ export const openAiDialect: Dialect = {
     if (supportsResponseFormat(req.model)) body.response_format = 'b64_json';
     if (req.size) body.size = req.size;
     if (req.quality) body.quality = req.quality;
+    applyOpenAiImageParams(body, req);
     // xAI Grok Imagine: aspect_ratio / resolution(与 OpenAI size 并存时由能力档案决定是否带 size)
     if (req.aspectRatio) body.aspect_ratio = req.aspectRatio;
     else if (req.size && looksLikeAspectRatio(req.size)) body.aspect_ratio = req.size;
@@ -85,6 +86,7 @@ export const openAiDialect: Dialect = {
     if (supportsResponseFormat(req.model)) body.response_format = 'b64_json';
     if (req.size) body.size = req.size;
     if (req.quality) body.quality = req.quality;
+    applyOpenAiImageParams(body, req);
     if (req.aspectRatio) body.aspect_ratio = req.aspectRatio;
     if (req.resolution) body.resolution = req.resolution;
     if (req.mask) body.mask = { image_url: req.mask };
@@ -132,6 +134,18 @@ function applyChatParams(body: Record<string, unknown>, req: { model: string; ma
 
 function clampCount(count?: number): number {
   return Math.min(16, Math.max(1, Math.trunc(count ?? 1)));
+}
+
+/** These optional values have already been filtered by the model contract shaper. */
+function applyOpenAiImageParams(
+  body: Record<string, unknown>,
+  req: Pick<ImageGenerationRequest, 'background' | 'outputFormat' | 'outputCompression' | 'moderation' | 'reasoningEffort'>,
+): void {
+  if (req.background !== undefined) body.background = req.background;
+  if (req.outputFormat !== undefined) body.output_format = req.outputFormat;
+  if (req.outputCompression !== undefined) body.output_compression = req.outputCompression;
+  if (req.moderation !== undefined) body.moderation = req.moderation;
+  if (req.reasoningEffort !== undefined) body.reasoning_effort = req.reasoningEffort;
 }
 
 /** 16:9 / 1:1 等视为 aspect_ratio 而非 OpenAI 像素 size。 */

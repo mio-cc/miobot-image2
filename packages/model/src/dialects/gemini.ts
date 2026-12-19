@@ -136,6 +136,51 @@ function isImagenModel(model: string): boolean {
   return /(?:^|\/)imagen(?:[-_.\/]|$)/i.test(String(model || '').trim());
 }
 
+const GEMINI_STANDARD_IMAGE_ASPECT_RATIOS = new Set([
+  '1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9',
+]);
+const GEMINI_EXTENDED_IMAGE_ASPECT_RATIOS = new Set(['1:4', '4:1', '1:8', '8:1']);
+
+interface GeminiImageConfigSupport {
+  aspectRatios: ReadonlySet<string>;
+  imageSizes: ReadonlySet<string>;
+}
+
+const GEMINI_IMAGE_CONFIG_MODELS: Record<string, GeminiImageConfigSupport> = {
+  // Gemini 2.5 Flash Image publishes aspect ratios but a single 1K output tier.
+  'gemini-2.5-flash-image': {
+    aspectRatios: GEMINI_STANDARD_IMAGE_ASPECT_RATIOS,
+    imageSizes: new Set(),
+  },
+  'gemini-3-pro-image': {
+    aspectRatios: GEMINI_STANDARD_IMAGE_ASPECT_RATIOS,
+    imageSizes: new Set(['1K', '2K', '4K']),
+  },
+  'gemini-3.1-flash-image': {
+    aspectRatios: new Set([...GEMINI_STANDARD_IMAGE_ASPECT_RATIOS, ...GEMINI_EXTENDED_IMAGE_ASPECT_RATIOS]),
+    imageSizes: new Set(['512', '1K', '2K', '4K']),
+  },
+};
+
+function geminiImageConfig(
+  model: string,
+  request: Pick<ImageGenerationRequest, 'aspectRatio' | 'resolution'>,
+): Record<string, string> | undefined {
+  const modelId = String(model || '').trim().toLowerCase().split('/').pop() || '';
+  const support = GEMINI_IMAGE_CONFIG_MODELS[modelId];
+  if (!support) return undefined;
+
+  const imageConfig: Record<string, string> = {};
+  const aspectRatio = String(request.aspectRatio || '').trim();
+  if (support.aspectRatios.has(aspectRatio)) imageConfig.aspectRatio = aspectRatio;
+
+  const requestedSize = String(request.resolution || '').trim().toUpperCase();
+  if (support.imageSizes.has(requestedSize)) imageConfig.imageSize = requestedSize;
+  else if (requestedSize === '0.5K' && support.imageSizes.has('512')) imageConfig.imageSize = '512';
+
+  return Object.keys(imageConfig).length ? imageConfig : undefined;
+}
+
 /** Vertex Imagen uses the predict route; keep Gemini models on generateContent. */
 function imagenPredictUrl(node: ModelNode, model: string): string {
   const baseUrl = inferenceBase(node);
@@ -229,9 +274,12 @@ export const geminiDialect: Dialect = {
         body: { instances: [{ prompt: req.prompt }] },
       };
     }
+    const generationConfig: Record<string, unknown> = { responseModalities: ['TEXT', 'IMAGE'] };
+    const imageConfig = geminiImageConfig(req.model, req);
+    if (imageConfig) generationConfig.imageConfig = imageConfig;
     const body: Record<string, unknown> = {
       contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
-      generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+      generationConfig,
     };
     const url = generateContentUrl(node, req.model);
     return { method: 'POST', url, headers: headers(node, url), body };
@@ -239,9 +287,12 @@ export const geminiDialect: Dialect = {
   // 图生图/改图：把参考图作为 inlineData 一并送入。
   buildImageEdit(node: ModelNode, req: ImageEditRequest): RequestPlan {
     const parts: unknown[] = [{ text: req.prompt }, ...req.images.map((url) => imageToPart(url))];
+    const generationConfig: Record<string, unknown> = { responseModalities: ['TEXT', 'IMAGE'] };
+    const imageConfig = geminiImageConfig(req.model, req);
+    if (imageConfig) generationConfig.imageConfig = imageConfig;
     const body: Record<string, unknown> = {
       contents: [{ role: 'user', parts }],
-      generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+      generationConfig,
     };
     const url = generateContentUrl(node, req.model);
     return { method: 'POST', url, headers: headers(node, url), body };

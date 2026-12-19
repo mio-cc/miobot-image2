@@ -25,6 +25,29 @@ export function resolveImageSize(value: unknown): { size?: string; width?: numbe
   return { size: raw };
 }
 
+function firstDefinedArg(args: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    const value = args[key];
+    if (value !== undefined && value !== null) return value;
+  }
+  return undefined;
+}
+
+function stringArg(args: Record<string, unknown>, ...keys: string[]): string | undefined {
+  const value = firstDefinedArg(args, ...keys);
+  return typeof value === 'string' ? value : undefined;
+}
+
+function safeIntegerArg(args: Record<string, unknown>, ...keys: string[]): number | undefined {
+  const value = firstDefinedArg(args, ...keys);
+  return Number.isSafeInteger(value) ? Number(value) : undefined;
+}
+
+function finiteNumberArg(args: Record<string, unknown>, ...keys: string[]): number | undefined {
+  const value = firstDefinedArg(args, ...keys);
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
 /** Honor an explicit user size when the main model omits optional image dimensions. */
 function explicitCloudBaseSizeRequest(text: string): { width: number; height: number } | undefined {
   const value = String(text || '');
@@ -78,10 +101,11 @@ export class ModelCapabilityHandler implements CapabilityHandler {
       result = await this.app.engine.handleExplicit('chat', input, { prompt: input.text });
     } else {
       const args = invocation.step.args || {};
-      if (this.kind === 'image.edit') input.images = mergeImageUrls(input.images || [], args.imageUrl);
+      const imageUrl = stringArg(args, 'imageUrl', 'image_url');
+      if (this.kind === 'image.edit') input.images = mergeImageUrls(input.images || [], imageUrl);
       // 视频同样要接受显式参考图（2026-11-19 实测 fal 的 *reference-to-video 必须有参考图，
       // 只给 prompt 会 422「At least one reference image...」）。历史图片 URL 也走这条。
-      if (this.kind === 'video.generate') input.images = mergeImageUrls(input.images || [], args.imageUrl);
+      if (this.kind === 'video.generate') input.images = mergeImageUrls(input.images || [], imageUrl);
       if (this.kind === 'image.edit' && !(input.images?.length)) {
         return {
           jobId: invocation.plan.planId,
@@ -99,14 +123,28 @@ export class ModelCapabilityHandler implements CapabilityHandler {
       const requestedCloudBaseSize = this.kind === 'image.generate' && cloudBaseRoute
         ? explicitCloudBaseSizeRequest(invocation.request.text)
         : undefined;
+      const rawSize = stringArg(args, 'size');
       const size = requestedCloudBaseSize
         ? { size: String(requestedCloudBaseSize.width) + 'x' + String(requestedCloudBaseSize.height), ...requestedCloudBaseSize }
-        : resolveImageSize(args.size);
-      const width = requestedCloudBaseSize?.width ?? (typeof args.width === 'number' && Number.isInteger(args.width) ? args.width : undefined);
-      const height = requestedCloudBaseSize?.height ?? (typeof args.height === 'number' && Number.isInteger(args.height) ? args.height : undefined);
+        : resolveImageSize(rawSize);
+      const widthArg = safeIntegerArg(args, 'width');
+      const heightArg = safeIntegerArg(args, 'height');
+      const width = requestedCloudBaseSize?.width ?? widthArg;
+      const height = requestedCloudBaseSize?.height ?? heightArg;
       const exactSize = size.size || (width !== undefined && height !== undefined ? String(width) + 'x' + String(height) : undefined);
-      const useSearchTool = args.use_search_tool ?? args.useSearchTool;
-      const hasRawSize = !requestedCloudBaseSize && typeof args.size === 'string' && args.size.trim() && args.size.trim().toLowerCase() !== 'auto';
+      const useSearchTool = firstDefinedArg(args, 'use_search_tool', 'useSearchTool');
+      const seed = safeIntegerArg(args, 'seed');
+      const generateMaxPixels = safeIntegerArg(args, 'generate_max_pixels', 'generateMaxPixels');
+      const resizeMaxPixels = safeIntegerArg(args, 'resize_max_pixels', 'resizeMaxPixels');
+      const aspectRatio = stringArg(args, 'aspectRatio', 'aspect_ratio');
+      const resolution = stringArg(args, 'resolution');
+      const background = stringArg(args, 'background');
+      const outputFormat = stringArg(args, 'outputFormat', 'output_format');
+      const outputCompression = finiteNumberArg(args, 'outputCompression', 'output_compression');
+      const moderation = stringArg(args, 'moderation');
+      const reasoningEffort = stringArg(args, 'reasoningEffort', 'reasoning_effort');
+      const mask = stringArg(args, 'mask', 'maskUrl', 'mask_url');
+      const hasRawSize = !requestedCloudBaseSize && Boolean(rawSize && rawSize.trim() && rawSize.trim().toLowerCase() !== 'auto');
       if ((this.kind === 'image.generate' || this.kind === 'image.edit')
         && ((width === undefined) !== (height === undefined) || (hasRawSize && (width !== undefined || height !== undefined)))) {
         const message = (width === undefined) !== (height === undefined)
@@ -129,16 +167,25 @@ export class ModelCapabilityHandler implements CapabilityHandler {
         ...(Number.isFinite(Number(args.count)) ? { count: Number(args.count) } : {}),
         ...(typeof args.quality === 'string' ? { quality: args.quality } : {}),
         ...(typeof args.templateId === 'string' ? { templateId: args.templateId } : {}),
-        ...(Number.isSafeInteger(args.seed) ? { seed: Number(args.seed) } : {}),
-        ...(!requestedCloudBaseSize && Number.isSafeInteger(args.generate_max_pixels ?? args.generateMaxPixels) ? { generateMaxPixels: Number(args.generate_max_pixels ?? args.generateMaxPixels) } : {}),
-        ...(Number.isSafeInteger(args.resize_max_pixels ?? args.resizeMaxPixels) ? { resizeMaxPixels: Number(args.resize_max_pixels ?? args.resizeMaxPixels) } : {}),
-        ...(typeof args.footnote === 'string' ? { footnote: args.footnote } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+        ...(!requestedCloudBaseSize && generateMaxPixels !== undefined ? { generateMaxPixels } : {}),
+        ...(resizeMaxPixels !== undefined ? { resizeMaxPixels } : {}),
         ...(typeof useSearchTool === 'boolean' ? { useSearchTool } : {}),
+        ...((this.kind === 'image.generate' || this.kind === 'image.edit') ? {
+          ...(aspectRatio !== undefined ? { aspectRatio } : {}),
+          ...(resolution !== undefined ? { resolution } : {}),
+          ...(background !== undefined ? { background } : {}),
+          ...(outputFormat !== undefined ? { outputFormat } : {}),
+          ...(outputCompression !== undefined ? { outputCompression } : {}),
+          ...(moderation !== undefined ? { moderation } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(this.kind === 'image.edit' && mask !== undefined ? { mask } : {}),
+        } : {}),
         tokens: Array.isArray(args.tokens) ? args.tokens.map(String) : [],
         // 视频专属参数（2026-11-19）：不过滤的话模型给了也到不了执行层。
         ...(this.kind === 'video.generate' ? {
-          ...(typeof args.resolution === 'string' ? { resolution: args.resolution } : {}),
-          ...(typeof args.aspectRatio === 'string' ? { aspectRatio: args.aspectRatio } : {}),
+          ...(resolution !== undefined ? { resolution } : {}),
+          ...(aspectRatio !== undefined ? { aspectRatio } : {}),
           ...(typeof args.imageRole === 'string' ? { imageRole: args.imageRole } : {}),
           ...(typeof args.promptExpansionMode === 'string' ? { promptExpansionMode: args.promptExpansionMode } : {}),
         } : {}),

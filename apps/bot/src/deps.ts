@@ -35,9 +35,9 @@ export function videoArtifactsToStrings(result: VideoResult): string[] {
 
 export interface RuntimeDeps {
   chat(req: { model: string; text: string; images?: string[]; videos?: string[]; sessionId?: string; groupId?: string | number; nodeIndex?: number; context?: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: ReasoningEffort; forceSearch?: boolean }): Promise<{ text: string }>;
-  generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; footnote?: string; useSearchTool?: boolean; templateId?: string; sessionId?: string; signal?: AbortSignal }): Promise<{ images: string[]; partial?: boolean }>;
+  generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; aspectRatio?: string; resolution?: string; background?: string; outputFormat?: string; outputCompression?: number; moderation?: string; reasoningEffort?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; useSearchTool?: boolean; templateId?: string; sessionId?: string; signal?: AbortSignal }): Promise<{ images: string[]; partial?: boolean }>;
   clearSession?(sessionId: string): void;
-  editImage(req: { model: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; footnote?: string; useSearchTool?: boolean }): Promise<{ images: string[] }>;
+  editImage(req: { model: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string; aspectRatio?: string; resolution?: string; background?: string; outputFormat?: string; outputCompression?: number; moderation?: string; reasoningEffort?: string; mask?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; useSearchTool?: boolean }): Promise<{ images: string[] }>;
   interrogate(req: { model: string; images: string[]; prompt?: string }): Promise<{ text: string }>;
   generateVideo(req: { model: string; prompt: string; imageUrl?: string; imageRole?: 'first-frame' | 'last-frame' | 'reference'; duration?: number; aspectRatio?: string; resolution?: string; promptExpansionMode?: 'disabled' | 'balanced' | 'quality' }): Promise<{ videos: string[] }>;
 }
@@ -383,8 +383,11 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
         const size = req.size ?? (req.width !== undefined && req.height !== undefined ? String(req.width) + 'x' + String(req.height) : undefined);
         const result = await client.generateImages(target.nodeIndex, {
           model: target.model, prompt: content, size, count: req.count, quality: req.quality,
+          aspectRatio: req.aspectRatio, resolution: req.resolution, background: req.background,
+          outputFormat: req.outputFormat, outputCompression: req.outputCompression,
+          moderation: req.moderation, reasoningEffort: req.reasoningEffort,
           seed: req.seed, generateMaxPixels: req.generateMaxPixels, resizeMaxPixels: req.resizeMaxPixels,
-          footnote: req.footnote, useSearchTool: req.useSearchTool,
+          useSearchTool: req.useSearchTool,
           ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
           ...(req.signal ? { signal: req.signal } : {}),
           ...(cloudBase.context?.session ? { session: cloudBase.context.session } : {}),
@@ -433,10 +436,14 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
       });
       if (editNode?.kind === 'comfyui') throw new Error('ComfyUI 图生图/改图暂未开放，第一版只支持文生图。');
       // P2 接入点：purpose = 'edit'（常量显式）。
+      const size = req.size ?? (req.width !== undefined && req.height !== undefined ? String(req.width) + 'x' + String(req.height) : undefined);
       const editCall = (target: { nodeIndex: number; model: string }) => client.editImage(target.nodeIndex, {
-        model: target.model, prompt: req.prompt, images: req.images, size: req.size, quality: req.quality,
+        model: target.model, prompt: req.prompt, images: req.images, size, quality: req.quality,
+        aspectRatio: req.aspectRatio, resolution: req.resolution, background: req.background,
+        outputFormat: req.outputFormat, outputCompression: req.outputCompression,
+        moderation: req.moderation, reasoningEffort: req.reasoningEffort, mask: req.mask,
         seed: req.seed, generateMaxPixels: req.generateMaxPixels, resizeMaxPixels: req.resizeMaxPixels,
-        footnote: req.footnote, useSearchTool: req.useSearchTool,
+        useSearchTool: req.useSearchTool,
         ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
         ...(routing.imageEditRequestMode ? { requestMode: routing.imageEditRequestMode } : {}),
       });

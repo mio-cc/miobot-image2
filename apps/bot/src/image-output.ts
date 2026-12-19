@@ -94,7 +94,7 @@ export function createOutboundImageCompressor(options: {
 }): (images: string[]) => Promise<string[]> {
   return async (images) => {
     const cfg = options.getConfig().bot.imageCompression;
-    if (cfg?.enabled === false) return images;
+    if (cfg?.enabled !== true) return images;
     return compressOutboundImages(images, {
       scale: Math.max(0.1, Math.min(1, Number(cfg?.scale || 0.65))),
       quality: Math.max(1, Math.min(100, Number(cfg?.quality || 82))),

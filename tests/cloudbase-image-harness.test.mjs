@@ -19,7 +19,8 @@ test('image.generate exposes CloudBase pixel ranges and optional controls to the
   assert.equal(properties.height.minimum, 256);
   assert.equal(properties.height.maximum, 8192);
   assert.deepEqual(properties.generate_max_pixels.enum, [1048576, 2359296, 4194304]);
-  for (const name of ['seed', 'footnote', 'use_search_tool']) assert.ok(properties[name], name);
+  for (const name of ['seed', 'use_search_tool']) assert.ok(properties[name], name);
+  assert.equal(properties.footnote, undefined, 'watermark setting is hidden from the model');
   assert.equal(properties.resize_max_pixels, undefined);
   assert.ok(editProperties.resize_max_pixels);
   assert.match(descriptor.description, /面积上限 4096×4096/);
@@ -54,7 +55,7 @@ test('image tool forwards model-selected CloudBase parameters into the explicit 
   assert.equal(captured.params.generateMaxPixels, undefined);
   assert.equal(captured.params.resizeMaxPixels, undefined);
   assert.equal(captured.params.seed, 73);
-  assert.equal(captured.params.footnote, 'Demo');
+  assert.equal(captured.params.footnote, undefined, 'model-supplied watermark text is discarded');
   assert.equal(captured.params.useSearchTool, true);
   await handler.execute({
     plan: { planId: 'image-tier-plan' },
@@ -119,7 +120,7 @@ test('explicit image execution preserves CloudBase settings at the provider boun
   assert.equal(forwarded.generateMaxPixels, undefined);
   assert.equal(forwarded.resizeMaxPixels, undefined);
   assert.equal(forwarded.seed, 73);
-  assert.equal(forwarded.footnote, 'Demo');
+  assert.equal(forwarded.footnote, undefined, 'explicit Bot execution does not forward model-supplied watermark text');
   assert.equal(forwarded.useSearchTool, true);
   await executor.handleExplicit('image.generate', { text: '花园' }, {
     prompt: 'a quiet garden', generateMaxPixels: 4194304,
@@ -157,7 +158,7 @@ test('model-backed dependencies pass dimensions and CloudBase options into Model
   assert.equal(generateRequest.size, '3840x2160');
   assert.equal(generateRequest.seed, 73);
   assert.equal(generateRequest.resizeMaxPixels, 1572864);
-  assert.equal(generateRequest.footnote, 'Demo');
+  assert.equal(generateRequest.footnote, undefined);
   assert.equal(generateRequest.useSearchTool, true);
 
   await deps.editImage({
@@ -168,7 +169,7 @@ test('model-backed dependencies pass dimensions and CloudBase options into Model
   assert.equal(editRequest.size, '3840x2160');
   assert.equal(editRequest.seed, 73);
   assert.equal(editRequest.resizeMaxPixels, 1572864);
-  assert.equal(editRequest.footnote, 'Demo');
+  assert.equal(editRequest.footnote, undefined);
   assert.equal(editRequest.useSearchTool, false);
 });
 
@@ -182,7 +183,7 @@ test('CloudBase maps optional image settings and does not invent resolution defa
   assert.equal('generate_max_pixels' in plan.body, false);
   assert.equal(plan.body.resize_max_pixels, 1572864);
   assert.equal(plan.body.seed, 73);
-  assert.equal(plan.body.footnote, 'Demo');
+  assert.equal(plan.body.footnote, ' ', 'CloudBase footnote stays fixed even if a caller supplies a value');
   assert.deepEqual(plan.body.use_search_tool, { value: true });
 
   const tier = cloudbaseDialect.buildImageGeneration(NODE, {
@@ -192,9 +193,10 @@ test('CloudBase maps optional image settings and does not invent resolution defa
   assert.equal('size' in tier.body, false);
 
   const defaults = cloudbaseDialect.buildImageGeneration(NODE, { model: 'hy-image-v3.5-preview', prompt: 'test' });
-  for (const key of ['size', 'generate_max_pixels', 'resize_max_pixels', 'seed', 'footnote', 'use_search_tool']) {
+  for (const key of ['size', 'generate_max_pixels', 'resize_max_pixels', 'seed', 'use_search_tool']) {
     assert.equal(key in defaults.body, false, key + ' is left to the upstream default when omitted');
   }
+  assert.equal(defaults.body.footnote, ' ');
 });
 
 test('CloudBase enforces documented dimensions while other API dialects filter CloudBase-only fields', () => {

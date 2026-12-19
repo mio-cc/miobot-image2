@@ -1,5 +1,5 @@
 import { ExplicitExecutor, type ExplicitExecutorOptions } from './explicit-executor.js';
-import { createModelClient, createReloadableRegistry, type CapabilityRegistry, type ModelClient } from '../../../packages/model/src/index.js';
+import { createModelClient, createReloadableRegistry, type CapabilityRegistry, type ModelClient, type ModelClientLogger } from '../../../packages/model/src/index.js';
 import { createSessionStore, type SessionStore } from '../../../packages/core/src/index.js';
 import type { WebSearchService } from '../../../packages/search/src/index.js';
 import type { AppConfig } from '../../../packages/config/src/index.js';
@@ -70,6 +70,7 @@ export function createBotApp(options: BotAppOptions): BotApp {
   const client = options.client || createModelClient({
     nodes: () => toModelNodes(options.getConfig()),
     registry: getRegistry,
+    ...(options.log ? { logger: options.log as ModelClientLogger } : {}),
     getNodeConcurrency: (i) => options.getConfig().llm.apiKeys?.[i]?.concurrency,
   });
   // 上限传函数而不是数字：这一段里其余依赖（节点表、注册表、并发、路由）全是现读的，

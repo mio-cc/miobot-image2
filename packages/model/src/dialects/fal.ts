@@ -83,6 +83,30 @@ function imageUrlsField(model: string): string {
   return /reference[-_]to[-_](?:video|image)/i.test(String(model || '')) ? 'reference_image_urls' : 'image_urls';
 }
 
+/** Keep the contract-approved fal enum, or convert a concrete WxH size to fal's object form. */
+function falImageSize(value?: string): string | { width: number; height: number } | undefined {
+  const size = String(value || '').trim();
+  if (!size) return undefined;
+  const match = size.match(/^(\d{2,5})x(\d{2,5})$/i);
+  if (!match) return size;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) return undefined;
+  return { width, height };
+}
+
+/** These optional values have already been filtered by the model contract shaper. */
+function applyFalImageParams(
+  body: Record<string, unknown>,
+  req: Pick<ImageGenerationRequest, 'background' | 'outputFormat' | 'outputCompression' | 'moderation' | 'reasoningEffort'>,
+): void {
+  if (req.background !== undefined) body.background = req.background;
+  if (req.outputFormat !== undefined) body.output_format = req.outputFormat;
+  if (req.outputCompression !== undefined) body.output_compression = req.outputCompression;
+  if (req.moderation !== undefined) body.moderation = req.moderation;
+  if (req.reasoningEffort !== undefined) body.reasoning_effort = req.reasoningEffort;
+}
+
 function pickImages(data: unknown): ImageArtifact[] {
   const root = asRecord(data);
   if (root.error !== undefined) {
@@ -184,11 +208,10 @@ export const falDialect: Dialect = {
       // fal 出参给 URL；个别代理只回 base64 时由 pickImages 兼容。
       sync_mode: false,
     };
-    // fal 用 image_size（枚举或 {width,height}），不接受 OpenAI 的像素 size 字符串。
-    if (req.size && /^\d{2,4}x\d{2,4}$/.test(req.size)) {
-      const [width, height] = req.size.split('x').map((value) => Math.trunc(Number(value)));
-      if (width && height) body.image_size = { width, height };
-    }
+    // The request shaper has already approved this enum or WxH value.
+    const imageSize = falImageSize(req.size);
+    if (imageSize !== undefined) body.image_size = imageSize;
+    applyFalImageParams(body, req);
     if (req.aspectRatio) body.aspect_ratio = req.aspectRatio;
     return { method: 'POST', url: modelUrl(node, req.model), headers: falHeaders(node), body };
   },
@@ -200,10 +223,9 @@ export const falDialect: Dialect = {
       ...(images.length ? { [imageUrlsField(req.model)]: images } : {}),
       num_images: 1,
     };
-    if (req.size && /^\d{2,4}x\d{2,4}$/.test(req.size)) {
-      const [width, height] = req.size.split('x').map((value) => Math.trunc(Number(value)));
-      if (width && height) body.image_size = { width, height };
-    }
+    const imageSize = falImageSize(req.size);
+    if (imageSize !== undefined) body.image_size = imageSize;
+    applyFalImageParams(body, req);
     return { method: 'POST', url: modelUrl(node, req.model), headers: falHeaders(node), body };
   },
   parseImage(data: unknown): ImageResult {
