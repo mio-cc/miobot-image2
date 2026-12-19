@@ -427,6 +427,48 @@ test('observer: retryPending 与新的失败追加串行，不能覆盖 pending 
   await observer.dispose();
 });
 
+test('observer: backend outage pauses persisted retries and recovers them in bounded passes', async () => {
+  const root = tmpRoot('pending-bounded-retry');
+  const cfg = memoryConfig(root);
+  let unavailable = true;
+  let retryCalls = [];
+  const observer = new MemoryObserver({
+    getConfig: () => cfg,
+    rootDir: root,
+    batchSize: 128,
+    maxPendingRetryItems: 64,
+    flushIntervalMs: 60_000,
+    ingestBatch: async (items) => {
+      retryCalls.push(items.length);
+      return items.map(() => unavailable
+        ? { ok: false, indexed: 0, error: 'qdrant_fetch_failed' }
+        : { ok: true, indexed: 1 });
+    },
+  });
+  for (let i = 0; i < 80; i += 1) {
+    observer.observe({ botId: 'bot', chatType: 'private', userId: 'u1', role: 'user', text: 'pending item ' + i, messageId: 'pending-' + i });
+  }
+  await observer.flush();
+  assert.equal(retryCalls.length, 1, 'initial batch is written to pending once');
+
+  retryCalls = [];
+  const paused = await observer.retryPending();
+  assert.deepEqual(retryCalls, [32], 'same backend failure stops the pass after its first chunk');
+  assert.equal(paused.retried, 0);
+  assert.equal(paused.remaining, 80, 'failed rows and untouched rows remain queued');
+
+  unavailable = false;
+  retryCalls = [];
+  const firstPass = await observer.retryPending();
+  assert.deepEqual(retryCalls, [32, 32], 'a healthy pass processes no more than the configured 64 rows');
+  assert.equal(firstPass.retried, 64);
+  assert.equal(firstPass.remaining, 16);
+  const secondPass = await observer.retryPending();
+  assert.equal(secondPass.retried, 16);
+  assert.equal(secondPass.remaining, 0);
+  await observer.dispose();
+});
+
 test('observer: batchFlushes 每次冲刷只计一次', async () => {
   const root = tmpRoot('batch-flush-stats');
   const cfg = memoryConfig(root);

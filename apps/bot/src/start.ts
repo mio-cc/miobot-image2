@@ -746,6 +746,7 @@ const memoryService = memoryBackend === 'qdrant'
     rootDir: memoryRootDir,
     ingestBatch: (items) => memoryService.ingestBatch(items),
     logger,
+    maxPendingRetryItems: 512,
   });
   void memoryObserver.retryPending().catch(() => undefined);
   memoryObserver.startRetryLoop();

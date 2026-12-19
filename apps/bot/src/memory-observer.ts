@@ -55,6 +55,8 @@ export interface MemoryObserverOptions {
   batchSize?: number;
   /** 防抖 flush 间隔 ms；默认 500。 */
   flushIntervalMs?: number;
+  /** Maximum persisted rows retried in one pass; default 512. */
+  maxPendingRetryItems?: number;
 }
 
 interface QueueItem {
@@ -68,6 +70,7 @@ export class MemoryObserver {
   private retryTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pendingCount = { value: 0 };
   private readonly stats: MemoryObserverStats = { observed: 0, queued: 0, dropped: 0, flushed: 0, failed: 0, deduped: 0, pendingCount: 0, batchFlushes: 0 };
+  private lastBackendWarnAt = 0;
   /** pending 文件读改写与失败追加必须串行，否则 retryPending 可能覆盖刚追加的失败记录。 */
   private pendingFileTail: Promise<void> = Promise.resolve();
   private static readonly MAX_BURST_KEYS = 2000;
@@ -223,6 +226,15 @@ export class MemoryObserver {
       if (failed.length) {
         this.stats.failed += failed.length;
         await this.appendPending(failed);
+        if (this.now() - this.lastBackendWarnAt >= 30_000) {
+          this.lastBackendWarnAt = this.now();
+          const error = batch.map((_, index) => results[index]?.error || '').find(Boolean) || 'unknown';
+          this.options.logger?.warn('memory observation batch deferred; backend unavailable', {
+            count: failed.length,
+            pending: this.pendingCount.value,
+            error: error.slice(0, 160),
+          });
+        }
       }
       this.stats.lastFlushAt = new Date(this.now()).toISOString();
     } catch (error) {
@@ -244,7 +256,7 @@ export class MemoryObserver {
     });
   }
 
-  /** 启动/低峰重试 pending.jsonl：成功即从文件移除，失败保留原行。 */
+  /** 启动/低峰重试 pending.jsonl：分批限量；系统性失败时保留剩余行并暂停本轮。 */
   async retryPending(): Promise<{ retried: number; remaining: number }> {
     return this.withPendingFileLock(async () => {
     let raw = '';
@@ -260,26 +272,52 @@ export class MemoryObserver {
       } catch { /* 坏行丢弃 */ }
     }
     const remaining: IngestMemoryInput[] = [];
-    for (let start = 0; start < items.length; start += 32) {
+    const maxItems = Math.max(32, Math.trunc(this.options.maxPendingRetryItems ?? 512));
+    const limit = Math.min(items.length, maxItems);
+    let attempted = 0;
+    let pauseReason = '';
+    for (let start = 0; start < limit; start += 32) {
       const chunk = items.slice(start, start + 32);
+      let results: Array<{ ok: boolean; indexed: number; deduped?: boolean; error?: string }>;
       try {
-        const results = await this.options.ingestBatch(chunk);
-        chunk.forEach((item, index) => {
-          const result = results[index];
-          if (result?.ok) this.stats.flushed += 1;
-          else if (result?.error === 'memory_disabled') { /* 配置关闭，丢弃 */ }
-          else remaining.push(item);
-        });
-      } catch {
+        results = await this.options.ingestBatch(chunk);
+      } catch (error) {
         remaining.push(...chunk);
+        attempted += chunk.length;
+        pauseReason = String((error as Error)?.message || error);
+        break;
       }
+      const errors = results.map((result) => result?.error || '').filter((error) => error && error !== 'memory_disabled');
+      const allFailedForSameReason = chunk.every((_, index) => !results[index]?.ok)
+        && errors.length === chunk.length
+        && new Set(errors).size === 1;
+      if (allFailedForSameReason) {
+        remaining.push(...chunk);
+        attempted += chunk.length;
+        pauseReason = errors[0];
+        break;
+      }
+      chunk.forEach((item, index) => {
+        const result = results[index];
+        if (result?.ok) this.stats.flushed += 1;
+        else if (result?.error === 'memory_disabled') { /* 配置关闭，丢弃 */ }
+        else remaining.push(item);
+      });
+      attempted += chunk.length;
     }
+    if (attempted < items.length) remaining.push(...items.slice(attempted));
     await fs.mkdir(this.rootPath(), { recursive: true });
     const temp = this.pendingPath() + '.tmp';
     await fs.writeFile(temp, remaining.map((item) => JSON.stringify(item)).join('\n') + (remaining.length ? '\n' : ''), 'utf8');
     await fs.rename(temp, this.pendingPath());
     this.pendingCount.value = remaining.length;
     this.stats.pendingCount = remaining.length;
+    if (pauseReason) {
+      this.stats.lastError = pauseReason;
+      this.options.logger?.warn('memory pending retry paused; backend unavailable', {
+        attempted, pending: remaining.length, retryAfterMs: 60_000, error: pauseReason.slice(0, 160),
+      });
+    }
     if (items.length - remaining.length > 0) {
       this.options.logger?.info('memory pending retry finished', { retried: items.length - remaining.length, remaining: remaining.length });
     }
@@ -293,7 +331,7 @@ export class MemoryObserver {
     return run;
   }
 
-  startRetryLoop(intervalMs = 10 * 60 * 1000): void {
+  startRetryLoop(intervalMs = 60 * 1000): void {
     if (this.retryTimer) return;
     this.retryTimer = setInterval(() => {
       if (!this.observationEnabled()) return;

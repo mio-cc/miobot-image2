@@ -30,6 +30,8 @@ export interface QdrantMemoryOptions {
   apiKey?: string;
   collection?: string;
   timeoutMs?: number;
+  /** Temporary connectivity failure cooldown; injected shorter in tests. */
+  retryCooldownMs?: number;
 }
 
 type QdrantPayload = Record<string, unknown>;
@@ -41,7 +43,10 @@ export class QdrantMemoryService {
   private readonly apiKey: string;
   private readonly collection: string;
   private readonly timeoutMs: number;
+  private readonly retryCooldownMs: number;
   private ready: Promise<void> | undefined;
+  private readyRetryAfter = 0;
+  private readyError: unknown;
 
   constructor(private readonly options: QdrantMemoryOptions) {
     this.embedding = options.embedding || new OpenAIEmbeddingProvider(options.getConfig, options.logger, options.fallback);
@@ -49,6 +54,7 @@ export class QdrantMemoryService {
     this.apiKey = String(options.apiKey || process.env.QDRANT_API_KEY || '');
     this.collection = String(options.collection || process.env.QDRANT_COLLECTION || 'miobot_memory');
     this.timeoutMs = Math.max(1000, Number(options.timeoutMs || process.env.QDRANT_TIMEOUT_MS || 10000));
+    this.retryCooldownMs = Math.max(0, Math.trunc(Number(options.retryCooldownMs ?? 30_000)));
   }
 
   private rootPath(): string {
@@ -76,6 +82,9 @@ export class QdrantMemoryService {
   }
 
   private async ensureCollection(): Promise<void> {
+    if (!this.ready && Date.now() < this.readyRetryAfter) {
+      throw this.readyError instanceof Error ? this.readyError : new Error('qdrant_temporarily_unavailable');
+    }
     if (!this.ready) {
       this.ready = (async () => {
         const memory = this.options.getConfig().orchestration.memory;
@@ -105,7 +114,16 @@ export class QdrantMemoryService {
         }
       })();
     }
-    await this.ready;
+    try {
+      await this.ready;
+      this.readyError = undefined;
+      this.readyRetryAfter = 0;
+    } catch (error) {
+      this.ready = undefined;
+      this.readyError = error;
+      this.readyRetryAfter = Date.now() + this.retryCooldownMs;
+      throw error;
+    }
   }
 
   private pointId(value: string): string {
@@ -191,6 +209,13 @@ export class QdrantMemoryService {
     const results = items.map(() => ({ ok: false, indexed: 0 } as { ok: boolean; indexed: number; deduped?: boolean; error?: string }));
     const embeddable = items.map((item, index) => ({ item, index })).filter(({ item }) => item.text);
     if (!embeddable.length) return results;
+    // Check Qdrant before paying for embeddings. When the storage endpoint is
+    // unreachable, pending rows stay queued without generating thousands of
+    // vectors that cannot be written anywhere.
+    try { await this.ensureCollection(); } catch (error) {
+      const message = String((error as Error)?.message || error);
+      return results.map(() => ({ ok: false, indexed: 0, error: message }));
+    }
     let vectors: number[][];
     try { vectors = await this.embed(embeddable.map(({ item }) => item.text), 'passage'); } catch (error) {
       const message = String((error as Error)?.message || error);
