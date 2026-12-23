@@ -253,6 +253,46 @@ test('migration: model node can split combined base url and key paste', () => {
   assert.equal(result.config.llm.apiKeys[0].key, 'sk-test123');
 });
 
+test('migration: URL text containing key/token is preserved as a URL', () => {
+  const urls = [
+    'https://api.key.example/v1',
+    'https://api-token.example/v1',
+    'https://internal/key/token',
+    'https://internal/v1?token=dummy-token&api_key=dummy-key#key',
+    'http://api',
+  ];
+  for (const baseUrl of urls) {
+    const result = importConfig({
+      llm: { apiKeys: [{ name: 'URL', baseUrl, key: '', enabled: true }] },
+    });
+    assert.equal(result.config.llm.apiKeys[0].baseUrl, baseUrl, `URL 被意外截短：${baseUrl}`);
+    assert.equal(result.config.llm.apiKeys[0].key, '', `URL 内容被误识别成密钥：${baseUrl}`);
+  }
+});
+
+test('migration: API endpoint suffix cleanup preserves query and hash', () => {
+  const cases = [
+    ['https://api.example.com/v1/models?tenant=one#frag', 'https://api.example.com/v1?tenant=one#frag'],
+    ['https://api.example.com/v1/chat/completions/?tenant=one', 'https://api.example.com/v1?tenant=one'],
+    ['https://api.example.com/v1/custom-models?tenant=one', 'https://api.example.com/v1/custom-models?tenant=one'],
+  ];
+  for (const [baseUrl, expected] of cases) {
+    const result = importConfig({
+      llm: { apiKeys: [{ name: 'URL', baseUrl, key: '', enabled: true }] },
+    });
+    assert.equal(result.config.llm.apiKeys[0].baseUrl, expected);
+  }
+});
+
+test('migration: malformed HTTP schemes are warned about but preserved', () => {
+  const malformed = importConfig({ llm: { apiKeys: [{ name: 'bad', baseUrl: 'htt://api', key: '', enabled: true }] } });
+  assert.equal(malformed.config.llm.apiKeys[0].baseUrl, 'htt://api');
+  assert.ok(malformed.warnings.some((warning) => warning.includes('htt://') && warning.includes('原样保留')));
+  const internal = importConfig({ llm: { apiKeys: [{ name: 'internal', baseUrl: 'https://api', key: '', enabled: true }] } });
+  assert.equal(internal.config.llm.apiKeys[0].baseUrl, 'https://api');
+  assert.ok(!internal.warnings.some((warning) => warning.includes('baseUrl')));
+});
+
 test('migration: export adds version, exportedAt, and normalized config payload', () => {
   const exported = exportConfig({ panel: { port: '3033' } }, { exportedAt: '2026-05-27T12:00:00.000Z' });
   assert.equal(exported.version, CONFIG_SCHEMA_VERSION);

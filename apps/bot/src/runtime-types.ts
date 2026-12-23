@@ -55,6 +55,12 @@ export interface RuntimeInput {
 export interface RuntimeExplicitParams {
   [key: string]: unknown;
   prompt: string;
+  /** Optional concrete model or media route group selected by the planner. */
+  model?: string;
+  /** Optional media route group; takes precedence over model when both are present. */
+  routeGroup?: string;
+  /** Snake-case compatibility alias accepted from provider/tool arguments. */
+  route_group?: string;
   size?: string;
   width?: number;
   height?: number;
@@ -73,6 +79,17 @@ export interface RuntimeExplicitParams {
   generateMaxPixels?: number;
   resizeMaxPixels?: number;
   useSearchTool?: boolean;
+  /** Image edit request shape override. */
+  requestMode?: 'auto' | 'json-images' | 'json-image' | 'multipart';
+  /** Video generation controls. */
+  imageUrl?: string;
+  duration?: number;
+  imageRole?: 'first-frame' | 'last-frame' | 'reference';
+  promptExpansionMode?: 'disabled' | 'balanced' | 'quality';
+  timeoutMs?: number;
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
+  waitForCompletion?: boolean;
   templateId?: string;
   tokens?: string[];
 }

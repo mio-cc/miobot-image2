@@ -93,6 +93,10 @@ export function inferCapabilityToolExposure(
   descriptor: CapabilityDescriptor,
   configured?: 'core' | 'domain' | 'searchable' | 'hidden',
 ): 'core' | 'domain' | 'searchable' | 'hidden' | undefined {
+  // model.probe is an internal diagnostic tool supplied directly to the main
+  // Agent. Keep it in the default core loadout even when tool search is off;
+  // capability.catalog still removes it via descriptor.internal.
+  if (descriptor.id === 'model.probe') return 'core';
   if (configured) return configured;
   const id = String(descriptor.id || '');
   const provider = String(descriptor.provider || '');

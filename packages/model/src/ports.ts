@@ -197,6 +197,8 @@ export interface VideoGenerationRequest {
   resolution?: string;
   /** 单次 HTTP（提交/轮询）超时。 */
   timeoutMs?: number;
+  /** 上层 turn 超时信号；提交或轮询时尽快取消。 */
+  signal?: AbortSignal;
   /**
    * 异步轮询总等待上限（默认 600000ms = 10 分钟，对齐 xAI SDK pollTimeout）。
    * 超时抛 ModelError(category=timeout, code=video_poll_timeout)。

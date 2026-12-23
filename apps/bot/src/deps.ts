@@ -35,11 +35,15 @@ export function videoArtifactsToStrings(result: VideoResult): string[] {
 
 export interface RuntimeDeps {
   chat(req: { model: string; text: string; images?: string[]; videos?: string[]; sessionId?: string; groupId?: string | number; nodeIndex?: number; context?: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: ReasoningEffort; forceSearch?: boolean }): Promise<{ text: string }>;
-  generateImages(req: { model: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; aspectRatio?: string; resolution?: string; background?: string; outputFormat?: string; outputCompression?: number; moderation?: string; reasoningEffort?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; useSearchTool?: boolean; templateId?: string; sessionId?: string; signal?: AbortSignal }): Promise<{ images: string[]; partial?: boolean }>;
+  generateImages(req: { model: string; routeGroup?: string; prompt: string; size?: string; width?: number; height?: number; count?: number; quality?: string; aspectRatio?: string; resolution?: string; background?: string; outputFormat?: string; outputCompression?: number; moderation?: string; reasoningEffort?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; useSearchTool?: boolean; templateId?: string; sessionId?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<{ images: string[]; partial?: boolean }>;
+  /** Optional ModelClient route-group discovery, exposed without coupling the runtime to its concrete class. */
+  routeGroups?(): unknown;
+  /** Optional route target probe used by the explicit executor to validate media aliases. */
+  routeTargets?(model: string, operation?: string, preferredNodeIndex?: number): unknown;
   clearSession?(sessionId: string): void;
-  editImage(req: { model: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string; aspectRatio?: string; resolution?: string; background?: string; outputFormat?: string; outputCompression?: number; moderation?: string; reasoningEffort?: string; mask?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; useSearchTool?: boolean }): Promise<{ images: string[] }>;
+  editImage(req: { model: string; routeGroup?: string; prompt: string; images: string[]; size?: string; width?: number; height?: number; quality?: string; aspectRatio?: string; resolution?: string; background?: string; outputFormat?: string; outputCompression?: number; moderation?: string; reasoningEffort?: string; mask?: string; seed?: number; generateMaxPixels?: number; resizeMaxPixels?: number; useSearchTool?: boolean; requestMode?: 'auto' | 'json-images' | 'json-image' | 'multipart'; timeoutMs?: number; signal?: AbortSignal }): Promise<{ images: string[] }>;
   interrogate(req: { model: string; images: string[]; prompt?: string }): Promise<{ text: string }>;
-  generateVideo(req: { model: string; prompt: string; imageUrl?: string; imageRole?: 'first-frame' | 'last-frame' | 'reference'; duration?: number; aspectRatio?: string; resolution?: string; promptExpansionMode?: 'disabled' | 'balanced' | 'quality' }): Promise<{ videos: string[] }>;
+  generateVideo(req: { model: string; routeGroup?: string; prompt: string; imageUrl?: string; imageRole?: 'first-frame' | 'last-frame' | 'reference'; duration?: number; aspectRatio?: string; resolution?: string; promptExpansionMode?: 'disabled' | 'balanced' | 'quality'; timeoutMs?: number; pollTimeoutMs?: number; pollIntervalMs?: number; waitForCompletion?: boolean; signal?: AbortSignal }): Promise<{ videos: string[] }>;
 }
 
 export interface ModelDepsOptions {
@@ -124,6 +128,26 @@ function isSafeImageFailoverError(error: unknown, signal?: AbortSignal): boolean
   return [401, 403, 404, 405, 415, 422].includes(Number(record.status || 0));
 }
 
+/** ModelClient group identifiers are deliberately kept out of provider model names. */
+export function isMediaRouteAlias(value: unknown): boolean {
+  const text = String(value || '').trim();
+  return /^auto\/.+/i.test(text) || /^group\/(?:image|image-edit|video)(?:#\d+)?$/i.test(text);
+}
+
+/**
+ * A video task is safe to switch only before the provider accepted it. Once a
+ * request id has been observed, a timeout or network error can mean the task
+ * is still running and replaying it may create a second billable job.
+ */
+function isSafeVideoFailoverError(error: unknown, acceptedTask: boolean): boolean {
+  if (acceptedTask || !error || typeof error !== 'object') return false;
+  const record = error as Record<string, unknown>;
+  const status = Number(record.status || 0);
+  if ([401, 403, 404, 405, 415, 422].includes(status)) return true;
+  const code = String(record.code || '').toLowerCase();
+  return code === 'capability_unsupported' || code === 'dialect_unsupported';
+}
+
 function imageRetrySettings(config: AppConfig | undefined): { count: number; delayMs: number } {
   const rawCount = Number(config?.llm?.imageRetryCount);
   const rawDelay = Number(config?.llm?.imageRetryDelayMs);
@@ -161,6 +185,16 @@ export function sanitizeModelImageReferences(images: string[]): { images: string
 
 export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
   const { client, getConfig, getRouting, sessions, chatSystemPrompt, pipeline, fallback, search, logger } = options;
+  const routeApi = client as unknown as {
+    routeGroups?: () => unknown;
+    routeTargets?: (model: string, operation?: string, preferredNodeIndex?: number) => unknown;
+  };
+  const routeGroups = typeof routeApi.routeGroups === 'function'
+    ? () => routeApi.routeGroups!.call(client)
+    : undefined;
+  const routeTargets = typeof routeApi.routeTargets === 'function'
+    ? (model: string, operation?: string, preferredNodeIndex?: number) => routeApi.routeTargets!.call(client, model, operation, preferredNodeIndex)
+    : undefined;
   const cloudBaseImageSessions = new Map<string, CloudBaseSessionEntry>();
   const cloudBaseSessionEpochs = new Map<string, number>();
   const readCloudBaseContext = (sessionId: string | undefined, contextKey: string, ttlMs: number): CloudBaseImageContext | undefined => {
@@ -214,6 +248,8 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
     }
   };
   return {
+    ...(routeGroups ? { routeGroups } : {}),
+    ...(routeTargets ? { routeTargets } : {}),
     async chat(req) {
       const routing = getRouting();
       const systemPrompt = typeof chatSystemPrompt === 'function' ? chatSystemPrompt(req.groupId) : chatSystemPrompt;
@@ -336,7 +372,10 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
         hasComfyui: Boolean(comfyConfig),
         model: req.model,
       });
-      if ((imageNode?.kind === 'comfyui' || comfyConfig) && comfyConfig) {
+      // A route alias is resolved by ModelClient. Keep the dedicated ComfyUI
+      // profile path for the legacy configured-node case, but do not feed a
+      // group/image token to ComfyUI as if it were a profile id.
+      if (!isMediaRouteAlias(req.model) && (imageNode?.kind === 'comfyui' || comfyConfig) && comfyConfig) {
         const result = await generateComfyUiImages({ getConfig: getConfig!, client, fallback, logger }, {
           nodeIndex: routing.imageNodeIndex,
           profileId: req.model,
@@ -388,7 +427,7 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
           moderation: req.moderation, reasoningEffort: req.reasoningEffort,
           seed: req.seed, generateMaxPixels: req.generateMaxPixels, resizeMaxPixels: req.resizeMaxPixels,
           useSearchTool: req.useSearchTool,
-          ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
+          ...(req.timeoutMs || routing.imageTimeoutMs ? { timeoutMs: req.timeoutMs || routing.imageTimeoutMs } : {}),
           ...(req.signal ? { signal: req.signal } : {}),
           ...(cloudBase.context?.session ? { session: cloudBase.context.session } : {}),
           ...(cloudBase.context?.assembledHistory !== undefined ? { assembledHistory: cloudBase.context.assembledHistory } : {}),
@@ -402,7 +441,7 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
         }
         return result;
       };
-      const callGenerate = (content: string, turn: boolean) => fallback
+      const callGenerate = (content: string, turn: boolean) => fallback && !isMediaRouteAlias(req.model)
         ? withPurposeFallback(fallback, 'image',
             { nodeIndex: routing.imageNodeIndex, model: req.model },
             (target) => generateAtNode(target, content),
@@ -434,20 +473,23 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
         kind: editNode?.kind || '',
         model: req.model,
       });
-      if (editNode?.kind === 'comfyui') throw new Error('ComfyUI 图生图/改图暂未开放，第一版只支持文生图。');
+      // A capability group is resolved by ModelClient and may deliberately
+      // leave the configured ComfyUI node for an LLM image-edit node.
+      if (editNode?.kind === 'comfyui' && !isMediaRouteAlias(req.model)) throw new Error('ComfyUI 图生图/改图暂未开放，第一版只支持文生图。');
       // P2 接入点：purpose = 'edit'（常量显式）。
       const size = req.size ?? (req.width !== undefined && req.height !== undefined ? String(req.width) + 'x' + String(req.height) : undefined);
-      const editCall = (target: { nodeIndex: number; model: string }) => client.editImage(target.nodeIndex, {
-        model: target.model, prompt: req.prompt, images: req.images, size, quality: req.quality,
-        aspectRatio: req.aspectRatio, resolution: req.resolution, background: req.background,
-        outputFormat: req.outputFormat, outputCompression: req.outputCompression,
-        moderation: req.moderation, reasoningEffort: req.reasoningEffort, mask: req.mask,
-        seed: req.seed, generateMaxPixels: req.generateMaxPixels, resizeMaxPixels: req.resizeMaxPixels,
-        useSearchTool: req.useSearchTool,
-        ...(routing.imageTimeoutMs ? { timeoutMs: routing.imageTimeoutMs } : {}),
-        ...(routing.imageEditRequestMode ? { requestMode: routing.imageEditRequestMode } : {}),
-      });
-      const res = fallback
+      const editCall = (target: { nodeIndex: number; model: string }) => runWithAbort(() => client.editImage(target.nodeIndex, {
+          model: target.model, prompt: req.prompt, images: req.images, size, quality: req.quality,
+          aspectRatio: req.aspectRatio, resolution: req.resolution, background: req.background,
+          outputFormat: req.outputFormat, outputCompression: req.outputCompression,
+          moderation: req.moderation, reasoningEffort: req.reasoningEffort, mask: req.mask,
+          seed: req.seed, generateMaxPixels: req.generateMaxPixels, resizeMaxPixels: req.resizeMaxPixels,
+          useSearchTool: req.useSearchTool,
+          ...(req.timeoutMs || routing.imageTimeoutMs ? { timeoutMs: req.timeoutMs || routing.imageTimeoutMs } : {}),
+          ...(req.requestMode || routing.imageEditRequestMode ? { requestMode: req.requestMode || routing.imageEditRequestMode } : {}),
+          ...(req.signal ? { signal: req.signal } : {}),
+        }), req.signal);
+      const res = fallback && !isMediaRouteAlias(req.model)
         ? await withPurposeFallback(fallback, 'edit', { nodeIndex: routing.editNodeIndex, model: req.model }, editCall)
         : await editCall({ nodeIndex: routing.editNodeIndex, model: req.model });
       return { images: artifactsToStrings(res) };
@@ -483,22 +525,30 @@ export function createModelBackedDeps(options: ModelDepsOptions): RuntimeDeps {
       const routing = getRouting();
       // ModelClient.generateVideo 内部完成异步轮询，此处只等最终 URL。
       // P2 接入点：purpose = 'video'（常量显式）。轮询/外部任务上报全部保留在 invoke 内，包装不吞不改。
-      const videoCall = (target: { nodeIndex: number; model: string }) => client.generateVideo(target.nodeIndex, {
-        model: target.model,
-        prompt: req.prompt,
-        imageUrl: req.imageUrl,
-        imageRole: req.imageRole,
-        promptExpansionMode: req.promptExpansionMode,
-        duration: req.duration,
-        aspectRatio: req.aspectRatio,
-        resolution: req.resolution,
-        timeoutMs: routing.videoTimeoutMs,
-        pollTimeoutMs: routing.videoPollTimeoutMs,
-        pollIntervalMs: routing.videoPollIntervalMs,
-        onExternalTask: (taskId: string) => reportExternalTaskFromHandler(taskId),
-      });
-      const res = fallback
-        ? await withPurposeFallback(fallback, 'video', { nodeIndex: routing.videoNodeIndex, model: req.model }, videoCall)
+      let acceptedTask = false;
+      const videoCall = (target: { nodeIndex: number; model: string }) => runWithAbort(() => client.generateVideo(target.nodeIndex, {
+          model: target.model,
+          prompt: req.prompt,
+          imageUrl: req.imageUrl,
+          imageRole: req.imageRole,
+          promptExpansionMode: req.promptExpansionMode,
+          duration: req.duration,
+          aspectRatio: req.aspectRatio,
+          resolution: req.resolution,
+          timeoutMs: req.timeoutMs || routing.videoTimeoutMs,
+          pollTimeoutMs: req.pollTimeoutMs || routing.videoPollTimeoutMs,
+          pollIntervalMs: req.pollIntervalMs || routing.videoPollIntervalMs,
+          ...(req.waitForCompletion !== undefined ? { waitForCompletion: req.waitForCompletion } : {}),
+          ...(req.signal ? { signal: req.signal } : {}),
+          onExternalTask: (taskId: string) => {
+            acceptedTask = true;
+            reportExternalTaskFromHandler(taskId);
+          },
+        }), req.signal);
+      const res = fallback && !isMediaRouteAlias(req.model)
+        ? await withPurposeFallback(fallback, 'video', { nodeIndex: routing.videoNodeIndex, model: req.model }, videoCall, {
+          shouldFailover: (error) => isSafeVideoFailoverError(error, acceptedTask),
+        })
         : await videoCall({ nodeIndex: routing.videoNodeIndex, model: req.model });
       const videos = videoArtifactsToStrings(res);
       if (!videos.length) {

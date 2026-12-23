@@ -22,6 +22,7 @@ import { buildOpenAiVideoStatus } from './dialects/shared.js';
 import { parseContextForRequest } from './dialects/tool-support.js';
 import { classifyProviderResponse } from './provider-errors.js';
 import { detectDialect } from './dialect-detection.js';
+import { buildModelRouteCatalog, type ModelRouteGroup, type ModelRouteTarget, type ModelRouteCatalog } from './routing.js';
 import {
   ModelError,
   type ChatRequest,
@@ -152,6 +153,12 @@ export interface ModelClientOptions {
   getNodeConcurrency?: (nodeIndex: number) => number | undefined;
 }
 
+export interface ModelRouteSelection {
+  nodeIndex: number;
+  model: string;
+  targets: ModelRouteTarget[];
+}
+
 export interface InterrogateRequest {
   model: string;
   imageUrls: string[];
@@ -205,6 +212,50 @@ export class ModelClient {
   capabilitiesOf(model: string): ModelOperation[] {
     return this.registry.operationsOf(model);
   }
+
+  /**
+   * Return the derived model groups from the current live node table. The
+   * result is rebuilt on demand so node/model edits and learned capabilities
+   * take effect without restarting the bot.
+   */
+  routeGroups(): ModelRouteGroup[] {
+    return this.routeCatalog().groups.map((group) => ({ ...group, members: group.members.map((member) => ({ ...member })) }));
+  }
+
+  /** Resolve an exact model, auto/<model>, or capability group to concrete
+   * node/model targets. This is also the public surface used by model.probe. */
+  routeTargets(model: string, operation?: ModelOperation | string, preferredNodeIndex?: number): ModelRouteTarget[] {
+    const normalizedOperation = normalizeRouteOperation(operation);
+    return this.routeCatalog().resolveTargets(model, {
+      ...(normalizedOperation ? { operation: normalizedOperation } : {}),
+      ...(preferredNodeIndex !== undefined ? { preferredNodeIndex } : {}),
+    }).map((target) => ({ ...target }));
+  }
+
+  private routeCatalog(): ModelRouteCatalog {
+    return buildModelRouteCatalog(this.nodes, this.registry, {
+      dialectFor: (node, model) => dialectFor(node, model),
+    });
+  }
+
+  private resolveRoute(nodeIndex: number, model: string, operation: ModelOperation): ModelRouteSelection {
+    const requested = String(model || '').trim();
+    const targets = requested
+      ? this.routeCatalog().resolveTargets(requested, { operation, preferredNodeIndex: nodeIndex })
+      : [];
+    if (!targets.length) {
+      if (isRouteSelector(requested)) {
+        throw new ModelError('路由组 "' + requested + '" 不可用，或没有支持 ' + operation + ' 的节点', {
+          category: 'validation',
+          retryable: false,
+          code: 'route_unavailable',
+        });
+      }
+      const resolvedIndex = this.resolveIndex(nodeIndex, requested);
+      return { nodeIndex: resolvedIndex, model: requested, targets: [] };
+    }
+    return { nodeIndex: targets[0].nodeIndex, model: targets[0].model, targets };
+  }
   /** 已知支持某操作（严格语义，给 UI / 主脑看事实）。 */
   can(model: string, op: ModelOperation, node?: { baseUrl?: string; dialect?: string }): boolean {
     return this.registry.can(model, op, node);
@@ -216,13 +267,15 @@ export class ModelClient {
   }
 
   async chat(nodeIndex: number, req: ChatRequest): Promise<TextResult> {
-    return this.run('chat', nodeIndex, req.model, req.timeoutMs, (d, n) => d.buildChat(n, req), ModelClient.withUsage((d, data, n) => {
-      const context = parseContextForRequest(req);
-      if (d.id === 'huggingface' && n.requestMode === 'legacy-inference' && req.toolSpecs?.length) {
+    const route = this.resolveRoute(nodeIndex, req.model, 'chat');
+    const routed = route.model === req.model ? req : { ...req, model: route.model };
+    return this.run('chat', route.nodeIndex, routed.model, routed.timeoutMs, (d, n, model) => d.buildChat(n, model === routed.model ? routed : { ...routed, model }), ModelClient.withUsage((d, data, n) => {
+      const context = parseContextForRequest(routed);
+      if (d.id === 'huggingface' && n.requestMode === 'legacy-inference' && routed.toolSpecs?.length) {
         context.toolProtocol = 'json-fallback';
       }
       return d.parseChat(data, context, n);
-    }), req.signal);
+    }), routed.signal, route.targets);
   }
   /** T3.6：文本类调用统一在解析后补挂 usage（方言未提取时从原始响应兜底抓取）。 */
   private static withUsage(parse: (dialect: Dialect, data: unknown, node: ModelNode) => TextResult): (dialect: Dialect, data: unknown, node: ModelNode) => TextResult {
@@ -232,30 +285,34 @@ export class ModelClient {
     };
   }
   async vision(nodeIndex: number, req: VisionRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs, req.signal);
-    const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
-    return this.run('vision', nodeIndex, r.model, r.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildVision', n, r), ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)), r.signal);
+    const route = this.resolveRoute(nodeIndex, req.model, 'vision');
+    const routed = route.model === req.model ? req : { ...req, model: route.model };
+    const resolved = await this.resolveImageUrls(route.nodeIndex, routed.model, routed.imageUrls, routed.timeoutMs ?? this.timeoutMs, routed.signal);
+    const r = resolved !== routed.imageUrls ? { ...routed, imageUrls: resolved } : routed;
+    return this.run('vision', route.nodeIndex, r.model, r.timeoutMs,
+      (d, n, model) => requireBuilder(d, 'buildVision', n, model === r.model ? r : { ...r, model }), ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)), r.signal, route.targets);
   }
   async interrogate(nodeIndex: number, req: InterrogateRequest): Promise<TextResult> {
-    const resolved = await this.resolveImageUrls(nodeIndex, req.model, req.imageUrls, req.timeoutMs ?? this.timeoutMs, req.signal);
-    const r = resolved !== req.imageUrls ? { ...req, imageUrls: resolved } : req;
-    return this.run('interrogate', nodeIndex, r.model, r.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildVision', n, { model: r.model, prompt: r.prompt || DEFAULT_INTERROGATE_PROMPT, imageUrls: r.imageUrls, maxTokens: r.maxTokens, timeoutMs: r.timeoutMs }),
-      ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)), r.signal);
+    const route = this.resolveRoute(nodeIndex, req.model, 'interrogate');
+    const routed = route.model === req.model ? req : { ...req, model: route.model };
+    const resolved = await this.resolveImageUrls(route.nodeIndex, routed.model, routed.imageUrls, routed.timeoutMs ?? this.timeoutMs, routed.signal);
+    const r = resolved !== routed.imageUrls ? { ...routed, imageUrls: resolved } : routed;
+    return this.run('interrogate', route.nodeIndex, r.model, r.timeoutMs,
+      (d, n, model) => requireBuilder(d, 'buildVision', n, { model, prompt: r.prompt || DEFAULT_INTERROGATE_PROMPT, imageUrls: r.imageUrls, maxTokens: r.maxTokens, timeoutMs: r.timeoutMs }),
+      ModelClient.withUsage((d, data, n) => d.parseChat(data, undefined, n)), r.signal, route.targets);
   }
   async generateImages(nodeIndex: number, req: ImageGenerationRequest): Promise<ImageResult> {
-    const primaryIndex = this.resolveIndex(nodeIndex, req.model);
+    const route = this.resolveRoute(nodeIndex, req.model, 'image.generate');
     // Keep the caller's requested count intact until the actual node is known.
     // A primary and its fallback can speak different protocols and may have
     // different native count limits.
-    return this.runImageGeneration(primaryIndex, { ...req, count: clampImageCount(req.count) });
+    return this.runImageGeneration(route.nodeIndex, { ...req, model: route.model, count: clampImageCount(req.count) }, route.targets);
   }
 
   /** Resolve the image dialect for each primary/failover node before choosing
    * its request shape. CloudBase accepts one image per call, while OpenAI-style
    * endpoints accept n; the same model may be served through either protocol. */
-  private async runImageGeneration(primary: number, req: ImageGenerationRequest): Promise<ImageResult> {
+  private async runImageGeneration(primary: number, req: ImageGenerationRequest, routeTargets: ModelRouteTarget[] = []): Promise<ImageResult> {
     const primaryNode = this.nodes[primary];
     try {
       if (!this.registry.shouldAttempt(req.model, 'image.generate', primaryNode)) {
@@ -282,11 +339,15 @@ export class ModelClient {
 
       let accumulated = partial;
       let lastError: unknown = cause;
-      for (const index of this.failoverCandidates(primary, req.model)) {
+      const candidates = routeTargets.length
+        ? routeTargets.filter((target) => target.nodeIndex !== primary || target.model.toLowerCase() !== req.model.toLowerCase())
+        : this.failoverCandidates(primary, req.model).map((index) => ({ nodeIndex: index, model: req.model }));
+      for (const target of candidates) {
+        const index = target.nodeIndex;
         const remaining = Math.max(0, clampImageCount(req.count) - (accumulated?.images.length || 0));
         if (remaining === 0) break;
         const candidateRequest: ImageGenerationRequest = {
-          ...req, count: remaining,
+          ...req, model: target.model, count: remaining,
           // CloudBase sessions are scoped to their endpoint. Do not send a primary
           // node's state to an unrelated failover node.
           session: undefined,
@@ -397,17 +458,25 @@ export class ModelClient {
    * 而 xAI 官方文档明确说不支持 multipart。顺序排错会让每次改图都先白白失败一轮。
    */
   async editImage(nodeIndex: number, req: ImageEditRequest): Promise<ImageResult> {
-    const shaped = this.shapeImageEdit(req, this.nodes[this.resolveIndex(nodeIndex, req.model)]);
+    const route = this.resolveRoute(nodeIndex, req.model, 'image.edit');
+    const routed = route.model === req.model ? req : { ...req, model: route.model };
+    const shaped = this.shapeImageEdit(routed, this.nodes[route.nodeIndex]);
     // 解析一次并一路用下去：闸门必须记在**真正会发请求的那个节点**上，
     // 否则传进来的下标指向停用节点时，闸门记到了一个根本不发请求的槽上，
     // 目标节点的并发上限被完全绕过。
-    const primary = this.resolveIndex(nodeIndex, shaped.model);
+    const primary = route.nodeIndex;
     const node = this.nodes[primary];
     const dialect = node ? dialectFor(node, shaped.model) : undefined;
     const resolvedImages = await this.resolveImageUrls(primary, shaped.model, shaped.images, shaped.timeoutMs ?? this.timeoutMs, shaped.signal);
     const resolvedMask = shaped.mask
       ? (await this.resolveImageUrls(primary, shaped.model, [shaped.mask], shaped.timeoutMs ?? this.timeoutMs, shaped.signal))[0]
       : undefined;
+    // Keep the caller's original parameters for later candidates. The primary
+    // contract may conservatively remove size/quality, but a different
+    // protocol (for example CloudBase) may support and require them.
+    const candidateBase = resolvedImages !== routed.images || resolvedMask !== routed.mask
+      ? { ...routed, images: resolvedImages, ...(routed.mask ? { mask: resolvedMask } : {}) }
+      : routed;
     const prepared = resolvedImages !== shaped.images || resolvedMask !== shaped.mask
       ? { ...shaped, images: resolvedImages, ...(shaped.mask ? { mask: resolvedMask } : {}) }
       : shaped;
@@ -435,8 +504,17 @@ export class ModelClient {
       }
     }
 
-    return this.run('image.edit', nodeIndex, prepared.model, prepared.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildImageEdit', n, prepared), (d, data, n) => requireImageParser(d, data, n), prepared.signal);
+    return this.run('image.edit', primary, prepared.model, prepared.timeoutMs,
+      (d, n, model) => {
+        // A route group can cross protocols. Re-shape the request for the
+        // selected candidate instead of reusing the first node's contract
+        // (for example, an OpenAI-shaped body must become CloudBase-shaped on
+        // a successful CloudBase failover).
+        const candidate = n === node && model === prepared.model
+          ? prepared
+          : this.shapeImageEdit({ ...candidateBase, model }, n);
+        return requireBuilder(d, 'buildImageEdit', n, candidate);
+      }, (d, data, n) => requireImageParser(d, data, n), prepared.signal, route.targets);
   }
 
   /** multipart 改图：先把图片解析成字节（异步），再交给纯函数拼装请求。 */
@@ -481,16 +559,20 @@ export class ModelClient {
    * 对调用方默认表现为「拿到可播放 URL 即完成」；设 waitForCompletion=false 可只拿 requestId。
    */
   async generateVideo(nodeIndex: number, req: VideoGenerationRequest): Promise<VideoResult> {
-    const initial = await this.run('video.generate', nodeIndex, req.model, req.timeoutMs,
-      (d, n) => requireBuilder(d, 'buildVideoGeneration', n, req), (d, data) => requireVideoParser(d, data));
+    const route = this.resolveRoute(nodeIndex, req.model, 'video.generate');
+    let selected = { nodeIndex: route.nodeIndex, model: route.model };
+    const routed = route.model === req.model ? req : { ...req, model: route.model };
+    const initial = await this.run('video.generate', route.nodeIndex, routed.model, routed.timeoutMs,
+      (d, n, model) => requireBuilder(d, 'buildVideoGeneration', n, model === routed.model ? routed : { ...routed, model }), (d, data) => requireVideoParser(d, data), routed.signal, route.targets,
+      (node, model) => { selected = { nodeIndex: node, model }; });
     const requestId = initial.videos.find((v) => v.requestId)?.requestId || initial.videos[0]?.requestId;
-    if (requestId) req.onExternalTask?.(requestId);
-    if (req.waitForCompletion === false) return initial;
+    if (requestId) routed.onExternalTask?.(requestId);
+    if (routed.waitForCompletion === false) return initial;
     if (!initial.pending) return initial;
     if (!requestId) {
       throw new ModelError('Video generation pending but missing request_id', { category: 'validation', retryable: false, code: 'video_missing_request_id' });
     }
-    return this.pollVideoUntilDone(nodeIndex, req, requestId, initial);
+    return this.pollVideoUntilDone(selected.nodeIndex, { ...routed, model: selected.model }, requestId, initial);
   }
 
   /**
@@ -694,9 +776,11 @@ export class ModelClient {
     nodeIndex: number,
     model: string,
     timeoutMs: number | undefined,
-    build: (dialect: Dialect, node: ModelNode) => RequestPlan,
+    build: (dialect: Dialect, node: ModelNode, model: string) => RequestPlan,
     parse: (dialect: Dialect, data: unknown, node: ModelNode) => T,
     signal?: AbortSignal,
+    routeTargets: ModelRouteTarget[] = [],
+    onSelected?: (nodeIndex: number, model: string) => void,
   ): Promise<T> {
     if (signal?.aborted) throw requestAbortedError();
     // 能力校验：只在「我们确实知道这个模型不支持该操作」时本地拦下（快速失败，省一次上游往返）。
@@ -709,6 +793,7 @@ export class ModelClient {
     }
     try {
       const result = await this.execute(op, primary, model, timeoutMs, build, parse, signal);
+      onSelected?.(primary, model);
       // 正向证据：真跑通了，记下来（未知模型因此变成「已知支持」）。
       this.registry.learnSupported(primaryNode, model, op);
       return result;
@@ -720,13 +805,18 @@ export class ModelClient {
       if (rejection) this.registry.learnUnsupported(primaryNode, model, op, rejection.evidence);
       if (signal?.aborted || !this.failover || !shouldFailover(error)) throw error;
       if (isGenerationTimeout(op, error)) throw error;
-      const candidates = this.failoverCandidates(primary, model);
+      const candidates = routeTargets.length
+        ? routeTargets
+          .filter((target) => target.nodeIndex !== primary || target.model.toLowerCase() !== model.toLowerCase())
+        : this.failoverCandidates(primary, model).map((index) => ({ nodeIndex: index, model }));
       let lastError = error;
-      for (const idx of candidates) {
+      for (const target of candidates) {
+        const idx = target.nodeIndex;
         try {
-          const result = await this.execute(op, idx, model, timeoutMs, build, parse, signal);
+          const result = await this.execute(op, idx, target.model, timeoutMs, build, parse, signal);
           this.onFailover?.({ op, model, fromIndex: primary, toIndex: idx, error });
           this.logger?.warn?.('model failover succeeded', { op, model, fromIndex: primary, toIndex: idx });
+          onSelected?.(idx, target.model);
           return result;
         } catch (candidateError) {
           lastError = candidateError;
@@ -742,7 +832,7 @@ export class ModelClient {
     nodeIndex: number,
     model: string,
     timeoutMs: number | undefined,
-    build: (dialect: Dialect, node: ModelNode) => RequestPlan,
+    build: (dialect: Dialect, node: ModelNode, model: string) => RequestPlan,
     parse: (dialect: Dialect, data: unknown, node: ModelNode) => T,
     signal?: AbortSignal,
   ): Promise<T> {
@@ -753,7 +843,7 @@ export class ModelClient {
     if (!dialect.supports(op)) {
       throw new ModelError(`方言 ${dialect.id} 不支持操作 ${op}`, { category: 'validation', retryable: false, code: 'dialect_unsupported' });
     }
-    const plan = build(dialect, node);
+    const plan = build(dialect, node, model);
     if (op === 'image.generate' || op === 'image.edit') {
       const requestDimensions = imageRequestDimensions(plan.body);
       this.logger?.info?.('model image request route', {
@@ -920,6 +1010,23 @@ function imageRequestDimensions(body: unknown): Record<string, unknown> {
   }).map((key) => [key, record[key]]));
 }
 
+function normalizeRouteOperation(value: unknown): ModelOperation | undefined {
+  const raw = String(value || '').trim().toLowerCase();
+  const aliases: Record<string, ModelOperation> = {
+    text: 'chat',
+    chat: 'chat',
+    vision: 'vision',
+    interrogate: 'interrogate',
+    image: 'image.generate',
+    'image.generate': 'image.generate',
+    edit: 'image.edit',
+    'image.edit': 'image.edit',
+    video: 'video.generate',
+    'video.generate': 'video.generate',
+  };
+  return aliases[raw];
+}
+
 export function createModelClient(options: ModelClientOptions): ModelClient {
   return new ModelClient(options);
 }
@@ -1036,6 +1143,12 @@ function looksLikeShapeRejection(error: unknown): boolean {
 function isGenerationTimeout(op: ModelOperation, error: unknown): boolean {
   if (op !== 'image.generate' && op !== 'image.edit' && op !== 'video.generate') return false;
   return error instanceof ModelError && error.category === 'timeout';
+}
+
+/** Route selectors are local control-plane values. If one cannot resolve to a
+ * concrete target, never let it leak into a provider request as model text. */
+function isRouteSelector(value: string): boolean {
+  return /^(?:auto(?:\/|$)|group\/)/i.test(String(value || '').trim());
 }
 
 function shouldFailover(error: unknown): boolean {

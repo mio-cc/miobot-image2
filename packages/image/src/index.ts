@@ -23,6 +23,8 @@ export interface ParsedImageParams {
   templateId?: string;
   ratio?: string;
   scale?: string;
+  resolution?: string;
+  duration?: number;
   tokens: string[];
   warnings: string[];
 }
@@ -36,9 +38,103 @@ export interface ImageCommandParseOptions {
 
 export type ImageEditRequestMode = 'auto' | 'json-images' | 'json-image' | 'multipart';
 
+/**
+ * Provider-neutral media parameters accepted by the module boundary.
+ *
+ * routeGroup is a selector for the model client (for example group/image or
+ * group/video). It is resolved to the request's model field because
+ * ModelClient uses group IDs through that field. When both are present, a
+ * caller-selected routeGroup is the effective routing selector; the concrete
+ * model is used when no group is selected. Snake-case
+ * aliases are accepted at this boundary for tool/channel callers; requests
+ * sent downstream always use the canonical camelCase names.
+ */
+export interface MediaInputOptions {
+  model?: string;
+  routeGroup?: string;
+  route_group?: string;
+  size?: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  aspect_ratio?: string;
+  resolution?: string;
+  quality?: string;
+  count?: number;
+  background?: string;
+  outputFormat?: string;
+  output_format?: string;
+  outputCompression?: number;
+  output_compression?: number;
+  moderation?: string;
+  reasoningEffort?: string;
+  reasoning_effort?: string;
+  seed?: number;
+  generateMaxPixels?: number;
+  generate_max_pixels?: number;
+  resizeMaxPixels?: number;
+  resize_max_pixels?: number;
+  useSearchTool?: boolean | { value: boolean };
+  use_search_tool?: boolean | { value: boolean };
+  session?: string;
+  conversationHistory?: unknown[];
+  assembledHistory?: unknown[];
+}
+
+export interface ImageGenerationRequest extends MediaInputOptions {
+  model: string;
+  prompt: string;
+  timeoutMs?: number;
+}
+
+export interface ImageEditRequest extends MediaInputOptions {
+  model: string;
+  prompt: string;
+  images: string[];
+  mask?: string;
+  requestMode?: ImageEditRequestMode;
+  request_mode?: ImageEditRequestMode;
+  timeoutMs?: number;
+}
+
+export type VideoImageRole = 'first-frame' | 'last-frame' | 'reference';
+export type VideoPromptExpansionMode = 'disabled' | 'balanced' | 'quality';
+
+export interface VideoGenerationRequest extends MediaInputOptions {
+  model: string;
+  prompt: string;
+  imageUrl?: string;
+  imageRole?: VideoImageRole;
+  promptExpansionMode?: VideoPromptExpansionMode;
+  prompt_expansion_mode?: VideoPromptExpansionMode;
+  duration?: number;
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
+  waitForCompletion?: boolean;
+  onExternalTask?: (taskId: string) => void;
+  timeoutMs?: number;
+}
+
+export interface VideoArtifact {
+  kind: 'url' | 'base64';
+  data: string;
+  mimeType?: string;
+  requestId?: string;
+  index: number;
+}
+
+export interface VideoResult {
+  videos: VideoArtifact[];
+  raw: unknown;
+  status?: number;
+  pending?: boolean;
+  jobStatus?: string;
+}
+
 export interface ImageLlmClient {
-  generateImages(request: { model: string; prompt: string; size?: string; count?: number; quality?: string; timeoutMs?: number }): Promise<ImageResult>;
-  editImage(request: { model: string; prompt: string; images: string[]; mask?: string; size?: string; quality?: string; timeoutMs?: number; requestMode?: ImageEditRequestMode }): Promise<ImageResult>;
+  generateImages(request: ImageGenerationRequest): Promise<ImageResult>;
+  editImage(request: ImageEditRequest): Promise<ImageResult>;
+  generateVideo?(request: VideoGenerationRequest): Promise<VideoResult>;
   createVision(request: { model: string; prompt: string; imageUrls: string[]; timeoutMs?: number; maxTokens?: number }): Promise<TextCompletionResult>;
 }
 
@@ -47,12 +143,17 @@ export interface ImageModuleOptions {
   reply?: ReplyStrategyEngine;
   imageModel: string;
   editModel?: string;
+  videoModel?: string;
+  imageRouteGroup?: string;
+  editRouteGroup?: string;
+  videoRouteGroup?: string;
   interrogateModel?: string;
   defaultSize?: string;
   defaultCount?: number;
   defaultQuality?: string;
   imageTimeoutMs?: number;
   editTimeoutMs?: number;
+  videoTimeoutMs?: number;
   imageEditRequestMode?: ImageEditRequestMode;
   interrogateTimeoutMs?: number;
   promptTemplates?: PromptTemplate[];
@@ -62,8 +163,36 @@ export interface ImageModuleOptions {
 export interface GenerateImageInput {
   rawPrompt: string;
   context?: ReplyContext;
-  model?: string;
   timeoutMs?: number;
+  model?: string;
+  routeGroup?: string;
+  route_group?: string;
+  size?: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  aspect_ratio?: string;
+  resolution?: string;
+  quality?: string;
+  count?: number;
+  background?: string;
+  outputFormat?: string;
+  output_format?: string;
+  outputCompression?: number;
+  output_compression?: number;
+  moderation?: string;
+  reasoningEffort?: string;
+  reasoning_effort?: string;
+  seed?: number;
+  generateMaxPixels?: number;
+  generate_max_pixels?: number;
+  resizeMaxPixels?: number;
+  resize_max_pixels?: number;
+  useSearchTool?: boolean | { value: boolean };
+  use_search_tool?: boolean | { value: boolean };
+  session?: string;
+  conversationHistory?: unknown[];
+  assembledHistory?: unknown[];
 }
 
 export interface EditImageInput {
@@ -71,8 +200,58 @@ export interface EditImageInput {
   images: string[];
   mask?: string;
   context?: ReplyContext;
-  model?: string;
   timeoutMs?: number;
+  model?: string;
+  routeGroup?: string;
+  route_group?: string;
+  size?: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  aspect_ratio?: string;
+  resolution?: string;
+  quality?: string;
+  background?: string;
+  outputFormat?: string;
+  output_format?: string;
+  outputCompression?: number;
+  output_compression?: number;
+  moderation?: string;
+  reasoningEffort?: string;
+  reasoning_effort?: string;
+  seed?: number;
+  generateMaxPixels?: number;
+  generate_max_pixels?: number;
+  resizeMaxPixels?: number;
+  resize_max_pixels?: number;
+  useSearchTool?: boolean | { value: boolean };
+  use_search_tool?: boolean | { value: boolean };
+  session?: string;
+  conversationHistory?: unknown[];
+  assembledHistory?: unknown[];
+  requestMode?: ImageEditRequestMode;
+  request_mode?: ImageEditRequestMode;
+}
+
+export interface GenerateVideoInput {
+  rawPrompt: string;
+  imageUrl?: string;
+  imageRole?: VideoImageRole;
+  context?: ReplyContext;
+  model?: string;
+  routeGroup?: string;
+  route_group?: string;
+  aspectRatio?: string;
+  aspect_ratio?: string;
+  resolution?: string;
+  duration?: number;
+  promptExpansionMode?: VideoPromptExpansionMode;
+  prompt_expansion_mode?: VideoPromptExpansionMode;
+  timeoutMs?: number;
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
+  waitForCompletion?: boolean;
+  onExternalTask?: (taskId: string) => void;
 }
 
 export interface InterrogateInput {
@@ -97,11 +276,20 @@ export interface InterrogateResult {
   raw: unknown;
 }
 
+export interface VideoOperationResult {
+  prompt: string;
+  params: ParsedImageParams;
+  videos: string[];
+  artifacts: VideoArtifact[];
+  result: VideoResult;
+  reply?: ReplyDispatchResult;
+}
+
 export class ImageModuleError extends Error {
   readonly normalized: SerializableError;
-  readonly operation: 'generate' | 'edit' | 'interrogate';
+  readonly operation: 'generate' | 'edit' | 'video' | 'interrogate';
 
-  constructor(operation: 'generate' | 'edit' | 'interrogate', error: unknown) {
+  constructor(operation: 'generate' | 'edit' | 'video' | 'interrogate', error: unknown) {
     const normalized = extractSerializableError(error);
     super(normalized.message);
     this.name = 'ImageModuleError';
@@ -110,8 +298,19 @@ export class ImageModuleError extends Error {
   }
 }
 
+type RuntimeImageModuleOptions = ImageModuleOptions & {
+  defaultSize: string;
+  defaultCount: number;
+  imageTimeoutMs: number;
+  editTimeoutMs: number;
+  videoTimeoutMs: number;
+  imageEditRequestMode: ImageEditRequestMode;
+  interrogateTimeoutMs: number;
+  promptTemplates: PromptTemplate[];
+};
+
 export class ImageModule {
-  private readonly options: Required<Omit<ImageModuleOptions, 'reply' | 'editModel' | 'interrogateModel' | 'defaultQuality' | 'interrogatePromptTemplate'>> & Pick<ImageModuleOptions, 'reply' | 'editModel' | 'interrogateModel' | 'defaultQuality' | 'interrogatePromptTemplate'>;
+  private readonly options: RuntimeImageModuleOptions;
 
   constructor(options: ImageModuleOptions) {
     this.options = {
@@ -119,12 +318,17 @@ export class ImageModule {
       reply: options.reply,
       imageModel: options.imageModel,
       editModel: options.editModel,
+      videoModel: options.videoModel,
+      imageRouteGroup: options.imageRouteGroup,
+      editRouteGroup: options.editRouteGroup,
+      videoRouteGroup: options.videoRouteGroup,
       interrogateModel: options.interrogateModel,
       defaultSize: options.defaultSize || '1024x1024',
       defaultCount: clampCount(options.defaultCount ?? 1, 4),
       defaultQuality: options.defaultQuality,
       imageTimeoutMs: positiveInt(options.imageTimeoutMs, 300000),
       editTimeoutMs: positiveInt(options.editTimeoutMs, positiveInt(options.imageTimeoutMs, 300000)),
+      videoTimeoutMs: positiveInt(options.videoTimeoutMs, positiveInt(options.imageTimeoutMs, 300000)),
       imageEditRequestMode: normalizeImageEditRequestMode(options.imageEditRequestMode),
       interrogateTimeoutMs: positiveInt(options.interrogateTimeoutMs, 300000),
       promptTemplates: options.promptTemplates || [],
@@ -141,11 +345,9 @@ export class ImageModule {
     const prompt = applyTemplateById(params.prompt, params.templateId, this.options.promptTemplates);
     try {
       const result = await this.options.llm.generateImages({
-        model: input.model || this.options.imageModel,
+        model: resolveMediaModel(input.routeGroup || input.route_group, input.model, this.options.imageModel, this.options.imageRouteGroup),
         prompt,
-        size: params.size,
-        count: params.count,
-        quality: params.quality,
+        ...canonicalMediaParams(input, params, { includeCount: true }),
         timeoutMs: positiveInt(input.timeoutMs, this.options.imageTimeoutMs),
       });
       const images = artifactsToSendableImages(result?.images);
@@ -163,15 +365,14 @@ export class ImageModule {
       defaultQuality: this.options.defaultQuality,
     });
     const prompt = applyTemplateById(params.prompt, params.templateId, this.options.promptTemplates);
-    const request = {
-      model: input.model || this.options.editModel || this.options.imageModel,
+    const request: ImageEditRequest = {
+      model: resolveMediaModel(input.routeGroup || input.route_group, input.model, this.options.editModel || this.options.imageModel, this.options.editRouteGroup),
       prompt,
       images: input.images,
       mask: input.mask,
-      size: params.size,
-      quality: params.quality,
+      ...canonicalMediaParams(input, params),
       timeoutMs: positiveInt(input.timeoutMs, this.options.editTimeoutMs),
-      requestMode: this.options.imageEditRequestMode,
+      requestMode: input.requestMode || input.request_mode || this.options.imageEditRequestMode,
     };
     try {
       const result = await this.editWithReferenceFallback(request);
@@ -180,6 +381,46 @@ export class ImageModule {
       return { prompt, params: { ...params, prompt }, images, artifacts: result.images, reply };
     } catch (error) {
       throw new ImageModuleError('edit', error);
+    }
+  }
+
+  async video(input: GenerateVideoInput): Promise<VideoOperationResult> {
+    const params = parseImageCommand(input.rawPrompt, {
+      defaultSize: this.options.defaultSize,
+      defaultCount: 1,
+      defaultQuality: this.options.defaultQuality,
+    });
+    const prompt = applyTemplateById(params.prompt, params.templateId, this.options.promptTemplates);
+    const generateVideo = this.options.llm.generateVideo;
+    if (typeof generateVideo !== 'function') {
+      throw new ImageModuleError('video', new LlmProviderError('视频生成客户端未配置', {
+        category: 'validation',
+        retryable: false,
+        code: 'video_client_unavailable',
+      }));
+    }
+    try {
+      const result = await generateVideo.call(this.options.llm, {
+        model: resolveMediaModel(input.routeGroup || input.route_group, input.model, this.options.videoModel || this.options.imageModel, this.options.videoRouteGroup),
+        routeGroup: firstString(input.routeGroup, input.route_group),
+        prompt,
+        imageUrl: input.imageUrl,
+        imageRole: input.imageRole,
+        aspectRatio: firstString(input.aspectRatio, input.aspect_ratio, params.ratio),
+        resolution: firstString(input.resolution, params.resolution, params.scale),
+        duration: input.duration !== undefined ? input.duration : params.duration,
+        promptExpansionMode: input.promptExpansionMode || input.prompt_expansion_mode,
+        timeoutMs: positiveInt(input.timeoutMs, this.options.videoTimeoutMs),
+        pollTimeoutMs: positiveInt(input.pollTimeoutMs, 600000),
+        pollIntervalMs: positiveInt(input.pollIntervalMs, 5000),
+        waitForCompletion: input.waitForCompletion,
+        onExternalTask: input.onExternalTask,
+      });
+      const videos = artifactsToSendableVideos(result?.videos);
+      return { prompt, params: { ...params, prompt }, videos, artifacts: result.videos, result };
+    } catch (error) {
+      if (error instanceof ImageModuleError) throw error;
+      throw new ImageModuleError('video', error);
     }
   }
 
@@ -224,6 +465,8 @@ export function parseImageCommand(input: string, options: ImageCommandParseOptio
   let templateId: string | undefined;
   let ratio: string | undefined;
   let scale: string | undefined;
+  let resolution: string | undefined;
+  let duration: number | undefined;
   let explicitSize = false;
   const promptParts: string[] = [];
 
@@ -256,6 +499,7 @@ export function parseImageCommand(input: string, options: ImageCommandParseOptio
     }
     if (/^[124]k$/.test(lower)) {
       scale = lower;
+      resolution = lower;
       if (!explicitSize) size = ratio ? sizeFromRatio(ratio, scale) : sizeFromScale(scale);
       tokens.push(token);
       continue;
@@ -272,6 +516,17 @@ export function parseImageCommand(input: string, options: ImageCommandParseOptio
     }
     if (['low', 'medium', 'high', 'auto', 'standard', 'hd'].includes(lower)) {
       quality = lower;
+      tokens.push(token);
+      continue;
+    }
+    const durationMatch = lower.match(/^duration=([0-9]+(?:[.][0-9]+)?)$/i) || lower.match(/^([0-9]{1,2})s$/i);
+    if (durationMatch) {
+      duration = Number(durationMatch[1]);
+      tokens.push(token);
+      continue;
+    }
+    if (/^(?:480p|720p|1080p)$/i.test(lower)) {
+      resolution = lower;
       tokens.push(token);
       continue;
     }
@@ -293,6 +548,8 @@ export function parseImageCommand(input: string, options: ImageCommandParseOptio
     templateId,
     ratio,
     scale,
+    resolution,
+    duration,
     tokens,
     warnings,
   };
@@ -325,6 +582,102 @@ export function artifactsToSendableImages(artifacts: ImageArtifact[]): string[] 
     throw new LlmProviderError('图片服务未返回有效图片', { category: 'upstream', code: 'invalid_image_response', retryable: false });
   }
   return artifacts.map((artifact) => artifact.kind === 'base64' ? `base64://${artifact.data}` : artifact.data);
+}
+
+export function artifactsToSendableVideos(artifacts: VideoArtifact[]): string[] {
+  if (!Array.isArray(artifacts) || !artifacts.length || artifacts.some((artifact) =>
+    !artifact || (artifact.kind !== 'base64' && artifact.kind !== 'url') || typeof artifact.data !== 'string' || !artifact.data.trim(),
+  )) {
+    throw new LlmProviderError('视频服务未返回有效视频', { category: 'upstream', code: 'invalid_video_response', retryable: false });
+  }
+  return artifacts.map((artifact) => artifact.kind === 'base64' ? 'base64://' + artifact.data : artifact.data);
+}
+
+interface CanonicalMediaParams {
+  size?: string;
+  routeGroup?: string;
+  count?: number;
+  quality?: string;
+  aspectRatio?: string;
+  resolution?: string;
+  background?: string;
+  outputFormat?: string;
+  outputCompression?: number;
+  moderation?: string;
+  reasoningEffort?: string;
+  seed?: number;
+  generateMaxPixels?: number;
+  resizeMaxPixels?: number;
+  useSearchTool?: boolean | { value: boolean };
+  session?: string;
+  conversationHistory?: unknown[];
+  assembledHistory?: unknown[];
+}
+
+function canonicalMediaParams(
+  input: Partial<MediaInputOptions>,
+  params: ParsedImageParams,
+  options: { includeCount?: boolean } = {},
+): CanonicalMediaParams {
+  const width = positiveIntOrUndefined(input.width);
+  const height = positiveIntOrUndefined(input.height);
+  const explicitSize = firstString(input.size);
+  const size = explicitSize || (width !== undefined && height !== undefined ? String(width) + 'x' + String(height) : params.size);
+  const requestedCount = input.count !== undefined ? input.count : params.count;
+  return {
+    size,
+    routeGroup: firstString(input.routeGroup, input.route_group),
+    ...(options.includeCount ? { count: clampCount(requestedCount, 4) } : {}),
+    quality: input.quality !== undefined ? input.quality : params.quality,
+    aspectRatio: firstString(input.aspectRatio, input.aspect_ratio, params.ratio),
+    resolution: firstString(input.resolution, params.resolution, params.scale),
+    background: firstDefined(input.background),
+    outputFormat: firstDefined(input.outputFormat, input.output_format),
+    outputCompression: firstDefined(input.outputCompression, input.output_compression),
+    moderation: firstDefined(input.moderation),
+    reasoningEffort: firstDefined(input.reasoningEffort, input.reasoning_effort),
+    seed: firstDefined(input.seed),
+    generateMaxPixels: firstDefined(input.generateMaxPixels, input.generate_max_pixels),
+    resizeMaxPixels: firstDefined(input.resizeMaxPixels, input.resize_max_pixels),
+    useSearchTool: firstDefined(input.useSearchTool, input.use_search_tool),
+    session: firstString(input.session),
+    conversationHistory: firstDefined(input.conversationHistory),
+    assembledHistory: firstDefined(input.assembledHistory),
+  };
+}
+
+function resolveMediaModel(
+  requestedRouteGroup: unknown,
+  explicitModel: unknown,
+  fallbackModel: unknown,
+  configuredRouteGroup: unknown,
+): string {
+  // A caller-selected group is the effective model selector because the
+  // downstream ModelClient resolves group IDs through its model field. The
+  // concrete model remains a valid fallback when no group was selected.
+  return firstString(requestedRouteGroup)
+    || firstString(explicitModel)
+    || firstString(configuredRouteGroup)
+    || firstString(fallbackModel)
+    || '';
+}
+
+function firstDefined<T>(...values: Array<T | undefined>): T | undefined {
+  return values.find((value) => value !== undefined);
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+function positiveIntOrUndefined(value: unknown): number | undefined {
+  const parsed = Math.trunc(Number(value));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 export function isUpstreamImageError(error: unknown): boolean {

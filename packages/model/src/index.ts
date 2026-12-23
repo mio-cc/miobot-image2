@@ -1,5 +1,6 @@
 export * from './ports.js';
 export * from './dialect-detection.js';
+export * from './model-identity.js';
 export * from './capability/profiles.js';
 export * from './capability/registry.js';
 export * from './capability/memory.js';
@@ -33,5 +34,6 @@ export { falDialect } from './dialects/fal.js';
 export { cloudbaseDialect, parseCloudBaseImages, stripCloudBaseModelPrefix } from './dialects/cloudbase.js';
 export { defaultFetchTransport } from './transport.js';
 export * from './client.js';
+export * from './routing.js';
 export { NodeConcurrencyGate, type GateSnapshotItem, type ConcurrencyLimit } from './gate.js';
 export * from './provider-errors.js';

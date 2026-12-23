@@ -70,6 +70,7 @@ import { McpCredentialStore } from './mcp-credential-store.js';
 import { RuntimeAdapterCapabilityHandler, executionFromBotResult } from './capability-runtime-adapters.js';
 import { ImageStitchCapabilityHandler } from './capability-image.js';
 import { CanvasGalleryCapabilityHandler } from './capability-canvas.js';
+import { MODEL_PROBE_CAPABILITY_DESCRIPTOR, registerModelProbeCapability } from './capability-model-probe.js';
 // P0 装配修复：owner.model.list 执行体（isOwner 纵深防御）+ capability.catalog 目录过滤纯函数。
 import { OwnerModelListCapabilityHandler, ModelBindingSwitchCapabilityHandler, filterCatalogDescriptors, fitCatalogLines, prioritizeMcpCatalogDescriptors } from './capability-basic.js';
 import { isOwner } from './owner.js';
@@ -1247,6 +1248,15 @@ const memoryService = memoryBackend === 'qdrant'
     logger,
   } as BotRuntimeOptions;
   const orchestrationHandlers = new Map<string, CapabilityHandler>();
+  // model.probe is an internal Agent tool: it is available to the main model,
+  // but its descriptor is marked internal so capability.catalog never lists it.
+  const modelProbeHandler = registerModelProbeCapability(orchestrationHandlers, {
+    client,
+    getConfig,
+    getRegistry,
+    logger,
+    getNodeHealth: () => nodeLatencyRecorder.apiSnapshot(),
+  });
   // T4.3：定时提醒——schedule 回调运行时才用 scheduler（其构造在上方），闭包晚绑定。
   orchestrationHandlers.set('task.schedule', new ScheduleCapabilityHandler({
     schedule: async ({ remindText, runAt, target }) => {
@@ -1817,6 +1827,10 @@ const memoryService = memoryBackend === 'qdrant'
       return undefined;
     },
   });
+  // The handler is passed into the initial handler map above; this second
+  // registration also installs its descriptor into the live capability
+  // registry, which is what builds the Agent tool binding.
+  orchestrationEnforcer.registerCapability(MODEL_PROBE_CAPABILITY_DESCRIPTOR, modelProbeHandler);
   // HTTP descriptor 本身也必须进入 registry；只塞 handler 会让 listCapabilities() 看不到它们，
   // Agent loadout 随后把没有 descriptor 的能力过滤掉。
   for (const descriptor of httpRegistry.list()) {

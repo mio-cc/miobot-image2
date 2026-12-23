@@ -1134,6 +1134,10 @@ function normNodes(v: unknown, warnings: string[]): ApiNode[] {
   const src = Array.isArray(v) ? v : DEFAULT_CONFIG.llm.apiKeys;
   const out = src.filter(isObj).map((n, i) => {
     const credentials = normalizeApiNodeCredentials(str(n.baseUrl, ''), str(n.key, ''));
+    const malformedScheme = malformedHttpScheme(credentials.baseUrl);
+    if (malformedScheme) {
+      warnings.push(`llm.apiKeys[${i}].baseUrl 的协议「${malformedScheme}」可能不完整，已原样保留，请检查是否应为 http:// 或 https://。`);
+    }
     const kind: 'llm' | 'comfyui' = n.kind === 'comfyui' ? 'comfyui' : 'llm';
     return {
       name: str(n.name, `节点 ${i + 1}`, false),
@@ -1247,13 +1251,30 @@ function normHuggingFaceModels(v: unknown): HuggingFaceModelItem[] {
 function normalizeApiNodeCredentials(baseUrlInput: string, keyInput: string): { baseUrl: string; key: string } {
   const rawBase = String(baseUrlInput || '').trim();
   const rawKey = String(keyInput || '').trim();
-  const combined = `${rawBase} ${rawKey}`.trim();
-  const match = combined.match(/(https?:\/\/[^\s，,；;]+?)(?:\s*[-—–]\s*|\s+)?(?:密钥|key|api[_\s-]*key|token)[:：=\s-]*([^\s,;]+)/i);
-  let baseUrl = match ? match[1] : rawBase;
-  let key = rawKey || (match ? match[2] : '');
+  // Only split the legacy "URL-密钥KEY" paste format, or a label that is
+  // separated from the URL by whitespace. The old regex made the separator
+  // optional, so https://api.key.example/... was read as URL=https://api.
+  // A separately entered key always wins and means the URL must be preserved
+  // literally apart from the normal endpoint cleanup below.
+  const pasted = rawKey ? undefined : extractPastedApiCredentials(rawBase);
+  let baseUrl = pasted?.baseUrl || rawBase;
+  let key = rawKey || pasted?.key || '';
   baseUrl = cleanupApiBaseUrl(baseUrl);
   key = key.replace(/^[\s:：=,-]+|[\s,，;；]+$/g, '');
   return { baseUrl, key };
+}
+
+function extractPastedApiCredentials(value: string): { baseUrl: string; key: string } | undefined {
+  // Keep the pre-existing compact Chinese paste form, e.g.
+  // https://anyrouter.top/v1-密钥sk-test123.
+  const legacy = value.match(/^(.*?)-密钥\s*[:：=]?\s*([^\s,;]+)/i);
+  if (legacy) return { baseUrl: legacy[1], key: legacy[2] };
+
+  // English labels must be a separate token. Requiring whitespace (or an
+  // explicitly spaced " - ") keeps key/token in a legitimate host, path, or
+  // query from becoming a credential marker.
+  const labeled = value.match(/^(.*?)(?:\s+-\s+|\s+)(?:密钥|api[\s_-]*key|key|token)(?:\s*[:：=]\s*|\s+)([^\s,;]+)/i);
+  return labeled ? { baseUrl: labeled[1], key: labeled[2] } : undefined;
 }
 
 function cleanupHubApiUrl(value: string): string {
@@ -1262,8 +1283,22 @@ function cleanupHubApiUrl(value: string): string {
 }
 
 function cleanupApiBaseUrl(value: string): string {
-  let out = String(value || '').trim().replace(/[\s,，;；]+$/g, '');
-  out = out.replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)$/i, '');
-  out = out.replace(/\/+$/, '');
-  return out;
+  const raw = String(value || '').trim().replace(/[\s,，;；]+$/g, '');
+  const suffixAt = raw.search(/[?#]/);
+  const path = suffixAt < 0 ? raw : raw.slice(0, suffixAt);
+  const suffix = suffixAt < 0 ? '' : raw.slice(suffixAt);
+  const cleanedPath = path
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)$/i, '')
+    .replace(/\/+$/, '');
+  return cleanedPath + suffix;
+}
+
+function malformedHttpScheme(value: string): string | undefined {
+  const raw = String(value || '').trim();
+  if (!raw || /^https?:\/\//i.test(raw)) return undefined;
+  const prefix = raw.match(/^([a-z][a-z0-9+.-]*)(?::\/{0,2}|\/{2})/i);
+  if (prefix && /^(?:http|https|htt|htp|htps)$/i.test(prefix[1])) return prefix[0];
+  const missingColon = raw.match(/^(?:https?|htt|htp|htps)(?=\/{2})/i);
+  return missingColon?.[0];
 }

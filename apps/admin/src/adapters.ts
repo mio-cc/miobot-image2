@@ -22,8 +22,11 @@ export function cleanBaseUrl(value: string): string {
   const suffixAt = raw.search(/[?#]/);
   const path = suffixAt < 0 ? raw : raw.slice(0, suffixAt);
   const suffix = suffixAt < 0 ? '' : raw.slice(suffixAt);
-  return path.replace(/\/+$/, '')
-    .replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)$/i, '') + suffix;
+  const cleanedPath = path
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|images\/generations|images\/edits|responses|models)$/i, '')
+    .replace(/\/+$/, '');
+  return cleanedPath + suffix;
 }
 
 function joinUrl(base: string, path: string, standard = false): string {

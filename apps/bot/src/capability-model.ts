@@ -144,6 +144,16 @@ export class ModelCapabilityHandler implements CapabilityHandler {
       const moderation = stringArg(args, 'moderation');
       const reasoningEffort = stringArg(args, 'reasoningEffort', 'reasoning_effort');
       const mask = stringArg(args, 'mask', 'maskUrl', 'mask_url');
+      const model = stringArg(args, 'model');
+      const routeGroup = stringArg(args, 'routeGroup', 'route_group');
+      const duration = finiteNumberArg(args, 'duration');
+      const timeoutMs = finiteNumberArg(args, 'timeoutMs', 'timeout_ms');
+      const pollTimeoutMs = finiteNumberArg(args, 'pollTimeoutMs', 'poll_timeout_ms');
+      const pollIntervalMs = finiteNumberArg(args, 'pollIntervalMs', 'poll_interval_ms');
+      const requestMode = stringArg(args, 'requestMode', 'request_mode');
+      const imageRole = stringArg(args, 'imageRole', 'image_role');
+      const promptExpansionMode = stringArg(args, 'promptExpansionMode', 'prompt_expansion_mode');
+      const waitForCompletion = firstDefinedArg(args, 'waitForCompletion', 'wait_for_completion');
       const hasRawSize = !requestedCloudBaseSize && Boolean(rawSize && rawSize.trim() && rawSize.trim().toLowerCase() !== 'auto');
       if ((this.kind === 'image.generate' || this.kind === 'image.edit')
         && ((width === undefined) !== (height === undefined) || (hasRawSize && (width !== undefined || height !== undefined)))) {
@@ -161,6 +171,8 @@ export class ModelCapabilityHandler implements CapabilityHandler {
       }
       result = await this.app.engine.handleExplicit(this.kind as any, input, {
         prompt: String(args.prompt || input.text || ''),
+        ...(model !== undefined ? { model } : {}),
+        ...(routeGroup !== undefined ? { routeGroup } : {}),
         ...(exactSize !== undefined ? { size: exactSize } : {}),
         ...(size.width !== undefined ? { width: size.width } : width !== undefined ? { width } : {}),
         ...(size.height !== undefined ? { height: size.height } : height !== undefined ? { height } : {}),
@@ -171,6 +183,8 @@ export class ModelCapabilityHandler implements CapabilityHandler {
         ...(!requestedCloudBaseSize && generateMaxPixels !== undefined ? { generateMaxPixels } : {}),
         ...(resizeMaxPixels !== undefined ? { resizeMaxPixels } : {}),
         ...(typeof useSearchTool === 'boolean' ? { useSearchTool } : {}),
+        ...(duration !== undefined ? { duration } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...((this.kind === 'image.generate' || this.kind === 'image.edit') ? {
           ...(aspectRatio !== undefined ? { aspectRatio } : {}),
           ...(resolution !== undefined ? { resolution } : {}),
@@ -180,14 +194,19 @@ export class ModelCapabilityHandler implements CapabilityHandler {
           ...(moderation !== undefined ? { moderation } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
           ...(this.kind === 'image.edit' && mask !== undefined ? { mask } : {}),
+          ...(this.kind === 'image.edit' && (requestMode === 'auto' || requestMode === 'json-images' || requestMode === 'json-image' || requestMode === 'multipart') ? { requestMode } : {}),
         } : {}),
         tokens: Array.isArray(args.tokens) ? args.tokens.map(String) : [],
         // 视频专属参数（2026-11-19）：不过滤的话模型给了也到不了执行层。
         ...(this.kind === 'video.generate' ? {
+          ...(imageUrl !== undefined ? { imageUrl } : {}),
+          ...(pollTimeoutMs !== undefined ? { pollTimeoutMs } : {}),
+          ...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
+          ...(typeof waitForCompletion === 'boolean' ? { waitForCompletion } : {}),
           ...(resolution !== undefined ? { resolution } : {}),
           ...(aspectRatio !== undefined ? { aspectRatio } : {}),
-          ...(typeof args.imageRole === 'string' ? { imageRole: args.imageRole } : {}),
-          ...(typeof args.promptExpansionMode === 'string' ? { promptExpansionMode: args.promptExpansionMode } : {}),
+          ...(imageRole === 'first-frame' || imageRole === 'last-frame' || imageRole === 'reference' ? { imageRole } : {}),
+          ...(promptExpansionMode === 'disabled' || promptExpansionMode === 'balanced' || promptExpansionMode === 'quality' ? { promptExpansionMode } : {}),
         } : {}),
       });
     }

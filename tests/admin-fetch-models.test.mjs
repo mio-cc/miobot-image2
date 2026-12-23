@@ -208,3 +208,12 @@ test('尾部带斜杠的 Base URL 也要跟落盘时清洗成同一个值', () =
   for (const raw of ['https://api.example.com/v1/models/', 'https://api.example.com/v1/chat/completions/'])
     assert.equal(cleanBaseUrl(raw), 'https://api.example.com/v1', `「${raw}」清洗结果不对`);
 });
+
+test('cleanBaseUrl: endpoint suffix is removed before query/hash and custom paths remain', () => {
+  const cases = [
+    ['https://api.example.com/v1/models?tenant=one#frag', 'https://api.example.com/v1?tenant=one#frag'],
+    ['https://api.example.com/v1/chat/completions/?tenant=one', 'https://api.example.com/v1?tenant=one'],
+    ['https://api.example.com/v1/custom-models?tenant=one', 'https://api.example.com/v1/custom-models?tenant=one'],
+  ];
+  for (const [raw, expected] of cases) assert.equal(cleanBaseUrl(raw), expected);
+});
