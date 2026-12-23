@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
-import { computed, ref, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
+import { forPurpose, type RouteGroup } from '../shared/model-routes';
 import client, { errorMessage } from '../api/client';
 import { useAuthStore } from './auth';
 
@@ -29,6 +30,17 @@ function hasOwn(record: object | null | undefined, key: string): boolean {
 
 export const useConfigStore = defineStore('config', () => {
     const config = ref<any>(null);
+    /** 服务端根据当前节点池派生的自动路由组。 */
+    const modelRouteGroups = shallowRef<RouteGroup[]>([]);
+    const modelRoutesLoading = ref(false);
+    const modelRoutesError = ref('');
+    let routeSeq = 0;
+    let routeRevision: number | undefined;
+    const routesByPurpose = computed(() => {
+        const groups = modelRouteGroups.value;
+        const purposes = new Set(groups.flatMap(g => g.operations));
+        return new Map([...purposes].map(op => [op, forPurpose(groups, op)]));
+    });
     const savedSnapshot = ref('');
     const saveStatus = ref('');
     const saving = ref(false);
@@ -274,6 +286,32 @@ export const useConfigStore = defineStore('config', () => {
         return config.value;
     }
 
+    // 同一配置版本的所有选择器共用一次请求。保存期间旧请求晚到，不能覆盖新目录。
+    async function refreshModelRoutes(force = false) {
+        if (!loaded.value || (!force && routeRevision === revision.value)) return;
+        routeRevision = revision.value;
+        const seq = ++routeSeq;
+        modelRoutesLoading.value = true;
+        modelRoutesError.value = '';
+        try {
+            const res = await client.get('/model-routes');
+            if (seq !== routeSeq) return;
+            if (!Array.isArray(res.data?.groups)) throw new Error('路由组目录无效');
+            modelRouteGroups.value = res.data.groups;
+        } catch (error) {
+            if (seq !== routeSeq) return;
+            routeRevision = undefined;
+            modelRouteGroups.value = [];
+            modelRoutesError.value = errorMessage(error, '加载路由组失败');
+        } finally {
+            if (seq === routeSeq) modelRoutesLoading.value = false;
+        }
+    }
+
+    watch(revision, () => {
+        if (routeRevision !== undefined || modelRoutesError.value) void refreshModelRoutes();
+    });
+
     /** 冲突后重新对齐 revision（不改本地配置）。 */
     async function refreshRevision(): Promise<boolean> {
         const currentGeneration = generation;
@@ -452,6 +490,11 @@ export const useConfigStore = defineStore('config', () => {
     function reset() {
         ++generation;
         ++fetchSeq;
+        ++routeSeq;
+        routeRevision = undefined;
+        modelRouteGroups.value = [];
+        modelRoutesLoading.value = false;
+        modelRoutesError.value = '';
         clearDebounce();
         clearStatusTimer();
         config.value = null;
@@ -547,6 +590,7 @@ export const useConfigStore = defineStore('config', () => {
 
     return {
         config, saveStatus, saving, revision, loaded, dirty, dirtySections,
+        modelRouteGroups, routesByPurpose, modelRoutesLoading, modelRoutesError, refreshModelRoutes,
         nodeOptions, modelsForNode, get, set, capabilityEnabled, setCapabilityEnabled,
         fetchConfig, save, importConfig, exportConfig, reset, applyServerConfig, markSaved,
         // 无感自动保存

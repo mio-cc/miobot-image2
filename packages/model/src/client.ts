@@ -23,6 +23,7 @@ import { parseContextForRequest } from './dialects/tool-support.js';
 import { classifyProviderResponse } from './provider-errors.js';
 import { detectDialect } from './dialect-detection.js';
 import { buildModelRouteCatalog, type ModelRouteGroup, type ModelRouteTarget, type ModelRouteCatalog } from './routing.js';
+import { canonicalModelId } from './model-identity.js';
 import {
   ModelError,
   type ChatRequest,
@@ -459,6 +460,9 @@ export class ModelClient {
    */
   async editImage(nodeIndex: number, req: ImageEditRequest): Promise<ImageResult> {
     const route = this.resolveRoute(nodeIndex, req.model, 'image.edit');
+    if (isExplicitRouteRequest(req.model, route.targets)) {
+      return this.editImageAcrossRouteTargets(route.targets, req);
+    }
     const routed = route.model === req.model ? req : { ...req, model: route.model };
     const shaped = this.shapeImageEdit(routed, this.nodes[route.nodeIndex]);
     // 解析一次并一路用下去：闸门必须记在**真正会发请求的那个节点**上，
@@ -515,6 +519,90 @@ export class ModelClient {
           : this.shapeImageEdit({ ...candidateBase, model }, n);
         return requireBuilder(d, 'buildImageEdit', n, candidate);
       }, (d, data, n) => requireImageParser(d, data, n), prepared.signal, route.targets);
+  }
+
+  /** Explicit route groups can span image protocols. Choose the transport for
+   * each concrete member and only move on after a failover-safe rejection. */
+  private async editImageAcrossRouteTargets(
+    targets: readonly ModelRouteTarget[],
+    req: ImageEditRequest,
+  ): Promise<ImageResult> {
+    let lastError: unknown;
+    const firstNodeIndex = targets[0]?.nodeIndex;
+
+    for (const target of targets) {
+      if (req.signal?.aborted) throw requestAbortedError();
+      const node = this.nodes[target.nodeIndex];
+      if (!node) {
+        lastError = new ModelError(`节点索引 ${target.nodeIndex} 不存在`, { category: 'validation', retryable: false });
+        continue;
+      }
+
+      const model = target.model;
+      const timeoutMs = req.timeoutMs ?? this.timeoutMs;
+      try {
+        const resolvedImages = await this.resolveImageUrls(target.nodeIndex, model, req.images, timeoutMs, req.signal);
+        const resolvedMask = req.mask
+          ? (await this.resolveImageUrls(target.nodeIndex, model, [req.mask], timeoutMs, req.signal))[0]
+          : undefined;
+        const candidateBase: ImageEditRequest = {
+          ...req,
+          model,
+          images: resolvedImages,
+          ...(req.mask ? { mask: resolvedMask } : {}),
+        };
+        const candidate = this.shapeImageEdit(candidateBase, node);
+        const dialect = dialectFor(node, model);
+        const mode = candidate.requestMode || 'auto';
+        const wantsMultipart = dialect.id === 'openai'
+          && (mode === 'multipart' || (mode === 'auto' && imageEditTransportsFor(model)[0] === 'multipart'));
+
+        const sendJson = () => this.run('image.edit', target.nodeIndex, model, candidate.timeoutMs,
+          (selectedDialect, selectedNode, selectedModel) => {
+            const selected = selectedNode === node && selectedModel === model
+              ? candidate
+              : this.shapeImageEdit({ ...candidateBase, model: selectedModel }, selectedNode);
+            return requireBuilder(selectedDialect, 'buildImageEdit', selectedNode, selected);
+          },
+          (selectedDialect, data, selectedNode) => requireImageParser(selectedDialect, data, selectedNode),
+          candidate.signal, [target], undefined, 0);
+
+        let result: ImageResult;
+        if (wantsMultipart) {
+          try {
+            result = await this.editImageMultipart(target.nodeIndex, candidate, node);
+          } catch (error) {
+            // In auto mode, retry with JSON only when the server explicitly
+            // rejected the multipart shape. Status/network failures go straight
+            // to the next route member to avoid duplicate generation requests.
+            if (mode !== 'auto' || !looksLikeShapeRejection(error)) throw error;
+            this.logger?.warn?.('image edit multipart rejected, falling back to JSON', {
+              model,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            result = await sendJson();
+          }
+        } else {
+          result = await sendJson();
+        }
+
+        if (firstNodeIndex !== undefined && target.nodeIndex !== firstNodeIndex) {
+          this.onFailover?.({
+            op: 'image.edit', model: targets[0].model, fromIndex: firstNodeIndex, toIndex: target.nodeIndex,
+            error: lastError,
+          });
+        }
+        return result;
+      } catch (error) {
+        lastError = error;
+        if (req.signal?.aborted) throw requestAbortedError();
+        if (!this.failover || isGenerationTimeout('image.edit', error)
+          || (!shouldFailover(error) && !looksLikeShapeRejection(error))) throw error;
+      }
+    }
+
+    if (lastError) throw lastError;
+    throw new ModelError('改图路由组没有可用节点', { category: 'validation', retryable: false, code: 'route_unavailable' });
   }
 
   /** multipart 改图：先把图片解析成字节（异步），再交给纯函数拼装请求。 */
@@ -781,6 +869,7 @@ export class ModelClient {
     signal?: AbortSignal,
     routeTargets: ModelRouteTarget[] = [],
     onSelected?: (nodeIndex: number, model: string) => void,
+    maxRetries = this.retries,
   ): Promise<T> {
     if (signal?.aborted) throw requestAbortedError();
     // 能力校验：只在「我们确实知道这个模型不支持该操作」时本地拦下（快速失败，省一次上游往返）。
@@ -792,7 +881,7 @@ export class ModelClient {
       throw new ModelError(`模型 "${model}" 不具备能力 ${op}`, { category: 'validation', retryable: false, code: 'capability_unsupported' });
     }
     try {
-      const result = await this.execute(op, primary, model, timeoutMs, build, parse, signal);
+      const result = await this.execute(op, primary, model, timeoutMs, build, parse, signal, maxRetries);
       onSelected?.(primary, model);
       // 正向证据：真跑通了，记下来（未知模型因此变成「已知支持」）。
       this.registry.learnSupported(primaryNode, model, op);
@@ -813,7 +902,7 @@ export class ModelClient {
       for (const target of candidates) {
         const idx = target.nodeIndex;
         try {
-          const result = await this.execute(op, idx, target.model, timeoutMs, build, parse, signal);
+          const result = await this.execute(op, idx, target.model, timeoutMs, build, parse, signal, maxRetries);
           this.onFailover?.({ op, model, fromIndex: primary, toIndex: idx, error });
           this.logger?.warn?.('model failover succeeded', { op, model, fromIndex: primary, toIndex: idx });
           onSelected?.(idx, target.model);
@@ -835,6 +924,7 @@ export class ModelClient {
     build: (dialect: Dialect, node: ModelNode, model: string) => RequestPlan,
     parse: (dialect: Dialect, data: unknown, node: ModelNode) => T,
     signal?: AbortSignal,
+    maxRetries = this.retries,
   ): Promise<T> {
     if (signal?.aborted) throw requestAbortedError();
     const node = this.nodes[nodeIndex];
@@ -899,7 +989,7 @@ export class ModelClient {
         return parse(dialect, response.data, node);
       } catch (error) {
         const safeToRetry = op === 'image.generate' ? isImageRetrySafe(error) : shouldFailover(error);
-        if (attempt < this.retries && safeToRetry) {
+        if (attempt < maxRetries && safeToRetry) {
           if (signal?.aborted) throw requestAbortedError();
           attempt += 1;
           if (this.retryDelayMs) await delay(this.retryDelayMs, signal);
@@ -1149,6 +1239,14 @@ function isGenerationTimeout(op: ModelOperation, error: unknown): boolean {
  * concrete target, never let it leak into a provider request as model text. */
 function isRouteSelector(value: string): boolean {
   return /^(?:auto(?:\/|$)|group\/)/i.test(String(value || '').trim());
+}
+
+/** A declared provider model wins an alias collision; only route selectors
+ * that resolve to a different concrete model use the route-member executor. */
+function isExplicitRouteRequest(value: string, targets: readonly ModelRouteTarget[]): boolean {
+  if (!targets.length || !isRouteSelector(value)) return false;
+  const requested = canonicalModelId(value);
+  return !targets.some((target) => canonicalModelId(target.model) === requested);
 }
 
 function shouldFailover(error: unknown): boolean {

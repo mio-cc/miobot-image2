@@ -8,6 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { loadCapabilityEntries } from '../../../packages/model/src/capability/load-memory.js';
 import type { CapabilityMemory, LearnedCapability } from '../../../packages/model/src/index.js';
 import type { StructuredLogger } from '../../../packages/logger/src/index.js';
 
@@ -36,10 +37,7 @@ export class FileModelCapabilityStore implements CapabilityMemory {
   private load(): void {
     try {
       if (!fs.existsSync(this.filePath)) return;
-      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as { version?: number; entries?: Record<string, LearnedCapability> };
-      if (!raw || typeof raw !== 'object' || !raw.entries) return;
-      for (const [key, value] of Object.entries(raw.entries)) {
-        if (!value || !Array.isArray(value.operations)) continue;
+      for (const [key, value] of Object.entries(loadCapabilityEntries(this.filePath))) {
         this.store.set(key, value);
       }
       this.logger?.info('模型能力记忆已加载', { path: this.filePath, entries: this.store.size });

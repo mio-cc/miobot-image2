@@ -6,6 +6,7 @@ import type { PackageDescriptor } from '@miobot-v2/shared';
 import { COMMON_FEATURE_LIMIT_FIELDS, FEATURE_DEFINITIONS, featureAliasCollisions, type FeatureSettings } from '../../shared/src/features.js';
 import { createInMemoryLogStore, type AdminLogStore } from './logs.js';
 import { OPERATION_LABELS, checkCapabilityBindings, resolveModelCapabilities } from './capabilities.js';
+import { createAdminModelRoutes } from './model-routes.js';
 import { createMetrics, type Metrics } from '../../core/src/metrics.js';
 import type { AdminHandler, AdminResponse, AdminServiceDeps } from './types.js';
 
@@ -90,6 +91,12 @@ export class AdminService {
           brokenCount: bindings.filter((b) => b.enabled && !b.ok).length,
         },
       };
+    }
+
+    // 用途分工下拉框与能力体检共用当前配置派生的路由组。
+    if (method === 'GET' && path === '/api/model-routes') {
+      const groups = createAdminModelRoutes(this.repository.getConfig()).listGroups();
+      return { status: 200, body: { success: true, groups } };
     }
 
     if (method === 'POST' && path === '/api/capabilities/resolve') {

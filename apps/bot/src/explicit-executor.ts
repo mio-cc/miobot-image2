@@ -92,19 +92,18 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
     params: RuntimeExplicitParams,
     fallbackModel: string,
   ): MediaSelection {
-    const groups = this.routeGroups();
     const explicitModel = nonEmptyString(params.model);
     const explicitRouteGroup = nonEmptyString(params.routeGroup || params.route_group);
-    // routeGroup is the routing selector. It must become the effective model
-    // field because ModelClient resolves group IDs through that field.
+    // 单次工具参数优先，其次是面板绑定。只有未配置用途时才使用整个能力组，
+    // 否则选了 auto/<模型> 仍会被换成同组以外的模型，甚至绕开 ComfyUI。
     const selected = explicitRouteGroup
       || explicitModel
-      || this.automaticMediaGroup(operation, groups)
       || nonEmptyString(fallbackModel)
+      || this.automaticMediaGroup(operation, this.routeGroups())
+      || (operation === 'video.generate' ? cfg.llm.chatModel : '')
       || '';
-    const isAlias = Boolean(explicitRouteGroup)
-      || groups.some((group) => nonEmptyString(group.id)?.toLowerCase() === selected.toLowerCase())
-      || looksLikeRouteAlias(selected);
+    const isAlias = Boolean(explicitRouteGroup) || (looksLikeRouteAlias(selected)
+      && !cfg.llm.apiKeys?.some(node => node.models?.some(id => id.toLowerCase() === selected.toLowerCase())));
     return { model: selected, isAlias, explicitModel, explicitRouteGroup };
   }
 
@@ -270,9 +269,8 @@ export class ExplicitExecutor implements RuntimeExplicitEngine {
       }
 
       if (kind === 'video.generate') {
-        const configuredVideoModel = nonEmptyString(cfg.llm.videoModel) || cfg.llm.chatModel;
         const videoNodeIndex = nonEmptyString(cfg.llm.videoModel) ? cfg.llm.videoNodeIndex : cfg.llm.chatNodeIndex;
-        const selection = this.selectMediaModel('video.generate', cfg, params, configuredVideoModel);
+        const selection = this.selectMediaModel('video.generate', cfg, params, cfg.llm.videoModel);
         const canGenerateVideo = this.canUseMediaSelection(selection, 'video.generate', cfg, videoNodeIndex);
         if (!cfg.llm.videoEnabled || !canGenerateVideo) {
           const fallback = await this.chatFallback(cfg, input, prompt);

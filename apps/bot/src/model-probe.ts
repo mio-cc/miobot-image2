@@ -69,6 +69,7 @@ export interface ModelProbeGroupReport {
   name?: string;
   operation?: string;
   model?: string;
+  kind?: string;
   targets: ModelProbeTarget[];
 }
 
@@ -138,6 +139,7 @@ const MEDIA_OPERATIONS = new Set<ModelOperation>(['image.generate', 'video.gener
 const DEFAULT_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 15_000;
 const MAX_TARGETS = 6;
+const MAX_ROUTE_GROUPS = 48;
 const MAX_CONCURRENCY = 3;
 
 type RawRecord = Record<string, unknown>;
@@ -228,6 +230,7 @@ function normalizeGroups(value: unknown): ModelProbeGroupReport[] {
       ...(name ? { name } : {}),
       ...(text(item.operation ?? item.op, 40) ? { operation: text(item.operation ?? item.op, 40) } : {}),
       ...(text(item.model ?? item.modelId, 240) ? { model: text(item.model ?? item.modelId, 240) } : {}),
+      ...(text(item.kind, 40) ? { kind: text(item.kind, 40) } : {}),
       targets: deduped,
     });
   }
@@ -326,30 +329,37 @@ async function mapBounded<T, R>(items: T[], concurrency: number, signal: AbortSi
   return out;
 }
 
-function chooseKnownChatModel(
-  requestedModel: string,
-  target: ModelProbeTarget,
-  config: AppConfig,
-  registry: CapabilityRegistry,
-): { model?: string; source?: string; operations?: ModelOperation[] } {
-  const nodes = toModelNodes(config);
-  const node = nodes[target.nodeIndex];
-  const candidates = [requestedModel, ...nodeModels(nodeAt(config, target.nodeIndex))]
-    .map((item) => text(item, 240))
-    .filter(Boolean);
-  const seen = new Set<string>();
-  for (const candidate of candidates) {
-    const key = candidate.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const capability = capabilityFor(registry, candidate, node);
-    if (capability.operations.includes('chat')) return { model: candidate, ...capability };
-  }
-  return {};
-}
-
 function modelTargetMatches(target: ModelProbeTarget, model: string): boolean {
   return !model || target.model.toLowerCase() === model.toLowerCase();
+}
+
+function targetSupportsOperation(
+  target: ModelProbeTarget,
+  operation: ModelProbeOperation | undefined,
+  registry: CapabilityRegistry,
+  nodes: ModelNode[],
+): boolean {
+  if (!operation || operation === 'any') return true;
+  const node = nodes[target.nodeIndex];
+  if (!node) return false;
+  try {
+    return registry.shouldAttempt(target.model, operation, node)
+      && dialectFor(node, target.model).supports(operation);
+  } catch {
+    return false;
+  }
+}
+
+function groupSupportsOperation(
+  group: ModelProbeGroupReport,
+  operation: ModelProbeOperation | undefined,
+  registry: CapabilityRegistry,
+  nodes: ModelNode[],
+): boolean {
+  if (!operation || operation === 'any') return true;
+  if (group.operation && normalizeOperation(group.operation) !== operation) return false;
+  if (!group.operation && group.kind !== 'same-model' && !group.id.toLowerCase().startsWith('auto/')) return false;
+  return group.targets.some((target) => targetSupportsOperation(target, operation, registry, nodes));
 }
 
 function routeGroupsFromClient(client: ModelProbeRouteClient): ModelProbeGroupReport[] {
@@ -548,12 +558,34 @@ async function probeOne(
     if (operation === 'image.edit' || operation === 'vision' || operation === 'interrogate' || operation === 'any') {
       return { ...base, durationMs: Date.now() - startedAt, reason: 'operation_requires_explicit_probe_shape' };
     }
-    const dedicated = makeDedicatedClient(options, target, timeoutMs);
     if (operation === 'chat') {
-      const chosen = chooseKnownChatModel(target.model, target, config, registry);
-      if (!chosen.model) return { ...base, durationMs: Date.now() - startedAt, reason: 'no_known_chat_model_on_node' };
+      const node = toModelNodes(config)[target.nodeIndex];
+      const capability = capabilityFor(registry, target.model, node);
+      if (capability.operations.length > 0 && !capability.operations.includes('chat')) {
+        return {
+          ...base,
+          status: 'unavailable',
+          durationMs: Date.now() - startedAt,
+          capabilitySource: capability.source,
+          knownOperations: capability.operations,
+          reason: 'model_does_not_support_chat',
+        };
+      }
+      let dialectSupportsChat = false;
+      try { dialectSupportsChat = Boolean(node && dialectFor(node, target.model).supports('chat')); } catch { /* report below */ }
+      if (!dialectSupportsChat) {
+        return {
+          ...base,
+          status: 'unavailable',
+          durationMs: Date.now() - startedAt,
+          capabilitySource: capability.source,
+          knownOperations: capability.operations,
+          reason: 'node_dialect_does_not_support_chat',
+        };
+      }
+      const dedicated = makeDedicatedClient(options, target, timeoutMs);
       const chatRequest: ChatRequest = {
-        model: chosen.model,
+        model: target.model,
         messages: [{ role: 'user', content: 'Reply with OK.' }],
         maxTokens: 8,
         temperature: 0,
@@ -566,9 +598,10 @@ async function probeOne(
       return {
         ...base, status: 'healthy', tested: true, latencyMs, durationMs: latencyMs,
         ...(httpStatusOf(result.status) !== undefined ? { httpStatus: httpStatusOf(result.status) } : {}),
-        testedModel: chosen.model, capabilitySource: chosen.source, knownOperations: chosen.operations,
+        testedModel: target.model, capabilitySource: capability.source, knownOperations: capability.operations,
       };
     }
+    const dedicated = makeDedicatedClient(options, target, timeoutMs);
     if (operation === 'image.generate') {
       if (request.allowGeneration !== true || !text(request.prompt, 2_000)) {
         return { ...base, durationMs: Date.now() - startedAt, reason: 'media_generation_requires_allowGeneration_and_prompt' };
@@ -628,6 +661,7 @@ function selectTargets(
   action: ModelProbeAction,
   operation: ModelProbeOperation | undefined,
   config: AppConfig,
+  registry: CapabilityRegistry,
   client: ModelProbeRouteClient,
 ): { targets: ModelProbeTarget[]; groups: ModelProbeGroupReport[]; truncated: boolean } {
   const model = text(request.model, 240);
@@ -636,30 +670,74 @@ function selectTargets(
   const preferred = finiteIndex(request.preferredNodeIndex);
   const allGroups = routeGroupsFromClient(client);
   const modelSelector = isRouteSelector(model, allGroups, config);
-  let groups = requestedGroup ? allGroups.filter((group) => groupMatchesSelector(group, requestedGroup)) : allGroups;
-  if (modelSelector && !requestedGroup) groups = groups.filter((group) => groupMatchesSelector(group, model));
-  if (operation && operation !== 'any') groups = groups.filter((group) => !group.operation || normalizeOperation(group.operation) === operation);
-  if (model && !modelSelector && !requestedGroup) groups = groups.filter((group) => !group.model || group.model.toLowerCase() === model.toLowerCase() || group.targets.some((item) => modelTargetMatches(item, model)));
-
+  const modelDeclared = model ? declaredModel(config, allGroups, model) : false;
+  const hasRouteCatalog = typeof client.routeGroups === 'function';
+  const nodes = toModelNodes(config);
+  const routeSelector = requestedGroup || (modelSelector ? model : '');
+  const matchingGroups = allGroups.filter((group) => {
+    if (routeSelector && !groupMatchesSelector(group, routeSelector)) return false;
+    if (model && !modelSelector
+      && group.model?.toLowerCase() !== model.toLowerCase()
+      && !group.targets.some((target) => modelTargetMatches(target, model))) return false;
+    return groupSupportsOperation(group, operation, registry, nodes);
+  });
+  let groups = matchingGroups;
   let targets: ModelProbeTarget[] = [];
-  const selector = requestedGroup || (modelSelector ? model : '');
-  if (selector) targets = routeTargetsFromClient(client, selector, operation, preferred);
-  if (!targets.length && selector) targets = groups.flatMap((group) => group.targets);
-  if (!targets.length && model && !modelSelector) targets = routeTargetsFromClient(client, model, operation, preferred);
-  if (!targets.length && model && !modelSelector) targets = configTargets(config, model, preferred);
-  if (!targets.length && action === 'test') {
+  if (routeSelector) {
+    // When a route catalog is available, an absent or operation-incompatible
+    // selector is authoritative. Do not let a permissive resolver turn it into
+    // a raw/default model request.
+    if (!hasRouteCatalog || matchingGroups.length > 0) {
+      targets = routeTargetsFromClient(client, routeSelector, operation, preferred);
+      if (targets.length && hasRouteCatalog) {
+        const keyOf = (target: ModelProbeTarget) => String(target.nodeIndex) + ':' + target.model.toLowerCase();
+        const allowed = new Set(matchingGroups.flatMap((group) => group.targets.filter((target) => targetSupportsOperation(target, operation, registry, nodes))).map(keyOf));
+        targets = targets.filter((target) => allowed.has(keyOf(target)));
+      }
+      if (!targets.length) targets = matchingGroups.flatMap((group) => group.targets.filter((target) => targetSupportsOperation(target, operation, registry, nodes)));
+    }
+  } else if (model) {
+    targets = routeTargetsFromClient(client, model, operation, preferred);
+    if (!targets.length) targets = configTargets(config, model, preferred);
+    // An explicitly supplied, unknown chat model is still a useful exact
+    // probe. Pin it to the requested/preferred node or the configured main
+    // node; never replace it with that node's different declared model.
+    if (!targets.length && !modelDeclared && action === 'test' && operation === 'chat') {
+      const cfg = config as unknown as { agent?: { mainNodeIndex?: number } };
+      const nodeIndex = exactNode ?? preferred ?? finiteIndex(cfg.agent?.mainNodeIndex ?? config.llm?.chatNodeIndex) ?? 0;
+      if (nodeIndex < nodes.length) targets = [{ nodeIndex, model }];
+    }
+  } else if (action === 'test') {
     const cfg = config as unknown as { agent?: { mainModel?: string; mainNodeIndex?: number } };
     const defaultModel = text(cfg.agent?.mainModel || config.llm?.chatModel, 240);
     const defaultNode = finiteIndex(cfg.agent?.mainNodeIndex ?? config.llm?.chatNodeIndex) ?? 0;
     const defaultSelector = isRouteSelector(defaultModel, allGroups, config);
-    if (defaultModel) targets = routeTargetsFromClient(client, defaultModel, operation || 'chat', preferred);
-    if (!targets.length && defaultModel && !defaultSelector) targets = [{ nodeIndex: defaultNode, model: defaultModel }];
+    groups = allGroups.filter((group) => {
+      if (defaultSelector && !groupMatchesSelector(group, defaultModel)) return false;
+      if (!defaultSelector && defaultModel
+        && group.model?.toLowerCase() !== defaultModel.toLowerCase()
+        && !group.targets.some((target) => modelTargetMatches(target, defaultModel))) return false;
+      return groupSupportsOperation(group, operation || 'chat', registry, nodes);
+    });
+    const defaultPreferred = preferred ?? exactNode ?? defaultNode;
+    if (defaultModel) targets = routeTargetsFromClient(client, defaultModel, operation || 'chat', defaultPreferred);
+    if (targets.length && defaultSelector && hasRouteCatalog) {
+      const keyOf = (target: ModelProbeTarget) => String(target.nodeIndex) + ':' + target.model.toLowerCase();
+      const allowed = new Set(groups.flatMap((group) => group.targets.filter((target) => targetSupportsOperation(target, operation || 'chat', registry, nodes))).map(keyOf));
+      targets = targets.filter((target) => allowed.has(keyOf(target)));
+    } else if (targets.length && !defaultSelector) {
+      targets = targets.filter((target) => modelTargetMatches(target, defaultModel));
+    }
+    if (!targets.length && defaultModel && !defaultSelector) targets = [{ nodeIndex: defaultPreferred, model: defaultModel }];
+  } else {
+    targets = matchingGroups.flatMap((group) => group.targets.filter((target) => targetSupportsOperation(target, operation, registry, nodes)));
   }
-  if (!targets.length && !model && !requestedGroup && action !== 'test') targets = groups.flatMap((group) => group.targets);
   if (exactNode !== undefined) targets = targets.filter((target) => target.nodeIndex === exactNode);
   if (model && !modelSelector) targets = targets.filter((target) => modelTargetMatches(target, model));
-  const bounded = uniqueTargets(targets, clamp(request.maxTargets, MAX_TARGETS, 1, MAX_TARGETS), preferred);
-  return { targets: bounded.targets, groups, truncated: bounded.truncated };
+  if (requestedGroup && model) targets = targets.filter((target) => modelTargetMatches(target, model));
+  const bounded = uniqueTargets(targets, clamp(request.maxTargets, MAX_TARGETS, 1, MAX_TARGETS), preferred ?? exactNode ?? (action === 'test' && !model && !requestedGroup ? finiteIndex((config as unknown as { agent?: { mainNodeIndex?: number } }).agent?.mainNodeIndex ?? config.llm?.chatNodeIndex) : undefined));
+  const visibleGroups = groups.slice(0, MAX_ROUTE_GROUPS);
+  return { targets: bounded.targets, groups: visibleGroups, truncated: bounded.truncated || groups.length > MAX_ROUTE_GROUPS };
 }
 
 function statusReports(targets: ModelProbeTarget[], operation: ModelProbeOperation, config: AppConfig, registry: CapabilityRegistry, health: NodeHealthMap): ModelProbeTargetReport[] {
@@ -673,7 +751,7 @@ export function createModelProbeHandler(options: ModelProbeOptions): { probe: (r
       const operation = normalizeOperation(input.operation ?? input.op) || (action === 'test' ? 'chat' : undefined);
       const config = options.getConfig();
       const registry = options.getRegistry();
-      const selected = selectTargets(input, action, operation, config, options.client);
+      const selected = selectTargets(input, action, operation, config, registry, options.client);
       let health: NodeHealthMap = new Map();
       if (typeof options.getNodeHealth === 'function') {
         try { health = normalizeNodeHealth(await options.getNodeHealth()); } catch { health = new Map(); }

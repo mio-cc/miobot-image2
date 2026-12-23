@@ -1,10 +1,11 @@
-import { createCapabilityRegistry, describeLearned, healingKey, type ModelOperation } from '../../model/src/index.js';
+import { describeLearned, healingKey, type ModelOperation } from '../../model/src/index.js';
+import { createAdminModelRoutes } from './model-routes.js';
 
 /**
  * 能力体检：逐项检查「这项能力配的模型能不能干这活」。
  *
  * 用户在真正发消息之前就能看到问题，而不是等群里收到一句看不懂的 400。
- * 判定链是：用户覆盖（llm.capabilityOverrides）→ 按模型 ID 推断的档案。
+ * 具体模型使用用户覆盖或模型档案，路由组按用途检查可用成员。
  */
 
 export interface CapabilityBinding {
@@ -17,7 +18,7 @@ export interface CapabilityBinding {
   nodeName: string;
   model: string;
   enabled: boolean;
-  /** 该「节点+模型」解析出的全部能力。 */
+  /** 具体模型或路由组可用的全部能力。 */
   operations: ModelOperation[];
   /** 能力来自用户覆盖还是自动推断。 */
   source: 'override' | 'inferred';
@@ -72,27 +73,21 @@ function getPath(target: unknown, dotted: string): unknown {
 
 /** 逐项体检。config 是当前生效的配置（真实值，不是打码版）。 */
 export function checkCapabilityBindings(config: unknown): CapabilityBinding[] {
-  const cfg = config as any;
-  const overrides = Array.isArray(cfg?.llm?.capabilityOverrides) ? cfg.llm.capabilityOverrides : [];
-  const registry = createCapabilityRegistry({ overrides });
-  const nodes = Array.isArray(cfg?.llm?.apiKeys) ? cfg.llm.apiKeys : [];
+  const { registry, nodes, resolveRoute } = createAdminModelRoutes(config);
 
   return SPECS.map((spec) => {
-    const nodeIndex = Number(getPath(cfg, spec.nodePath) ?? 0) || 0;
-    const model = String(getPath(cfg, spec.modelPath) ?? '').trim();
-    const enabled = spec.alwaysEnabled ? true : getPath(cfg, spec.enabledPath || '') !== false;
+    const preferredNodeIndex = Number(getPath(config, spec.nodePath) ?? 0) || 0;
+    const model = String(getPath(config, spec.modelPath) ?? '').trim();
+    const enabled = spec.alwaysEnabled ? true : getPath(config, spec.enabledPath || '') !== false;
+    const route = resolveRoute(model, preferredNodeIndex, spec.operation);
+    const nodeIndex = route?.target?.nodeIndex ?? preferredNodeIndex;
     const node = nodes[nodeIndex];
     const nodeName = node?.name || `节点 ${nodeIndex + 1}`;
+    const operationLabel = OPERATION_LABELS[spec.operation] || spec.operation;
 
-    const hasOverride = overrides.some((o: any) => {
-      const key = String(o?.model || '').trim();
-      if (!key) return false;
-      const re = key.match(/^\/(.*)\/(i?)$/);
-      if (re) { try { return new RegExp(re[1], re[2]).test(model); } catch { return false; } }
-      return key.toLowerCase() === model.toLowerCase();
-    });
-
-    const operations = model ? registry.operationsOf(model) : [];
+    // 保留配置中的选择器，能力来源和自愈记录按实际命中的成员查询。
+    const memberModel = route ? route.target?.model : model;
+    const resolved = memberModel ? registry.resolve(memberModel, node) : undefined;
     const base: Omit<CapabilityBinding, 'ok' | 'reason'> = {
       key: spec.key,
       label: spec.label,
@@ -102,23 +97,35 @@ export function checkCapabilityBindings(config: unknown): CapabilityBinding[] {
       nodeName,
       model,
       enabled,
-      operations,
-      source: hasOverride ? 'override' : 'inferred',
-      learned: describeLearned(healingKey(node, model)),
+      operations: route?.operations ?? resolved?.operations ?? [],
+      source: resolved?.source === 'user-override' ? 'override' : 'inferred',
+      learned: memberModel === undefined ? undefined : describeLearned(healingKey(node, memberModel)),
     };
 
     if (!model || model === 'none') {
       return { ...base, ok: !enabled, reason: enabled ? '未配置模型' : '未启用' };
     }
+
+    // 组由路由目录选择可用成员，首选节点失效时仍可命中其他节点。
+    if (route) {
+      if (!route.exists) {
+        return { ...base, ok: false, reason: `路由组「${model}」不存在或没有可用成员` };
+      }
+      if (!route.target) {
+        return { ...base, ok: false, reason: `路由组「${model}」没有支持「${operationLabel}」的可用成员` };
+      }
+      return { ...base, ok: true };
+    }
+
     if (!node) return { ...base, ok: false, reason: `节点 ${nodeIndex + 1} 不存在` };
     if (node.enabled === false) return { ...base, ok: false, reason: `节点「${nodeName}」已停用` };
     if (!String(node.baseUrl || '').trim()) return { ...base, ok: false, reason: `节点「${nodeName}」没有填 Base URL` };
 
-    if (!registry.can(model, spec.operation)) {
+    if (!base.operations.includes(spec.operation)) {
       return {
         ...base,
         ok: false,
-        reason: `${model} 看起来不具备「${OPERATION_LABELS[spec.operation] || spec.operation}」能力。`
+        reason: `${model} 看起来不具备「${operationLabel}」能力。`
           + '如果这是中转/反代且实际支持，可在能力覆盖里手动指定。',
       };
     }
@@ -127,15 +134,18 @@ export function checkCapabilityBindings(config: unknown): CapabilityBinding[] {
   });
 }
 
-/** 查任意「节点 + 模型」组合的能力，面板改模型时实时展示徽标。 */
+/** 查任意「节点 + 模型」组合或模型组的能力，面板改模型时实时展示徽标。 */
 export function resolveModelCapabilities(config: unknown, nodeIndex: number, model: string) {
-  const cfg = config as any;
-  const overrides = Array.isArray(cfg?.llm?.capabilityOverrides) ? cfg.llm.capabilityOverrides : [];
-  const registry = createCapabilityRegistry({ overrides });
+  const { registry, nodes, resolveRoute } = createAdminModelRoutes(config);
+  const route = resolveRoute(model, nodeIndex);
+  const effectiveNodeIndex = route?.target?.nodeIndex ?? nodeIndex;
+  const memberModel = route ? route.target?.model : model;
+  const node = nodes[effectiveNodeIndex];
+
   return {
-    nodeIndex,
+    nodeIndex: effectiveNodeIndex,
     model,
-    operations: model ? registry.operationsOf(model) : [],
-    learned: describeLearned(healingKey((cfg?.llm?.apiKeys || [])[nodeIndex], model)),
+    operations: route?.operations ?? (model ? registry.operationsOf(model, node) : []),
+    learned: memberModel === undefined ? undefined : describeLearned(healingKey(node, memberModel)),
   };
 }

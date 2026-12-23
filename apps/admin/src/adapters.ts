@@ -1,14 +1,10 @@
-import { createModelClient, createReloadableRegistry, detectDialect, type CapabilityOverride, type ModelNode, type ModelOperation, type ProviderDialect } from '../../../packages/model/src/index.js';
+import { createModelClient, createReloadableRegistry, detectDialect } from '../../../packages/model/src/index.js';
+import { toModelNodes, toCapabilityOverrides } from '../../../packages/model/src/config-nodes.js';
 import { NapcatAdapter } from '../../../packages/napcat/src/index.js';
 import type { AppConfig } from '../../../packages/config/src/index.js';
 import type { AdminResponse, AdminServiceDeps } from '../../../packages/admin-service/src/index.js';
 import { createWebSearchService } from '../../../packages/search/src/index.js';
 
-type MappedModelNode = ModelNode & {
-  provider?: string;
-  __dialectExplicit?: boolean;
-  __declaredDialect?: string;
-};
 
 /**
  * OpenAI 兼容 Base URL 的清洗。
@@ -102,62 +98,6 @@ export function extractModelInvocationUrls(data: unknown): Record<string, string
   return out;
 }
 
-function inferDialect(node: Record<string, unknown>): { dialect: ProviderDialect; explicit: boolean; declaredDialect?: string } {
-  const detected = detectDialect({
-    dialect: typeof node.dialect === 'string' ? node.dialect : undefined,
-    provider: typeof node.provider === 'string' ? node.provider : undefined,
-    url: typeof node.inferenceBaseUrl === 'string' ? node.inferenceBaseUrl : undefined,
-    baseUrl: typeof node.baseUrl === 'string' ? node.baseUrl : undefined,
-  });
-  const explicit = detected.source === 'dialect';
-  return {
-    dialect: detected.dialect as ProviderDialect,
-    explicit,
-    ...(explicit ? { declaredDialect: detected.dialect } : {}),
-  };
-}
-
-function toModelNodes(cfg: AppConfig): ModelNode[] {
-  return (cfg.llm?.apiKeys || []).map((n) => {
-    const raw = n as unknown as Record<string, unknown>;
-    const inferred = inferDialect(raw);
-    const mapped: MappedModelNode = {
-      name: n.name,
-      dialect: inferred.dialect,
-      baseUrl: n.baseUrl,
-      apiKey: n.key,
-      headers: n.headers,
-      models: n.models,
-      enabled: n.enabled,
-      concurrency: n.concurrency,
-      provider: typeof raw.provider === 'string' ? raw.provider : undefined,
-      inferenceBaseUrl: typeof raw.inferenceBaseUrl === 'string' ? raw.inferenceBaseUrl : undefined,
-      modelInvocationUrls: raw.modelsInvocationUrls && typeof raw.modelsInvocationUrls === 'object'
-        ? raw.modelsInvocationUrls as Record<string, string>
-        : undefined,
-      custom: raw.custom && typeof raw.custom === 'object' ? raw.custom as ModelNode['custom'] : undefined,
-      __dialectExplicit: inferred.explicit,
-      __declaredDialect: inferred.declaredDialect,
-    };
-    if (raw.requestMode !== undefined) mapped.requestMode = raw.requestMode as ModelNode['requestMode'];
-    return mapped;
-  });
-}
-
-/** AppConfig.llm.capabilityOverrides → model 层 CapabilityOverride[]。 */
-function toCapabilityOverrides(cfg: AppConfig): CapabilityOverride[] {
-  const overrides = cfg.llm?.capabilityOverrides || [];
-  if (!Array.isArray(overrides) || !overrides.length) return [];
-  // 必须包含 video.generate：视频模型名（Veo / CogVideoX / Vidu…）最没规律，
-  // 恰恰是最需要手动指定能力的一类，漏掉它等于覆盖功能对视频不生效。
-  const ALLOWED: ModelOperation[] = ['chat', 'vision', 'interrogate', 'image.generate', 'image.edit', 'video.generate'];
-  return overrides
-    .filter((o) => o && String(o.model || '').trim())
-    .map((o) => {
-      const ops = (o.operations || []).map((op) => String(op || '').trim() as ModelOperation).filter((op) => (ALLOWED as string[]).includes(op));
-      return ops.length ? { model: String(o.model).trim(), operations: ops } : { model: String(o.model).trim() };
-    });
-}
 
 /** 面板上的密钥是打码值（含 ••••）。收到打码值等于「用户没改过」，要用存量真值。 */
 const MASK_SENTINEL = '••••';
@@ -243,7 +183,7 @@ export function createAdminDeps(getConfig: () => AppConfig, saveConfig: SaveConf
   // 进程启动时的磁盘快照。用户在「能力分工」页加了能力覆盖、面板提示「已热重载」、
   // 体检表也转绿了（那条路每次请求新建 registry），可「测试生图」这里仍然用开机快照，
   // 于是同一个页面上「体检说能用」和「测试说不支持」自相矛盾，重启才一致。
-  const getRegistry = createReloadableRegistry(() => toCapabilityOverrides(getConfig()));
+  const getRegistry = createReloadableRegistry(() => toCapabilityOverrides(getConfig().llm.capabilityOverrides));
 
   /**
    * 面板发来的节点定位。

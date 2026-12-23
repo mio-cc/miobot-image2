@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useConfigStore } from '../stores/config';
 import { useCapabilityStore } from '../stores/capabilities';
 import client, { errorMessage } from '../api/client';
 import ModelPicker from '../components/ModelPicker.vue';
+import RouteDirectory from '../components/RouteDirectory.vue';
 import FormField from '../components/FormField.vue';
 import AppSelect, { type AppSelectOption } from '../components/AppSelect.vue';
 import NodeCard from '../components/NodeCard.vue';
@@ -31,7 +32,7 @@ const reasoningEffortOptions = [
 ];
 
 /* ── 视图切换 ── */
-const view = ref<'nodes' | 'roles'>('roles');
+const view = ref<'nodes' | 'roles' | 'routes'>('roles');
 
 /* ── 节点池 ── */
 const search = ref('');
@@ -310,7 +311,6 @@ async function fetchModels(idx: number) {
         if (knownCount) parts.push(`目录推理 URL ${knownCount}`);
         fetchSummaries.value = { ...fetchSummaries.value, [idx]: `拉取成功 · ${parts.join(' · ')} · 耗时 ${((Date.now() - startedAt) / 1000).toFixed(1)}s` };
         fetchErrors.value = { ...fetchErrors.value, [idx]: '' };
-        capabilityStore.refresh();
     } catch (error: any) {
         fetchErrors.value = { ...fetchErrors.value, [idx]: `「${node.name || idx + 1}」${translateFetchError(error)}` };
     } finally {
@@ -344,13 +344,6 @@ function makeInherit(role: RoleDef) {
     for (const part of parts) { if (!obj) return; obj = obj[part]; }
     obj[role.modelField] = '';
 }
-/** 继承→自定义。 */
-function makeCustom(role: RoleDef) {
-    if (!role.section || !role.modelField) return;
-    const mainNode = Number((config.value as any)?.agent?.mainNodeIndex) || 0;
-    const mainModel = String((config.value as any)?.agent?.mainModel || '');
-    setRoleValue(role, mainNode, mainModel);
-}
 /** 角色行点击自定义展开。 */
 const editingRole = ref<string | null>(null);
 
@@ -369,8 +362,7 @@ const mainModel = computed(() => {
     const cfg: any = config.value;
     const nodeIndex = Number(cfg?.agent?.mainNodeIndex ?? cfg?.llm?.chatNodeIndex ?? 0);
     const model = String(cfg?.agent?.mainModel || cfg?.llm?.chatModel || '');
-    const nodeName = cfg?.llm?.apiKeys?.[nodeIndex]?.name || `节点 ${nodeIndex}`;
-    return { nodeIndex, model, nodeName };
+    return { nodeIndex, model };
 });
 
 /* ═══ 第二模型（备用）· P2 全用途折叠胶囊（方案 6-P2）═══
@@ -448,6 +440,7 @@ async function saveAll() {
 }
 
 onMounted(() => { void capabilityStore.refresh(); });
+watch(() => configStore.revision, () => { void capabilityStore.refresh(true); });
 </script>
 
 <template>
@@ -459,9 +452,10 @@ onMounted(() => { void capabilityStore.refresh(); });
       </p>
     </header>
 
-    <div class="flex items-center gap-2.5 mb-4">
+    <div class="flex items-center gap-2.5 mb-4 flex-wrap">
       <div class="segmented">
         <button :class="view === 'roles' ? 'on' : ''" @click="view = 'roles'">用途分配</button>
+        <button :class="view === 'routes' ? 'on' : ''" @click="view = 'routes'">路由组（{{ configStore.modelRouteGroups.length }}）</button>
         <button :class="view === 'nodes' ? 'on' : ''" @click="view = 'nodes'">节点池（{{ stats.total }}）</button>
       </div>
       <span v-if="savedFlash" class="text-xs font-medium" :class="savedFlashIsError ? 'status-crit' : 'status-good'">{{ savedFlash }}</span>
@@ -474,8 +468,8 @@ onMounted(() => { void capabilityStore.refresh(); });
     <section v-if="view === 'roles'">
       <!-- 继承语义提示 -->
       <div class="bg-[color:var(--accent-soft)] border border-[color:var(--accent-line)] rounded-xl px-4 py-2.5 mb-4 text-xs text-[color:var(--ink-2)] leading-relaxed">
-        <strong class="text-[color:var(--ink)]">未显式指定的用途自动跟随主对话</strong>——
-        改一处主对话，所有继承用途一起换模型；显式覆盖的用途不受影响。点击虚线框可切换为独立选择。
+        <strong class="text-[color:var(--ink)]">使用路由组：</strong>左侧选「自动路由组」，右侧选组名，再设置优先节点。
+        点击「跟随主对话」的虚线框可单独配置。<button type="button" class="text-[color:var(--accent)]" @click="view = 'routes'">查看组成员 →</button>
       </div>
 
       <!-- 主对话（继承源头 · 首卡强调） -->
@@ -490,14 +484,12 @@ onMounted(() => { void capabilityStore.refresh(); });
             <div class="text-[15px] font-bold text-[color:var(--ink)] leading-tight">Agent 主对话</div>
             <div class="text-[11px] text-[color:var(--ink-3)]">全站默认 · 所有"跟随"的用途继承它</div>
           </div>
-          <div class="ml-auto flex items-center gap-3 flex-wrap">
-            <span class="hidden sm:inline text-[11px] text-[color:var(--ink-3)] truncate max-w-[160px]">{{ mainModel.nodeName }}</span>
+          <div class="ml-auto w-full md:w-[min(100%,480px)] min-w-0">
             <ModelPicker
               :node-index="mainModel.nodeIndex"
               :model="mainModel.model"
               capability="chat"
-              @update:node-index="(v: number) => setMainBinding(config, v, mainModel.model)"
-              @update:model="(v: string) => setMainBinding(config, mainModel.nodeIndex, v)"
+              @bind="(idx, model) => setMainBinding(config, idx, model)"
             />
           </div>
         </div>
@@ -530,8 +522,7 @@ onMounted(() => { void capabilityStore.refresh(); });
               <ModelPicker capability="chat"
                 :node-index="getFallback(mainRole).nodeIndex" :model="getFallback(mainRole).model"
                 placeholder="留空 = 不启用备用"
-                @update:node-index="(v: number) => setFallbackBinding(mainRole, v, getFallback(mainRole).model)"
-                @update:model="(v: string) => setFallbackBinding(mainRole, getFallback(mainRole).nodeIndex, v)" />
+                @bind="(idx, model) => setFallbackBinding(mainRole, idx, model)" />
               <div class="flex items-center gap-2.5 mt-2.5 flex-wrap">
                 <button v-if="getFallback(mainRole).model" class="btn-outline text-xs" @click="clearFallbackBinding(mainRole)">清除备用</button>
                 <p class="text-[11px] text-[color:var(--ink-3)] leading-relaxed flex-1 min-w-[200px]">{{ fallbackHint(mainRole) }}</p>
@@ -569,20 +560,20 @@ onMounted(() => { void capabilityStore.refresh(); });
             <button v-if="isInherit(role) && editingRole !== role.key" type="button"
               class="inline-flex items-center gap-2.5 px-3.5 py-2 border border-dashed border-[color:var(--hairline-3)] rounded-[10px] bg-[color:var(--page)] text-[13px] text-left cursor-pointer transition-colors duration-150 group hover:border-[color:var(--ink-3)] max-w-full"
               :title="`未单独选择，回落使用主对话模型（${mainModel.model || '未设置'}），点击自定义`"
-              @click="makeCustom(role); editingRole = role.key">
+              @click="editingRole = role.key">
               <span class="text-[10px] font-bold tracking-wide bg-[color:var(--off-soft)] text-[color:var(--ink-3)] rounded-md px-1.5 py-0.5 flex-none">未选择</span>
-              <span class="font-medium text-[color:var(--ink-3)] truncate">回落主对话：{{ mainModel.model || '（未设置）' }}</span>
+              <span class="font-medium text-[color:var(--ink-3)] truncate">跟随主对话：{{ mainModel.model || '（未设置）' }}</span>
               <span class="text-[color:var(--accent)] text-[11px] font-medium opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">自定义 →</span>
             </button>
 
             <!-- 覆盖态（选择器） -->
             <div v-else class="flex items-center gap-3 flex-wrap">
               <ModelPicker
+                class="flex-1 min-w-[220px]"
                 :node-index="getRoleNode(role)"
                 :model="getRoleModel(role)"
                 :capability="role.capability"
-                @update:node-index="(v: number) => setRoleValue(role, v, getRoleModel(role))"
-                @update:model="(v: string) => setRoleValue(role, getRoleNode(role), v)"
+                @bind="(idx, model) => setRoleValue(role, idx, model)"
               />
               <button v-if="role.inheritable" class="text-[11px] text-[color:var(--ink-3)] hover:text-[color:var(--accent)] transition-colors duration-150 whitespace-nowrap" @click="makeInherit(role); editingRole = null;">
                 ↩ 恢复跟随
@@ -608,8 +599,7 @@ onMounted(() => { void capabilityStore.refresh(); });
                 :model="getFallback(role).model"
                 :capability="role.capability"
                 :placeholder="'留空 = 不启用备用'"
-                @update:node-index="(v: number) => setFallbackBinding(role, v, getFallback(role).model)"
-                @update:model="(v: string) => setFallbackBinding(role, getFallback(role).nodeIndex, v)"
+                @bind="(idx, model) => setFallbackBinding(role, idx, model)"
               />
               <div class="flex items-center gap-2.5 mt-2.5 flex-wrap">
                 <button v-if="getFallback(role).model" class="btn-outline text-xs" @click="clearFallbackBinding(role)">清除备用</button>
@@ -624,6 +614,8 @@ onMounted(() => { void capabilityStore.refresh(); });
         提示词润色（llm.enhance*，image-pipeline 消费）已入上方用途表。
       </p>
     </section>
+
+    <RouteDirectory v-if="view === 'routes'" @nodes="view = 'nodes'" @roles="view = 'roles'" />
 
     <!-- ═══ 节点池视图（节点级配置唯一编辑入口：点卡片主体打开编辑抽屉）═══ -->
     <section v-if="view === 'nodes'">

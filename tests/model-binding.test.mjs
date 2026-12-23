@@ -98,6 +98,69 @@ test('service.setBinding：main secondary → 写 agent.fallbackModel（结构�
   assert.equal(cfg.agent.mainModel, 'gpt-4o-mini', '备用写入不得影响主绑定');
 });
 
+test('service.setBinding：按用途接受路由组 ID 并用解析出的节点；主模型别名双写', () => {
+  const cfg = makeConfig();
+  const groups = [
+    { id: 'auto/deepseek-chat', kind: 'same-model', members: [{ nodeIndex: 0, model: 'deepseek-chat' }, { nodeIndex: 1, model: 'deepseek-chat' }] },
+    { id: 'group/image', kind: 'capability', operation: 'image.generate', members: [{ nodeIndex: 1, model: 'hy-image' }] },
+    { id: 'group/video', kind: 'capability', operation: 'video.generate', members: [{ nodeIndex: 0, model: 'video-model' }] },
+  ];
+  const routeCalls = [];
+  const service = createModelBindingService({
+    getConfig: () => cfg,
+    logger: makeLogger(),
+    routeGroups: () => groups,
+    routeTargets: (model, operation, preferredNodeIndex) => {
+      routeCalls.push({ model, operation, preferredNodeIndex });
+      const group = groups.find((item) => item.id === model);
+      if (!group || (group.operation && group.operation !== operation)) return [];
+      return [...group.members].sort((a, b) => Number(b.nodeIndex === preferredNodeIndex) - Number(a.nodeIndex === preferredNodeIndex));
+    },
+  });
+
+  const image = service.setBinding({ purpose: 'image', target: 'group/image', source: 'command', actorId: '10000' });
+  assert.equal(image.ok, true, JSON.stringify(image));
+  assert.equal(cfg.llm.imageModel, 'group/image');
+  assert.equal(cfg.llm.imageNodeIndex, 1, '绑定节点采用用途路由解析出的实际成员');
+  assert.deepEqual(routeCalls[0], { model: 'group/image', operation: 'image.generate', preferredNodeIndex: 0 });
+
+  const wrongPurpose = service.setBinding({ purpose: 'video', target: 'group/image', source: 'command', actorId: '10000' });
+  assert.equal(wrongPurpose.ok, false);
+  assert.equal(wrongPurpose.kind, 'not_found');
+
+  const main = service.setBinding({ purpose: 'main', target: 'auto/deepseek-chat', source: 'command', actorId: '10000' });
+  assert.equal(main.ok, true, JSON.stringify(main));
+  assert.equal(cfg.agent.mainModel, 'auto/deepseek-chat');
+  assert.equal(cfg.llm.chatModel, 'auto/deepseek-chat', '主对话新旧字段都保留路由组 ID');
+  assert.equal(cfg.agent.mainNodeIndex, 0);
+  assert.equal(cfg.llm.chatNodeIndex, 0);
+});
+
+test('service.setBinding：路由组目录故障不误认；同名原始模型优先于路由 ID', () => {
+  const cfg = makeConfig();
+  const groups = [
+    { id: 'deepseek-chat', kind: 'same-model', members: [{ nodeIndex: 0, model: 'other-model' }] },
+    { id: 'group/image', kind: 'capability', operation: 'image.generate', members: [{ nodeIndex: 0, model: 'image-model' }] },
+  ];
+  const service = createModelBindingService({
+    getConfig: () => cfg,
+    routeGroups: () => groups,
+    routeTargets: (model) => groups.find((item) => item.id === model)?.members || [],
+  });
+  const rawWins = service.setBinding({ purpose: 'main', target: 'deepseek-chat', source: 'command', actorId: '10000' });
+  assert.equal(rawWins.ok, false);
+  assert.equal(rawWins.kind, 'ambiguous_model', '原始模型匹配仍保留原有跨节点歧义处理');
+
+  const wrongPurpose = service.setBinding({ purpose: 'main', target: 'group/image', source: 'command', actorId: '10000' });
+  assert.equal(wrongPurpose.ok, false);
+  assert.equal(wrongPurpose.kind, 'not_found');
+
+  const failedCatalog = createModelBindingService({ getConfig: () => cfg, routeGroups: () => { throw new Error('offline'); } });
+  const unavailable = failedCatalog.setBinding({ purpose: 'main', target: 'auto/deepseek-chat', source: 'command', actorId: '10000' });
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.kind, 'not_found');
+});
+
 test('service.setBinding：嵌套 section（orchestration.memory）', () => {
   const cfg = makeConfig();
   const service = createModelBindingService({ getConfig: () => cfg, logger: makeLogger() });
@@ -182,13 +245,13 @@ function makeInvocation(userId, args) {
   };
 }
 
-function makeToolHandler(cfg, ownerIds = ['10000']) {
+function makeToolHandler(cfg, ownerIds = ['10000'], bindingOptions = {}) {
   const logger = makeLogger();
   return {
     logger,
     handler: new ModelBindingSwitchCapabilityHandler({
       isOwnerUser: (userId) => ownerIds.includes(String(userId ?? '')),
-      service: createModelBindingService({ getConfig: () => cfg, logger }),
+      service: createModelBindingService({ getConfig: () => cfg, logger, ...bindingOptions }),
       logger,
     }),
   };
@@ -202,6 +265,21 @@ test('工具：owner 切换成功（与命令同源——同一 service 写同�
   assert.match(result.outputs[0].text, /已切换「主对话」模型为 claude-3-5/);
   assert.equal(result.outputs[0].meta.status, 'ok');
   assert.equal(cfg.agent.mainModel, 'claude-3-5');
+});
+
+test('工具：owner 可按目录路由组切换主对话并双写别名', async () => {
+  const cfg = makeConfig();
+  const groups = [{ id: 'auto/deepseek-chat', kind: 'same-model', members: [{ nodeIndex: 1, model: 'deepseek-chat' }] }];
+  const { handler } = makeToolHandler(cfg, ['10000'], {
+    routeGroups: () => groups,
+    routeTargets: (model, operation) => model === 'auto/deepseek-chat' && operation === 'chat' ? groups[0].members : [],
+  });
+  const result = await handler.execute(makeInvocation('10000', { purpose: 'main', target: 'auto/deepseek-chat' }));
+  assert.equal(result.status, 'success');
+  assert.equal(cfg.agent.mainModel, 'auto/deepseek-chat');
+  assert.equal(cfg.llm.chatModel, 'auto/deepseek-chat');
+  assert.equal(cfg.agent.mainNodeIndex, 1);
+  assert.equal(result.outputs[0].meta.status, 'ok');
 });
 
 test('工具：非 owner → permission_denied 结构化拒绝 + warn 审计（不静默）', async () => {

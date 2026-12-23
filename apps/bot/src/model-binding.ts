@@ -29,6 +29,18 @@ export interface PurposeDef {
   supportsSecondary: boolean;
 }
 
+interface BindingRouteTarget {
+  nodeIndex: number;
+  model: string;
+}
+
+interface BindingRouteGroup {
+  id?: unknown;
+  operation?: unknown;
+  kind?: unknown;
+  members?: unknown;
+}
+
 export const MODEL_BINDING_PURPOSES: PurposeDef[] = [
   { key: 'main', label: '主对话', keywords: ['主对话', '主模型', 'main', '聊天', '对话'], section: 'agent', nodeField: 'mainNodeIndex', modelField: 'mainModel', fallbackNodeField: 'fallbackNodeIndex', fallbackModelField: 'fallbackModel', supportsSecondary: true },
   { key: 'enhance', label: '提示词润色', keywords: ['润色', '提示词润色', 'enhance'], section: 'llm', nodeField: 'enhanceNodeIndex', modelField: 'enhanceModel', fallbackNodeField: 'fallbackEnhanceNodeIndex', fallbackModelField: 'fallbackEnhanceModel', supportsSecondary: true },
@@ -119,6 +131,12 @@ export function createModelBindingService(options: {
   onBindingChanged?: (purpose: string, slot: BindingSlot | 'override') => void;
   /** P1 第三批：运行时档位描述（粘滞/锁定状态，来自备用模型状态机）。 */
   runtimeStateText?: (purpose: string) => string;
+  /** Optional live ModelClient routing catalog. Route aliases are accepted only
+   * when present here and compatible with the selected purpose. */
+  routeGroups?: () => unknown;
+  /** Optional resolver used to validate a route alias for this purpose and
+   * select its preferred concrete node. */
+  routeTargets?: (model: string, operation?: string, preferredNodeIndex?: number) => unknown;
 }) {
   const { getConfig, store, logger } = options;
   const notifyChanged = (purpose: string, slot: BindingSlot | 'override') => {
@@ -139,6 +157,79 @@ export function createModelBindingService(options: {
 
   function currentBinding(purpose: PurposeDef, slot: BindingSlot): { model: string; nodeIndex: number } {
     return bindingOf(getConfig(), purpose, slot);
+  }
+
+  function getRouteGroups(): BindingRouteGroup[] {
+    if (!options.routeGroups) return [];
+    try {
+      const value = options.routeGroups();
+      const groups = Array.isArray(value) ? value : value && typeof value === 'object'
+        ? (value as { groups?: unknown }).groups : undefined;
+      return Array.isArray(groups)
+        ? groups.filter((group): group is BindingRouteGroup => Boolean(group && typeof group === 'object'))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function routeOperation(purpose: PurposeDef): string | undefined {
+    switch (purpose.key) {
+      case 'image': return 'image.generate';
+      case 'edit': return 'image.edit';
+      case 'interrogate': return 'interrogate';
+      case 'video': return 'video.generate';
+      // Memory embeddings use a different API and do not accept ModelClient routes.
+      case 'memory': return undefined;
+      default: return 'chat';
+    }
+  }
+
+  function normalizeRouteTargets(value: unknown): BindingRouteTarget[] {
+    const candidates = Array.isArray(value) ? value : value && typeof value === 'object'
+      ? (value as { targets?: unknown }).targets : undefined;
+    if (!Array.isArray(candidates)) return [];
+    return candidates.flatMap((candidate) => {
+      if (!candidate || typeof candidate !== 'object') return [];
+      const target = candidate as { nodeIndex?: unknown; model?: unknown };
+      const nodeIndex = Number(target.nodeIndex);
+      const model = String(target.model || '').trim();
+      return Number.isInteger(nodeIndex) && nodeIndex >= 0 && model ? [{ nodeIndex, model }] : [];
+    });
+  }
+
+  function selectRouteGroup(
+    purpose: PurposeDef,
+    target: string,
+    preferredNodeIndex: number,
+  ): { model: string; nodeIndex: number } | undefined {
+    const group = getRouteGroups().find((candidate) => String(candidate.id || '').trim().toLowerCase() === target.toLowerCase());
+    if (!group) return undefined;
+    const operation = routeOperation(purpose);
+    if (!operation) return undefined;
+    const declaredOperation = String(group.operation || '').trim();
+    if (declaredOperation && declaredOperation !== operation) return undefined;
+    const kind = String(group.kind || '').trim().toLowerCase();
+    if (declaredOperation && kind && kind !== 'capability') return undefined;
+    if (!declaredOperation && kind !== 'same-model') return undefined;
+
+    if (options.routeTargets) {
+      try {
+        const resolved = normalizeRouteTargets(options.routeTargets(String(group.id).trim(), operation, preferredNodeIndex));
+        if (resolved.length) return { model: String(group.id).trim(), nodeIndex: resolved[0].nodeIndex };
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+
+    // Without the resolver, same-model aliases are safe for chat only.
+    // Capability groups carry their operation in the catalog and members.
+    if (!declaredOperation && operation !== 'chat') return undefined;
+    const members = normalizeRouteTargets(group.members);
+    if (!members.length) return undefined;
+    const selected = members.find((member) => member.nodeIndex === preferredNodeIndex) || members[0];
+    return { model: String(group.id).trim(), nodeIndex: selected.nodeIndex };
   }
 
   /**
@@ -180,32 +271,44 @@ export function createModelBindingService(options: {
     }
 
     const config = getConfig();
+    // Preserve the established raw-model behavior and precedence. Only when
+    // no declared model matches do we interpret the target as a route group ID.
     const candidates = findModelCandidates(config, input.target);
-    if (!candidates.length) {
-      return { ok: false, kind: 'not_found', error: `未找到模型：${input.target}（在已配置节点的模型列表里没有匹配）。可先在后台「模型与节点」拉取模型列表。` };
+    const routeSelection = candidates.length
+      ? undefined
+      : selectRouteGroup(purpose, String(input.target || '').trim(), currentBinding(purpose, slot).nodeIndex);
+    if (!candidates.length && !routeSelection) {
+      return { ok: false, kind: 'not_found', error: `未找到模型或适用于「${purpose.label}」的路由组：${input.target}。可先用模型目录确认模型与路由组。` };
     }
     // 同名模型可能出现在多个节点：rank 最优组内多于一个 → 歧义（列出 候选@节点 让上层澄清）。
     const best = candidates[0];
-    const bestGroup = candidates.filter((c) => c.model === best.model);
-    if (bestGroup.length > 1) {
-      const nodeNames = (config.llm.apiKeys || []).map((n, i) => n.name || `节点 ${i + 1}`);
-      return {
-        ok: false,
-        kind: 'ambiguous_model',
-        error: `「${input.target}」命中 ${bestGroup.length} 个节点上的同名模型，请指明节点。`,
-        candidates: bestGroup.map((c) => `${c.model} @ ${nodeNames[c.nodeIndex] || `节点 ${c.nodeIndex + 1}`}`),
-      };
-    }
-    if (best.rank === 2) {
-      // 包含级模糊命中多个不同模型 → 歧义，列出候选（禁止猜）。
-      const fuzzy = candidates.filter((c) => c.rank === 2).slice(0, 8);
-      if (fuzzy.length > 1) {
-        return { ok: false, kind: 'ambiguous_model', error: `「${input.target}」模糊命中多个模型，请明确完整名称：`, candidates: fuzzy.map((c) => c.model) };
+    if (best) {
+      const bestGroup = candidates.filter((c) => c.model === best.model);
+      if (bestGroup.length > 1) {
+        const nodeNames = (config.llm.apiKeys || []).map((n, i) => n.name || `节点 ${i + 1}`);
+        return {
+          ok: false,
+          kind: 'ambiguous_model',
+          error: `「${input.target}」命中 ${bestGroup.length} 个节点上的同名模型，请指明节点。`,
+          candidates: bestGroup.map((c) => `${c.model} @ ${nodeNames[c.nodeIndex] || `节点 ${c.nodeIndex + 1}`}`),
+        };
+      }
+      if (best.rank === 2) {
+        // 包含级模糊命中多个不同模型 → 歧义，列出候选（禁止猜）。
+        const fuzzy = candidates.filter((c) => c.rank === 2).slice(0, 8);
+        if (fuzzy.length > 1) {
+          return { ok: false, kind: 'ambiguous_model', error: `「${input.target}」模糊命中多个模型，请明确完整名称：`, candidates: fuzzy.map((c) => c.model) };
+        }
       }
     }
 
+    const selectedTarget = routeSelection || (best ? { model: best.model, nodeIndex: best.nodeIndex } : undefined);
+    if (!selectedTarget) {
+      return { ok: false, kind: 'not_found', error: `未找到模型或适用于「${purpose.label}」的路由组：${input.target}。可先用模型目录确认模型与路由组。` };
+    }
     const from = currentBinding(purpose, slot);
-    const targetNodeIndex = best.nodeIndex;
+    const targetModel = selectedTarget.model;
+    const targetNodeIndex = selectedTarget.nodeIndex;
 
     // 变更闭包可重放：与面板并发保存时按磁盘最新配置重放同一变更（T2.6 防竞态模式）。
     const mutate = (c: AppConfig): string => {
@@ -214,19 +317,19 @@ export function createModelBindingService(options: {
       if (!obj) return `配置路径 ${purpose.section || '(root)'} 不存在，切换失败。`;
       if (slot === 'secondary') {
         obj[purpose.fallbackNodeField] = targetNodeIndex;
-        obj[purpose.fallbackModelField] = best.model;
+        obj[purpose.fallbackModelField] = targetModel;
       } else {
         obj[purpose.nodeField] = targetNodeIndex;
-        obj[purpose.modelField] = best.model;
+        obj[purpose.modelField] = targetModel;
         if (purpose.key === 'main') {
           // 主对话双写旧字段：兼容所有仍读 llm.chatModel 的链路（修复旧命令只写旧字段被 agent.mainModel 短路的反向问题）。
           const llm = (root.llm = (root.llm as Record<string, unknown>) || {});
-          llm.chatModel = best.model;
+          llm.chatModel = targetModel;
           llm.chatNodeIndex = targetNodeIndex;
         }
       }
       const slotLabel = slot === 'secondary' ? '备用模型' : '模型';
-      return `已切换「${purpose.label}」${slotLabel}为 ${best.model}（原 ${from.model || '未设置'}）· 下一轮生效。`;
+      return `已切换「${purpose.label}」${slotLabel}为 ${targetModel}（原 ${from.model || '未设置'}）· 下一轮生效。`;
     };
 
     let reply: string;
@@ -243,10 +346,10 @@ export function createModelBindingService(options: {
           }
           logger?.info('model.binding.switch 审计', {
             source: input.source, actorId: String(input.actorId || ''), purpose: purpose.key, slot,
-            from: from.model || '', fromNodeIndex: from.nodeIndex, to: best.model, toNodeIndex: targetNodeIndex, scope,
+            from: from.model || '', fromNodeIndex: from.nodeIndex, to: targetModel, toNodeIndex: targetNodeIndex, scope,
           });
           notifyChanged(purpose.key, slot);
-          return { ok: true, purpose: purpose.key, purposeLabel: purpose.label, slot, from: from.model, to: best.model, nodeIndex: targetNodeIndex, reply };
+          return { ok: true, purpose: purpose.key, purposeLabel: purpose.label, slot, from: from.model, to: targetModel, nodeIndex: targetNodeIndex, reply };
         }
       } catch { /* 重读失败按已变更的本份配置保存 */ }
       try { store.save(config); } catch (error) {
@@ -255,10 +358,10 @@ export function createModelBindingService(options: {
     }
     logger?.info('model.binding.switch 审计', {
       source: input.source, actorId: String(input.actorId || ''), purpose: purpose.key, slot,
-      from: from.model || '', fromNodeIndex: from.nodeIndex, to: best.model, toNodeIndex: targetNodeIndex, scope,
+      from: from.model || '', fromNodeIndex: from.nodeIndex, to: targetModel, toNodeIndex: targetNodeIndex, scope,
     });
     notifyChanged(purpose.key, slot);
-    return { ok: true, purpose: purpose.key, purposeLabel: purpose.label, slot, from: from.model, to: best.model, nodeIndex: targetNodeIndex, reply };
+    return { ok: true, purpose: purpose.key, purposeLabel: purpose.label, slot, from: from.model, to: targetModel, nodeIndex: targetNodeIndex, reply };
   }
 
   /**

@@ -77,6 +77,7 @@ test('capability handler forwards route selection, video parameters, and cancell
 
 test('explicit executor chooses operation groups, validates aliases by targets, and keeps the signal', async () => {
   const cfg = createDefaultConfig();
+  Object.assign(cfg.llm, { imageModel: '', editModel: '', videoModel: '' });
   cfg.llm.imageEnabled = true;
   cfg.llm.videoEnabled = true;
   const calls = [];
@@ -121,6 +122,18 @@ test('explicit executor chooses operation groups, validates aliases by targets, 
   assert.equal(calls[2][1].aspectRatio, '16:9');
   assert.equal(calls[2][1].resolution, '720p');
   assert.equal(calls[2][1].signal, controller.signal);
+
+  // A model chosen in 用途分配 must not be overwritten by the catch-all capability group.
+  groups.push({ id: 'auto/image-a', members: [{ nodeIndex: 0, model: 'image-a' }], operation: 'image.generate' });
+  cfg.llm.imageModel = 'auto/image-a';
+  await executor.handleExplicit('image.generate', input, { prompt: 'configured group' });
+  assert.equal(calls[3][1].model, 'auto/image-a');
+  await executor.handleExplicit('image.generate', input, { prompt: 'override', routeGroup: 'group/image' });
+  assert.equal(calls[4][1].model, 'group/image');
+  cfg.llm.imageModel = 'image-a';
+  deps.routeTargets = model => model === 'image-a' ? groups[0].members : [];
+  await executor.handleExplicit('image.generate', input, { prompt: 'configured model' });
+  assert.equal(calls[5][1].model, 'image-a');
 });
 
 test('model-backed media deps forward edit/video timeout and cancellation fields', async () => {
